@@ -1,0 +1,185 @@
+/**
+ * B2 稍后处理域样式（仅本批次组件使用，`lat-*` 前缀）。
+ *
+ * 不改全局样式：导航行复用 mail.css 的 `.nav-row/.nav-icon/.nav-text/.nav-count`
+ * 与 `.side-label`；这里只补弹层、定时面板与自定义时间输入。
+ */
+
+/* 侧栏区块容器（不额外占位，仅做语义分组） */
+.lat-section {
+  display: contents;
+}
+
+/* ---- 居中弹层（插槽 run 拿不到锚点，统一 overlay） ---- */
+.lat-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 90;
+  display: grid;
+  place-items: center;
+  background: color-mix(in srgb, var(--ink) 32%, transparent);
+}
+
+.lat-card {
+  width: 300px;
+  max-width: calc(100vw - 32px);
+  display: grid;
+  gap: 4px;
+  padding: 12px;
+  border-radius: 12px;
+  background: var(--view, #fff);
+  box-shadow:
+    0 12px 32px color-mix(in srgb, var(--ink) 24%, transparent),
+    inset 0 0 0 1px color-mix(in srgb, var(--ink) 8%, transparent);
+}
+
+.lat-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink);
+  padding: 2px 4px 8px;
+}
+
+/* 预设行 */
+.lat-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: var(--r-btn);
+  font-size: 13px;
+  color: var(--ink);
+  text-align: left;
+}
+
+.lat-row:hover {
+  background: var(--accent-soft);
+}
+
+.lat-row svg {
+  flex: none;
+  opacity: 0.72;
+}
+
+.lat-when {
+  margin-left: auto;
+  font-size: 12px;
+  color: var(--ink-dim);
+}
+
+/* 自定义日期时间 */
+.lat-custom {
+  display: grid;
+  gap: 8px;
+  padding: 6px 4px 2px;
+}
+
+.lat-input {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 7px 9px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--ink) 14%, transparent);
+  background: transparent;
+  color: var(--ink);
+  font-size: 12.5px;
+}
+
+.lat-hint {
+  font-size: 11.5px;
+  color: var(--ink-faint);
+  padding: 0 4px;
+}
+
+.lat-foot {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  padding-top: 4px;
+}
+
+.lat-btn {
+  padding: 5px 12px;
+  border-radius: var(--r-btn);
+  font-size: 12.5px;
+  color: var(--ink);
+  border: 1px solid color-mix(in srgb, var(--ink) 12%, transparent);
+}
+
+.lat-btn.primary {
+  background: var(--primary);
+  color: var(--primary-ink);
+  border-color: transparent;
+}
+
+.lat-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+/* ---- 侧栏「已定时」内联面板 ---- */
+.lat-panel {
+  display: grid;
+  gap: 4px;
+  padding: 2px 4px 6px 10px;
+}
+
+.lat-empty {
+  font-size: 12px;
+  color: var(--ink-faint);
+  padding: 4px 10px 8px 24px;
+}
+
+.lat-send-row {
+  display: grid;
+  gap: 3px;
+  padding: 7px 9px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--ink) 4%, transparent);
+}
+
+.lat-send-subject {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lat-send-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--ink-dim);
+}
+
+.lat-state {
+  padding: 0 6px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--ink) 14%, transparent);
+  font-size: 10.5px;
+}
+
+.lat-send-ops {
+  display: flex;
+  gap: 4px;
+}
+
+.lat-op {
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  color: var(--ink-dim);
+}
+
+.lat-op:hover {
+  background: var(--accent-soft);
+  color: var(--ink);
+}

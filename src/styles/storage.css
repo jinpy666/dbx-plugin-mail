@@ -1,0 +1,183 @@
+/* storage：B6 同步与存储（清理/统计/快照/导出）与导入向导 */
+
+/* 同步 tab 里的分节线 */
+.storage-divider {
+  margin: 16px 0 6px;
+  border-top: 1px solid var(--hairline);
+}
+
+/* 存储统计 */
+.storage-section {
+  display: grid;
+  gap: 2px;
+}
+
+.storage-stats {
+  margin: -6px 0 8px;
+  padding: 8px 12px;
+  border: 1px solid var(--hairline);
+  border-radius: 8px;
+}
+
+.storage-total {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--ink);
+  margin-bottom: 6px;
+}
+
+.storage-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: grid;
+  gap: 4px;
+}
+
+.storage-list li {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 12px;
+  color: var(--body-text);
+}
+
+.storage-acct {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.storage-usage {
+  color: var(--secondary);
+  white-space: nowrap;
+}
+
+.storage-export-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  max-width: 46%;
+}
+
+/* 导入向导（局部遮罩，不进全局 dialog 注册表） */
+.import-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 90;
+  display: grid;
+  place-items: center;
+  background: color-mix(in srgb, var(--bg) 62%, transparent);
+  backdrop-filter: blur(2px);
+}
+
+.import-wizard {
+  width: min(560px, calc(100vw - 48px));
+  max-height: min(72vh, 640px);
+  overflow-y: auto;
+  background: var(--bg-raised, var(--bg));
+  border: 1px solid var(--hairline);
+  border-radius: 12px;
+  padding: 16px 18px;
+  box-shadow: 0 18px 48px rgb(0 0 0 / 18%);
+  display: grid;
+  gap: 10px;
+}
+
+.import-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.import-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.import-hint {
+  font-size: 12px;
+  color: var(--secondary);
+  line-height: 1.45;
+}
+
+.import-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 32px;
+}
+
+.import-label {
+  width: 110px;
+  flex: none;
+  font-size: 12px;
+  color: var(--secondary);
+}
+
+.import-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+/* 预览表格 */
+.import-preview {
+  border: 1px solid var(--hairline);
+  border-radius: 8px;
+  padding: 6px 10px;
+  max-height: 300px;
+  overflow-y: auto;
+}
+
+.import-preview-group {
+  padding: 4px 0;
+}
+
+.import-acct {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink);
+  margin-bottom: 2px;
+}
+
+.import-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.import-table th {
+  text-align: left;
+  font-size: 10.5px;
+  color: var(--muted);
+  font-weight: 500;
+  padding: 2px 6px;
+}
+
+.import-table td {
+  padding: 3px 6px;
+  border-top: 1px solid var(--hairline);
+  color: var(--body-text);
+}
+
+.import-table td + td {
+  text-align: right;
+  color: var(--secondary);
+  white-space: nowrap;
+}
+
+.import-empty {
+  font-size: 12px;
+  color: var(--secondary);
+  padding: 12px 0;
+}
+
+.import-result {
+  font-size: 13px;
+  color: var(--ink);
+  line-height: 1.5;
+}

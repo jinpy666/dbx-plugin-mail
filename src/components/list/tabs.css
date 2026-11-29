@@ -1,0 +1,156 @@
+/* W4-A：列表分栏条（全部/重点/其他）与批量操作（仅重要/全选/标记全部已读）。
+ * 样式语言沿用 mail.css：hairline 分隔、cap/capsule 同族圆角、accent 选中态。 */
+
+.mail-tabs-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px 6px 16px;
+  border-bottom: 1px solid var(--hairline);
+  flex: none;
+}
+
+.mail-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: var(--r-btn);
+  background: color-mix(in srgb, var(--ink) 6%, transparent);
+  flex: none;
+}
+
+.mail-tab {
+  border: 0;
+  background: transparent;
+  height: 26px;
+  padding: 0 12px;
+  border-radius: calc(var(--r-btn) - 2px);
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--secondary);
+  cursor: pointer;
+  transition: background 120ms ease, color 120ms ease;
+}
+
+.mail-tab:hover {
+  color: var(--ink);
+}
+
+.mail-tab.on {
+  background: var(--view);
+  color: var(--ink);
+  box-shadow: 0 1px 2px rgb(0 0 0 / 12%);
+}
+
+.mail-tabs-tools {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+  min-width: 0;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.mail-important-toggle,
+.mail-markall-btn {
+  border: 1px solid var(--hairline);
+  background: transparent;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  color: var(--secondary);
+  cursor: pointer;
+  flex: none;
+  white-space: nowrap;
+  transition: color 120ms ease, background 120ms ease, border-color 120ms ease;
+}
+
+.mail-important-toggle:hover,
+.mail-markall-btn:hover {
+  color: var(--ink);
+}
+
+.mail-important-toggle.on {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+}
+
+.mail-select-all {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+}
+
+.mail-select-all input {
+  width: 15px;
+  height: 15px;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.mail-markall-confirm {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+/* 行内重要度徽标（❗） */
+.row-important {
+  flex: none;
+  font-size: 11px;
+  line-height: 1;
+  color: var(--red);
+}
+
+/* 行内「移到对方栏」触发与菜单：跟随 row-flags 的 hover 显隐 */
+.thread-row .route-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  color: var(--secondary);
+  cursor: pointer;
+}
+
+.thread-row .route-btn:hover {
+  background: color-mix(in srgb, var(--ink) 8%, transparent);
+  color: var(--ink);
+}
+
+.route-menu {
+  position: absolute;
+  right: 10px;
+  top: 34px;
+  z-index: 30;
+  min-width: 132px;
+  padding: 4px;
+  border-radius: 8px;
+  background: var(--view);
+  border: 1px solid var(--hairline);
+  box-shadow: 0 8px 24px rgb(0 0 0 / 16%);
+  display: flex;
+  flex-direction: column;
+}
+
+.route-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 6px;
+  font-size: 12.5px;
+  color: var(--ink);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.route-menu-item:hover {
+  background: color-mix(in srgb, var(--ink) 6%, transparent);
+}

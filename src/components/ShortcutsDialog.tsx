@@ -9,11 +9,20 @@ const SHORTCUTS: Array<{ keys: string[]; label: string }> = [
   { keys: ['f'], label: 'action.forward' },
   { keys: ['j'], label: 'action.next' },
   { keys: ['k'], label: 'action.prev' },
+  { keys: ['g', 'i'], label: 'shortcut.goInbox' },
+  { keys: ['g', 's'], label: 'shortcut.goStarred' },
+  { keys: ['g', 'd'], label: 'shortcut.goDrafts' },
+  { keys: ['g', 't'], label: 'shortcut.goSent' },
+  { keys: ['x'], label: 'shortcut.select' },
   { keys: ['e'], label: 'action.archive' },
   { keys: ['#'], label: 'action.delete' },
   { keys: ['s'], label: 'action.flag' },
-  { keys: ['u'], label: 'action.markUnread' },
+  { keys: ['u'], label: 'shortcut.backToList' },
+  { keys: ['Shift', 'u'], label: 'shortcut.markUnread' },
+  { keys: ['?'], label: 'shortcut.help' },
   { keys: ['/'], label: 'action.search' },
+  { keys: ['Ctrl', 'K'], label: 'shortcut.searchFocus' },
+  { keys: ['Ctrl', 'W'], label: 'tab.close' },
   { keys: ['Ctrl', 'Enter'], label: 'action.send' },
   { keys: ['Esc'], label: 'action.close' },
 ]
@@ -34,7 +43,7 @@ export function ShortcutsDialog() {
         <div className="dialog-body">
           <div className="shortcut-grid">
             {SHORTCUTS.map((item) => (
-              <div className="shortcut-item" key={item.label}>
+              <div className="shortcut-item" key={`${item.label}-${item.keys.join('+')}`}>
                 <span style={{ display: 'flex', gap: 4 }}>
                   {item.keys.map((key) => (
                     <kbd className="kbd" key={key}>

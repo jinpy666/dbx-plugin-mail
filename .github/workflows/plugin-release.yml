@@ -40,6 +40,11 @@ jobs:
         fi
         npm ci --no-audit --no-fund
         npm run build
+        # 引擎源码：vendor/flectar/ 随仓库提交；这里的调用只兜底缺失的构建
+        # （脚本幂等，git 在所有 bash runner 上可用，flag 不受 checkout 浅克隆影响）。
+        if [ ! -d vendor/flectar/crates/flectar-mail-core ]; then
+          bash scripts/vendor-flectar.sh
+        fi
         ( cd backend && cargo build --release --locked )
         node scripts/package.mjs --output-dir dist
       package-path: dist/*.dbxp

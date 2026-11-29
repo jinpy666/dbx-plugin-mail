@@ -1,13 +1,14 @@
 # 第三方许可与致谢
 
-DBX 邮件插件（`com.mjj3610.mail`）以 **GPL-3.0-or-later** 发布，版权归属见 `NOTICE`。
+邮箱（Mail）插件（`io.dbx.mail`）以 **AGPL-3.0-only** 发布，版权归属见 `NOTICE`。
 以下第三方组件随插件分发或参与构建。许可证**全文**放在 `licenses/`，随 `.dbxp` 一起分发。
 
 ## 0. 许可证副本索引
 
 | 文件 | 许可证 | 覆盖组件（举例） |
 | --- | --- | --- |
-| `licenses/GPL-3.0.txt` | GPL-3.0 | 本插件自身（FSF 标准文本，未改动） |
+| `licenses/AGPL-3.0.txt` | AGPL-3.0 | 本插件自身（FSF 标准文本，未改动） |
+| `licenses/GPL-3.0.txt` | GPL-3.0 | 历史副本，当前发布物不再适用，仅保留供对照 |
 | `licenses/MIT.txt` | MIT | React、tokio、lettre、mail-builder、rusqlite 等 |
 | `licenses/Apache-2.0.txt` | Apache-2.0 | rustls、reqwest、serde、TypeScript 等（多数组件为 MIT/Apache 双许可） |
 | `licenses/ISC.txt` | ISC | ring、rustls-webpki、untrusted、lucide-react |
@@ -16,7 +17,7 @@ DBX 邮件插件（`com.mjj3610.mail`）以 **GPL-3.0-or-later** 发布，版权
 | `licenses/Zlib.txt` | Zlib | zlib-rs（`flate2` 的解压后端） |
 
 > 许可证归属以各 crate 自身 `Cargo.toml` 的 `license` 字段为准；
-> 上表通过 `Cargo.lock` 全量比对得出（当前锁定 257 个包）。
+> 上表通过 `Cargo.lock` 全量比对得出；包数量以仓库当前 `Cargo.lock` 为准。
 
 ## 1. 运行时依赖（前端，随 `ui/` 打包）
 
@@ -52,6 +53,21 @@ DBX 邮件插件（`com.mjj3610.mail`）以 **GPL-3.0-or-later** 发布，版权
 | chrono / uuid / base64 / sha2 / rand | 通用工具 | 均为 MIT 或 Apache-2.0 系列 |
 | urlencoding | URL 编解码（IMAP 参数、文件名转义） | MIT |
 
+## 2.1 邮件引擎（vendored）
+
+自本次引擎迁移起，邮件协议与本地缓存引擎 vendored 自 [flectar/mail](https://github.com/flectar/mail)，
+固定 commit 与本地补丁清单见 `vendor/flectar/UPSTREAM.md`。
+
+| 组件 | 用途 | 许可证 |
+| --- | --- | --- |
+| `flectar-mail-core` 0.2.29 | IMAP/SMTP/POP3/JMAP 客户端、同步引擎、SQLite 缓存、MIME、规则、Sieve、PGP 调用 | **AGPL-3.0-only** |
+| `jmap-client` 0.4.2（本地补丁版） | JMAP 协议客户端；补丁增加代理与 TLS 配置注入 | Apache-2.0 或 MIT |
+| `flectar-mail-sync-client` / `-proto` / `-crypto` | 设备同步协议与加密（钉 rev `f09489d`） | Apache-2.0 |
+
+> 「Flectar」「Flectar Mail」「Flectar Mail Sync」是 Flectar 的商标。
+> 本项目仅按 AGPL-3.0 使用其源代码，不使用其名称或标识作为产品名，
+> 也不表示任何隶属或背书关系。
+
 ## 3. 传递依赖中非 MIT/Apache 的许可证
 
 以下组件不属于 MIT/Apache 体系，容易被漏登记，单独列出（全文见 `licenses/`）：
@@ -75,7 +91,8 @@ DBX 邮件插件（`com.mjj3610.mail`）以 **GPL-3.0-or-later** 发布，版权
 
 ## 5. 设计与产品参考
 
-界面与信息架构参考开源邮件客户端 **Penguin Mail 1.0.11**（Rust + GTK4/libadwaita，GPL-3.0）的产品形态与
+界面与信息架构参考开源邮件客户端 **flectar/mail**（Rust + Slint，AGPL-3.0）与
+**Penguin Mail 1.0.11**（Rust + GTK4/libadwaita，GPL-3.0）的产品形态与
 `DESIGN.md` 中的设计令牌（强调色、surface 分层、胶囊工具条、pill 筛选片、圆角与字号层级）。
 本插件为按 DBX 插件体系重新实现，未复制其 Rust / GTK 源码，也不包含其二进制产物。
 

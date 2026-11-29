@@ -1,0 +1,155 @@
+/*
+ * reader-w4.css — W4-B 阅读器增强样式
+ *
+ * M02 多封保持打开（焦点描边 / 单封收起箭头）
+ * R07 消息级重要度徽标（读侧）
+ * V05 渲染器设置（显示选项菜单 / 阅读字号）
+ * V03 深色 HTML 适配（浅背景邮件反色滤镜）
+ *
+ * mail.css 不在本波改动范围内，所有新增样式集中在这里，由 Reader.tsx 引入。
+ */
+
+/* ---- M02：卡片可独立展开/收起 ---- */
+
+.msg {
+  position: relative;
+}
+
+/* 焦点卡（上一封/下一封导航落点）：accent 描边，折叠态稍弱 */
+.msg.msg-focus {
+  outline: 2px solid var(--accent);
+  outline-offset: -1px;
+}
+
+.msg.msg-focus:not(.open) {
+  outline-color: color-mix(in srgb, var(--accent) 55%, transparent);
+}
+
+/* 展开卡右上角的收起箭头 */
+.msg-collapse {
+  position: absolute;
+  top: 7px;
+  right: 7px;
+  width: 26px;
+  height: 26px;
+  border-radius: 7px;
+  display: grid;
+  place-items: center;
+  color: var(--ink-faint);
+  background: transparent;
+  border: none;
+  cursor: pointer;
+  z-index: 1;
+}
+
+.msg-collapse:hover {
+  background: color-mix(in srgb, var(--ink) 8%, transparent);
+  color: var(--ink);
+}
+
+/* ---- R07：重要度徽标（与列表侧同一语义色 --destructive） ---- */
+
+.msg-importance {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex: none;
+  align-self: center;
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1.5;
+  color: var(--destructive);
+  background: color-mix(in srgb, var(--destructive) 10%, transparent);
+  border: 1px solid color-mix(in srgb, var(--destructive) 35%, transparent);
+  white-space: nowrap;
+}
+
+/* ---- V05：显示选项菜单 ---- */
+
+.reader-w4-menu {
+  width: 236px;
+  padding: 6px;
+  display: grid;
+  gap: 6px;
+}
+
+.reader-w4-menu-title {
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--ink-faint);
+  padding: 2px 6px 0;
+}
+
+.reader-w4-seg {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: 1fr;
+  gap: 4px;
+}
+
+.reader-w4-seg button {
+  border: 1px solid var(--border);
+  background: var(--popover);
+  border-radius: 7px;
+  padding: 4px 6px;
+  font-size: 12px;
+  color: var(--ink-dim);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.reader-w4-seg button.on {
+  background: var(--accent-tint);
+  border-color: var(--accent);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.reader-w4-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  text-align: left;
+  padding: 6px;
+  border-radius: 7px;
+  font-size: 12.5px;
+  color: var(--ink);
+  background: transparent;
+  border: none;
+  cursor: pointer;
+}
+
+.reader-w4-row:hover {
+  background: color-mix(in srgb, var(--ink) 5%, transparent);
+}
+
+/* 阅读字号：挂在 .reader-pane 上，只影响正文容器（medium 为默认，无类） */
+.reader-pane.w4-font-small .mail-html,
+.reader-pane.w4-font-small .mail-text {
+  font-size: 13px;
+}
+
+.reader-pane.w4-font-large .mail-html,
+.reader-pane.w4-font-large .mail-text {
+  font-size: 16.5px;
+}
+
+/* ---- V03：深色主题下浅背景邮件的反色适配 ----
+ * 整体 invert(1)+hue-rotate(180deg) 后图片会变成负片，
+ * 对 img 再套同一滤镜做二次反转还原原色（两次叠加≈恒等）。 */
+.mail-html-dark-safe {
+  filter: invert(1) hue-rotate(180deg);
+  /* 反色区强制深底深字：经反转后呈深底浅字，避免继承主题浅色文字被
+     反成深色而不可读；子元素的内联颜色不受影响（优先级更高）。 */
+  color: #1b1b1b;
+  background: #ffffff;
+}
+
+.mail-html-dark-safe img {
+  filter: invert(1) hue-rotate(180deg);
+}

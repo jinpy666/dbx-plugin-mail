@@ -1,0 +1,312 @@
+/**
+ * B7 阅读器外观域样式：会话内查找条 / 缩放 / 消息源码 / 附件预览层 / 打印。
+ *
+ * 由 Reader.tsx 以 `import '../styles/appearance.css'` 引入（style.css 归
+ * 其他批次所有，不经 @import 链）。全部只用本地主题变量，无外部资源。
+ */
+
+/* ---------- 会话内查找条 ---------- */
+
+.reader-find-bar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--hairline);
+  background: color-mix(in srgb, var(--accent) 5%, var(--view));
+}
+
+.reader-find-input {
+  flex: 1;
+  min-width: 0;
+  height: 28px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--view);
+  color: var(--ink);
+  font-size: 13px;
+}
+
+.reader-find-input:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-tint);
+}
+
+.reader-find-count {
+  min-width: 52px;
+  text-align: center;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink-dim);
+}
+
+.reader-find-count.empty {
+  color: var(--muted);
+}
+
+/* 文本节点高亮 mark（FindBar 动态插入，不碰 html.ts 清洗逻辑） */
+mark.reader-find-mark {
+  background: color-mix(in srgb, #ffd60a 42%, transparent);
+  color: inherit;
+  padding: 0 1px;
+  border-radius: 2px;
+}
+
+mark.reader-find-current {
+  background: var(--accent);
+  color: var(--accent-ink);
+}
+
+/* ---------- 缩放 ---------- */
+
+.reader-zoom-value {
+  min-width: 44px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  font-weight: 700;
+  color: var(--ink);
+}
+
+/* ---------- 消息源码 ---------- */
+
+.source-dialog {
+  width: min(920px, 100%);
+  height: min(680px, calc(100vh - 40px));
+}
+
+.source-subject {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.source-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.source-loading,
+.preview-loading {
+  display: grid;
+  place-items: center;
+  padding: 40px 0;
+  color: var(--ink-dim);
+}
+
+.source-truncated {
+  padding: 8px 12px;
+  border: 1px solid color-mix(in srgb, #e5a50a 45%, transparent);
+  border-radius: 8px;
+  background: color-mix(in srgb, #e5a50a 12%, transparent);
+  font-size: 12.5px;
+  color: var(--ink-dim);
+}
+
+.source-error,
+.preview-error {
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: color-mix(in srgb, #e01b24 10%, transparent);
+  color: var(--ink-dim);
+  font-size: 13px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.source-raw {
+  flex: 1;
+  min-height: 0;
+  margin: 0;
+  padding: 12px;
+  border: 1px solid var(--hairline);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--ink) 3.5%, var(--view));
+  overflow: auto;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace;
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-all;
+  color: var(--ink);
+  user-select: text;
+}
+
+.source-meta {
+  font-size: 12px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+/* ---------- 附件预览层 ---------- */
+
+.preview-overlay {
+  z-index: 47;
+}
+
+.preview-layer {
+  display: flex;
+  flex-direction: column;
+  width: min(960px, 100%);
+  height: min(720px, calc(100vh - 40px));
+  background: var(--popover);
+  border: 1px solid var(--border);
+  border-radius: var(--r-surface);
+  box-shadow: var(--shadow-pop);
+  overflow: hidden;
+  animation: pop 160ms cubic-bezier(0.2, 0.7, 0.3, 1);
+}
+
+.preview-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--hairline);
+}
+
+.preview-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13.5px;
+  font-weight: 700;
+}
+
+.preview-meta {
+  flex: none;
+  font-size: 12px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.preview-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: color-mix(in srgb, var(--ink) 4%, var(--view));
+}
+
+.preview-image {
+  margin: auto;
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+  border-radius: 6px;
+  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.22);
+}
+
+.preview-frame {
+  flex: 1;
+  width: 100%;
+  border: 0;
+  background: var(--view);
+}
+
+.preview-fallback {
+  display: grid;
+  place-items: center;
+  height: 100%;
+  padding: 20px;
+  color: var(--ink-dim);
+  font-size: 13px;
+}
+
+.preview-text {
+  flex: 1;
+  min-height: 0;
+  margin: 0;
+  padding: 14px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--ink);
+  user-select: text;
+}
+
+/* ---------- 打印：只打印 reader 内容 ---------- */
+
+@media print {
+  @page {
+    margin: 14mm;
+  }
+
+  html,
+  body {
+    overflow: visible !important;
+    height: auto !important;
+    background: #fff !important;
+  }
+
+  .app {
+    display: block !important;
+    height: auto !important;
+    overflow: visible !important;
+  }
+
+  /* 只保留 reader 滚动区内容，其余一律隐去 */
+  body * {
+    visibility: hidden !important;
+  }
+
+  .reader-scroll,
+  .reader-scroll * {
+    visibility: visible !important;
+  }
+
+  .reader-scroll {
+    position: absolute;
+    left: 0;
+    top: 0;
+    width: 100%;
+    padding: 0 !important;
+    overflow: visible !important;
+    background: #fff !important;
+  }
+
+  .reader-toolbar,
+  .reader-find-bar {
+    display: none !important;
+  }
+
+  /* 消息头不再需要点开态交互；收起的会话只留摘要行 */
+  .msg-head {
+    cursor: default;
+  }
+
+  .reply-box,
+  .remote-banner {
+    display: none !important;
+  }
+
+  .reader-inner {
+    zoom: 1 !important;
+    max-width: none !important;
+    margin: 0 !important;
+  }
+
+  .msg {
+    background: #fff !important;
+    break-inside: avoid;
+  }
+
+  mark.reader-find-mark,
+  mark.reader-find-current {
+    background: transparent !important;
+    color: inherit !important;
+  }
+}

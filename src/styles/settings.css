@@ -1,0 +1,459 @@
+/* settings：设置域（设置行/开关行/设置页 tab/账户列表与同步/Profile/规则面板） */
+/* 账户卡片里的「同步与存储」折叠区 */
+.acct-sync {
+  margin-top: 12px;
+  border-top: 1px solid var(--hairline);
+  padding-top: 8px;
+}
+
+.acct-sync-head {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 4px;
+  border-radius: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--secondary);
+}
+
+.acct-sync-head:hover {
+  background: var(--pill);
+  color: var(--ink);
+}
+
+.acct-sync-head .rot {
+  transform: rotate(90deg);
+}
+
+.acct-sync-head svg {
+  transition: transform 120ms ease;
+}
+
+.acct-folder-list {
+  padding: 2px 4px 4px;
+  max-height: 260px;
+  overflow-y: auto;
+}
+
+.acct-folder-head,
+.acct-folder-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 44px 44px;
+  align-items: center;
+  gap: 4px;
+}
+
+.acct-folder-head {
+  padding: 2px 6px 4px;
+  font-size: 10.5px;
+  color: var(--muted);
+  text-align: center;
+}
+
+.acct-folder-head span:first-child {
+  text-align: left;
+}
+
+.acct-folder-row {
+  min-height: 30px;
+  padding: 0 6px;
+  border-radius: 5px;
+  font-size: 12px;
+}
+
+.acct-folder-row:hover {
+  background: var(--pill);
+}
+
+.acct-folder-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--body-text);
+}
+
+.acct-folder-check {
+  display: grid;
+  place-items: center;
+}
+
+.acct-folder-check input {
+  width: 14px;
+  height: 14px;
+  accent-color: var(--primary);
+}
+
+.acct-sync-body {
+  display: grid;
+  gap: 4px;
+  padding: 4px 4px 2px;
+}
+
+.acct-set-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 36px;
+  font-size: 12.5px;
+  color: var(--body-text);
+}
+
+.acct-set-row .select {
+  max-width: 60%;
+}
+
+.tabs {
+  display: flex;
+  gap: 4px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--hairline);
+  overflow-x: auto;
+}
+
+.tab {
+  height: 30px;
+  padding: 0 13px;
+  border-radius: var(--r-pill);
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink-dim);
+  white-space: nowrap;
+}
+
+.tab:hover {
+  background: color-mix(in srgb, var(--ink) 6%, transparent);
+}
+
+.tab.active {
+  background: var(--accent-tint-strong);
+  color: var(--accent);
+}
+
+.setting-row {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 11px 0;
+  border-bottom: 1px solid var(--hairline);
+}
+
+.setting-row:last-child {
+  border-bottom: 0;
+}
+
+.setting-main {
+  flex: 1;
+  min-width: 0;
+}
+
+.setting-name {
+  font-size: 13.5px;
+  font-weight: 600;
+}
+
+.setting-desc {
+  font-size: 11.5px;
+  color: var(--ink-dim);
+  margin-top: 2px;
+  line-height: 1.5;
+}
+
+.setting-control {
+  flex: none;
+  min-width: 140px;
+  display: flex;
+  justify-content: flex-end;
+}
+
+/* 账户卡片（设置里的账户列表） */
+.account-card {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px;
+  border-radius: var(--r-card);
+  border: 1px solid var(--hairline);
+  margin-bottom: 10px;
+}
+
+.account-card .grow {
+  flex: 1;
+  min-width: 0;
+}
+
+.acct-title {
+  font-size: 13.5px;
+  font-weight: 700;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.acct-sub {
+  font-size: 11.5px;
+  color: var(--ink-dim);
+  margin-top: 2px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.addr-avatar {
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  color: #fff;
+  font-size: 12.5px;
+  font-weight: 700;
+  flex: none;
+}
+
+.setting-block {
+  margin: 6px 0 14px;
+  padding-top: 14px;
+  border-top: 1px solid var(--hairline);
+}
+
+.setting-block-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.profile-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 10px;
+}
+
+.profile-item {
+  display: flex;
+  align-items: center;
+  border: 1px solid transparent;
+  border-radius: 8px;
+}
+
+.profile-item.active {
+  background: var(--accent-tint);
+  border-color: color-mix(in srgb, var(--accent) 25%, transparent);
+}
+
+.profile-pick {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  font-size: 13px;
+  text-align: left;
+}
+
+.profile-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  flex: none;
+}
+
+.profile-count {
+  font-size: 11.5px;
+  color: var(--ink-faint);
+  white-space: nowrap;
+}
+
+.profile-accounts {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 10px;
+  padding-left: 4px;
+}
+
+.profile-account {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--ink-dim);
+}
+
+.profile-account input {
+  accent-color: var(--accent);
+}
+
+.license-tag {
+  display: inline-flex;
+  align-items: center;
+  height: 26px;
+  margin-right: 8px;
+  padding: 0 10px;
+  border-radius: var(--r-pill);
+  background: var(--pill);
+  color: var(--ink-dim);
+  font-size: 11.5px;
+  font-weight: 700;
+}
+
+.setting-control {
+  gap: 8px;
+}
+
+/* ---------------- 设置 → 规则 ---------------- */
+
+.rules-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.rules-list {
+  border: 1px solid var(--border);
+  border-radius: var(--r-card);
+  overflow: hidden;
+}
+
+.rule-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 12px;
+  background: var(--view);
+}
+
+.rule-row + .rule-row {
+  border-top: 1px solid var(--hairline);
+}
+
+.rule-row.off .rule-name,
+.rule-row.off .rule-meta {
+  color: var(--ink-faint);
+}
+
+.rule-main {
+  flex: 1;
+  min-width: 0;
+}
+
+.rule-name {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.rule-meta {
+  margin-top: 2px;
+  font-size: 11.5px;
+  color: var(--secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.rule-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.rule-confirm {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--secondary);
+  white-space: nowrap;
+}
+
+.rules-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding: 28px 16px;
+  text-align: center;
+  border: 1px dashed var(--border);
+  border-radius: var(--r-card);
+  color: var(--secondary);
+}
+
+.rule-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-card);
+  background: var(--surface-raised);
+}
+
+.rule-editor-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.rule-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.rule-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--heading);
+}
+
+.rule-condition {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.rule-condition > .select {
+  width: auto;
+  min-width: 104px;
+}
+
+.rule-condition > .input {
+  flex: 1;
+  min-width: 96px;
+}
+
+.rule-negate {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11.5px;
+  color: var(--secondary);
+  white-space: nowrap;
+  user-select: none;
+}
+
+.rule-editor-foot {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.rule-error {
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--destructive);
+}
+

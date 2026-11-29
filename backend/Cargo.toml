@@ -1,10 +1,15 @@
 [package]
 name = "dbx-mail-backend"
-version = "0.1.5"
+version = "0.1.8"
 edition = "2021"
 rust-version = "1.88"
 description = "DBX 邮件插件原生 Sidecar：IMAP 同步、SMTP 投递、SQLite 缓存与附件文件读写"
-license = "GPL-3.0-or-later"
+license = "AGPL-3.0-only"
+
+# 独立 workspace 根：使下面的 [patch.crates-io] 生效（单 package 清单里的
+# [patch] 属于「当前 workspace」，没有 [workspace] 时会解析到上游 crates.io
+# 的 jmap-client 0.4.4，与本引擎依赖的 0.4.2 补丁版冲突）。
+[workspace]
 
 [[bin]]
 name = "backend"
@@ -13,7 +18,9 @@ path = "src/main.rs"
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-rusqlite = { version = "0.32", features = ["bundled"] }
+# 0.41 与 flectar-mail-core 对齐：两版 libsqlite3-sys 都 `links = "sqlite3"`，
+# 同图共存会被 cargo 直接拒绝（P0 报告 §5 已列为必须收敛项）。
+rusqlite = { version = "0.41", features = ["bundled"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "io-util", "sync", "fs"] }
 async-imap = { version = "0.12", default-features = false, features = ["runtime-tokio"] }
 async-channel = "2"
@@ -34,6 +41,20 @@ rand = "0.8"
 sha2 = "0.10"
 urlencoding = "2"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+
+# 邮件引擎（P1：仅脚手架接入，业务方法仍在 legacy 模块）。vendor 子树由
+# scripts/vendor-flectar.sh 生成；不要手改 crates/ 下的上游源码。
+flectar-mail-core = { path = "../vendor/flectar/crates/flectar-mail-core" }
+# 必须精确 =0.4.2：配合同名 [patch]，否则解析到 crates.io 0.4.4（缺 proxy()）。
+jmap-client = { version = "=0.4.2", default-features = false, features = ["async", "ring"] }
+
+# 补丁版 jmap-client 随 core 一起 vendor（ClientBuilder::proxy 只在 0.4.2 补丁里）。
+[patch.crates-io]
+jmap-client = { path = "../vendor/flectar/crates/jmap-client" }
+
+# PGP 桥（engine/pgp.rs）：Unix 下口令走 fd 3 匿名管道（pre_exec dup2）。
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 keyring = { version = "3", features = ["windows-native"] }

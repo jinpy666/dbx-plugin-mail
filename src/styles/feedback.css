@@ -1,0 +1,360 @@
+/* feedback：B5 通用撤销条 / 应用内通知中心 / 已读回执应答卡
+ * （组件各自 import 本文件；主题令牌沿用 base.css 的 CSS 变量） */
+
+/* ---------------- 通用撤销条 ---------------- */
+
+.undo-bar {
+  position: fixed;
+  left: 50%;
+  bottom: 22px;
+  transform: translateX(-50%);
+  z-index: 45;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  max-width: min(460px, calc(100vw - 48px));
+  padding: 9px 10px 9px 14px;
+  border-radius: 999px;
+  background: var(--window);
+  border: 1px solid var(--border);
+  box-shadow: 0 8px 28px rgb(0 0 0 / 18%);
+  font-size: 13px;
+}
+
+.undo-bar-icon {
+  color: var(--accent, var(--primary));
+  flex: none;
+}
+
+.undo-bar-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ink);
+}
+
+.undo-bar-action {
+  flex: none;
+  border: 0;
+  background: var(--primary);
+  color: var(--primary-ink);
+  font-size: 12.5px;
+  font-weight: 600;
+  padding: 5px 12px;
+  border-radius: 999px;
+  cursor: pointer;
+}
+
+.undo-bar-action:hover {
+  filter: brightness(1.06);
+}
+
+.undo-bar-close {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.undo-bar-close:hover {
+  background: var(--pill);
+  color: var(--ink);
+}
+
+/* ---------------- 通知中心：铃铛 + 面板 ---------------- */
+
+.notify-bell-wrap {
+  position: fixed;
+  top: 7px;
+  right: 48px;
+  z-index: 60;
+}
+
+.notify-bell {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  border: 0;
+  border-radius: var(--r-btn, 8px);
+  background: transparent;
+  color: var(--ink-dim);
+  cursor: pointer;
+}
+
+.notify-bell:hover,
+.notify-bell.has-unread {
+  color: var(--ink);
+  background: var(--pill);
+}
+
+.notify-bell-badge {
+  position: absolute;
+  top: 2px;
+  right: 1px;
+  min-width: 14px;
+  height: 14px;
+  padding: 0 3px;
+  border-radius: 999px;
+  background: var(--primary);
+  color: var(--primary-ink);
+  font-size: 9.5px;
+  font-weight: 700;
+  line-height: 14px;
+  text-align: center;
+}
+
+.notify-panel {
+  position: absolute;
+  top: 36px;
+  right: 0;
+  width: 340px;
+  max-height: 440px;
+  display: flex;
+  flex-direction: column;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--window);
+  box-shadow: 0 12px 36px rgb(0 0 0 / 20%);
+  overflow: hidden;
+}
+
+.notify-panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--border);
+}
+
+.notify-panel-title {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.notify-read-all {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border: 0;
+  background: transparent;
+  color: var(--ink-dim);
+  font-size: 12px;
+  cursor: pointer;
+  padding: 3px 6px;
+  border-radius: 6px;
+}
+
+.notify-read-all:hover:not(:disabled) {
+  background: var(--pill);
+  color: var(--ink);
+}
+
+.notify-read-all:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.notify-list {
+  overflow-y: auto;
+}
+
+.notify-item {
+  display: flex;
+  align-items: stretch;
+  gap: 4px;
+  width: 100%;
+  padding: 8px 10px 8px 12px;
+  border: 0;
+  border-bottom: 1px solid var(--border);
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+}
+
+.notify-item:last-of-type {
+  border-bottom: 0;
+}
+
+button.notify-item:hover {
+  background: var(--pill);
+}
+
+div.notify-item:hover {
+  background: var(--pill);
+}
+
+.notify-item.is-muted {
+  opacity: 0.55;
+}
+
+.notify-item.is-unread {
+  background: color-mix(in srgb, var(--primary) 7%, transparent);
+}
+
+.notify-item.is-unread .notify-item-subject {
+  font-weight: 600;
+}
+
+.notify-item.is-unread::before {
+  content: '';
+  align-self: center;
+  width: 6px;
+  height: 6px;
+  margin-left: -8px;
+  margin-right: 2px;
+  border-radius: 50%;
+  background: var(--primary);
+  flex: none;
+}
+
+.notify-item-main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+  border: 0;
+  background: transparent;
+  padding: 0;
+  text-align: left;
+  cursor: pointer;
+}
+
+.notify-item-top {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.notify-item-sender {
+  font-size: 12.5px;
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.notify-item-time {
+  flex: none;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.notify-item-subject {
+  font-size: 12.5px;
+  color: var(--ink-dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.notify-summary .notify-item-subject {
+  color: var(--ink);
+  font-weight: 600;
+  white-space: normal;
+}
+
+.notify-item-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.notify-item-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+}
+
+.notify-icon-btn {
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.notify-icon-btn:hover {
+  background: var(--window);
+  color: var(--ink);
+}
+
+.notify-empty {
+  padding: 22px 12px;
+  text-align: center;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+
+.notify-collapse {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  width: 100%;
+  padding: 7px;
+  border: 0;
+  border-top: 1px solid var(--border);
+  background: transparent;
+  color: var(--ink-dim);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.notify-collapse:hover {
+  background: var(--pill);
+  color: var(--ink);
+}
+
+/* ---------------- 已读回执应答卡 ---------------- */
+
+.receipt-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin: 2px 0 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--primary) 35%, var(--border));
+  background: color-mix(in srgb, var(--primary) 6%, var(--window));
+}
+
+.receipt-card-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  font-size: 12.5px;
+  color: var(--ink-dim);
+}
+
+.receipt-card-text strong {
+  font-size: 13px;
+  color: var(--ink);
+}
+
+.receipt-card-actions {
+  display: flex;
+  gap: 8px;
+  flex: none;
+}

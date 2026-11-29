@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { CheckCircle2, ChevronDown, ExternalLink, Loader2, Plus, Server, X } from 'lucide-react'
+import { CheckCircle2, ChevronDown, ExternalLink, Loader2, Mailbox as MailboxIcon, Plus, Search, Server, X } from 'lucide-react'
 import { toast } from 'sonner'
 import { t } from '../lib/i18n'
 import * as api from '../lib/rpc'
@@ -14,15 +14,17 @@ interface FormState {
   imapHost: string
   imapPort: number
   imapSecurity: string
+  pop3Host: string
+  pop3Port: number
+  pop3Security: string
   smtpHost: string
   smtpPort: number
   smtpSecurity: string
+  jmapUrl: string
+  jmapUsername: string
   signature: string
   tenantId: string
   clientId: string
-  graphMode: 'browser' | 'app'
-  clientSecret: string
-  userId: string
 }
 
 const EMPTY: FormState = {
@@ -32,30 +34,43 @@ const EMPTY: FormState = {
   imapHost: '',
   imapPort: 993,
   imapSecurity: 'tls',
+  pop3Host: '',
+  pop3Port: 995,
+  pop3Security: 'tls',
   smtpHost: '',
   smtpPort: 465,
   smtpSecurity: 'tls',
+  jmapUrl: '',
+  jmapUsername: '',
   signature: '',
   tenantId: 'common',
   clientId: '',
-  graphMode: 'browser',
-  clientSecret: '',
-  userId: '',
 }
 
-type ProviderChoice = 'auto' | 'imap' | 'graph'
+/**
+ * W5-B：按邮箱域名猜的 JMAP 会话地址形状。命中说明当前值是自动预填的
+ * （而非用户手改），换域名时允许覆盖；用户自定义值永不覆盖。
+ */
+const JMAP_URL_GUESS_RE = /^https:\/\/jmap\.[^/]+\/\.well-known\/jmap$/
+
+/** W4-D：账户类型五选（IMAP/JMAP/Graph/POP3/本地邮件）。 */
+type ProviderChoice = 'imap' | 'jmap' | 'graph' | 'pop3' | 'local'
 type AuthPhase = 'idle' | 'auth' | 'done' | 'failed'
+
+const TYPE_CHOICES: ProviderChoice[] = ['imap', 'jmap', 'graph', 'pop3', 'local']
 
 export function AccountWizard() {
   const locale = useUI((state) => state.locale)
   const closeDialog = useUI((state) => state.closeDialog)
   const addAccount = useMail((state) => state.addAccount)
+  const reloadMeta = useMail((state) => state.reloadMeta)
   const [form, setForm] = useState<FormState>(EMPTY)
   const [presets, setPresets] = useState<ProviderPreset[]>([])
-  const [providerChoice, setProviderChoice] = useState<ProviderChoice>('auto')
+  const [providerChoice, setProviderChoice] = useState<ProviderChoice>('imap')
   const [advanced, setAdvanced] = useState(false)
   const [testing, setTesting] = useState(false)
   const [busy, setBusy] = useState(false)
+  const [discovering, setDiscovering] = useState(false)
   const [lines, setLines] = useState<string[]>([])
   const [error, setError] = useState('')
   const [authPhase, setAuthPhase] = useState<AuthPhase>('idle')
@@ -83,11 +98,13 @@ export function AccountWizard() {
       ),
     [presets, domain],
   )
-  const isGraph =
-    providerChoice === 'graph' || (providerChoice === 'auto' && matched?.provider === 'graph')
+  const isGraph = providerChoice === 'graph'
+  const isLocal = providerChoice === 'local'
+  const isPop3 = providerChoice === 'pop3'
+  const isJmap = providerChoice === 'jmap'
 
   useEffect(() => {
-    if (!matched || providerChoice !== 'auto' || matched.provider === 'graph') return
+    if (!matched || providerChoice !== 'imap' || matched.provider === 'graph') return
     setForm((state) => ({
       ...state,
       imapHost: matched.imapHost,
@@ -98,6 +115,18 @@ export function AccountWizard() {
       smtpSecurity: matched.smtpSecurity,
     }))
   }, [matched, providerChoice])
+
+  /** W5-B：JMAP 建号。按邮箱域名预填 well-known 会话地址与用户名（手改值不覆盖）。 */
+  useEffect(() => {
+    if (providerChoice !== 'jmap' || !domain.includes('.')) return
+    const guess = `https://jmap.${domain}/.well-known/jmap`
+    setForm((state) => ({
+      ...state,
+      jmapUrl: !state.jmapUrl || JMAP_URL_GUESS_RE.test(state.jmapUrl) ? guess : state.jmapUrl,
+      jmapUsername:
+        !state.jmapUsername || state.jmapUsername === state.email ? state.email : state.jmapUsername,
+    }))
+  }, [providerChoice, domain])
 
   const update = (patch: Partial<FormState>) => setForm((state) => ({ ...state, ...patch }))
 
@@ -120,25 +149,91 @@ export function AccountWizard() {
     smtpSecurity: form.smtpSecurity,
   })
 
+  const pop3Payload = () => ({
+    ...basePayload(),
+    password: form.password,
+    pop3Host: form.pop3Host.trim(),
+    pop3Port: form.pop3Port,
+    pop3Security: form.pop3Security,
+    smtpHost: form.smtpHost.trim(),
+    smtpPort: form.smtpPort,
+    smtpSecurity: form.smtpSecurity,
+  })
+
+  /** W5-B：JMAP 建号载荷。用户名留空时回退邮箱地址（与后端语义一致）。 */
+  const jmapPayload = () => ({
+    email: form.email.trim(),
+    displayName: form.displayName.trim(),
+    jmapUrl: form.jmapUrl.trim(),
+    username: form.jmapUsername.trim() || form.email.trim(),
+    password: form.password,
+  })
+
   const graphPayload = (oauthState: string) => ({
     ...basePayload(),
     provider: 'graph',
     tenantId: form.tenantId.trim() || 'common',
     clientId: form.clientId.trim(),
-    ...(form.clientSecret.trim() ? { clientSecret: form.clientSecret.trim() } : {}),
     oauthState,
   })
 
-  /** 纯后台接入（client_credentials）：无浏览器交互，直接访问 userId 邮箱 */
-  const graphAppPayload = () => ({
-    ...basePayload(),
-    provider: 'graph',
-    tenantId: form.tenantId.trim() || 'common',
-    clientId: form.clientId.trim(),
-    clientSecret: form.clientSecret.trim(),
-    userId: (form.userId.trim() || form.email.trim()),
-    verify: true,
-  })
+  /** W4-D：自动发现（Thunderbird autoconfig）。成功按协议回填入站/出站字段。 */
+  const runAutodiscover = async () => {
+    const email = form.email.trim()
+    if (!email.includes('@') || !(email.split('@')[1] ?? '').includes('.')) return
+    setDiscovering(true)
+    setError('')
+    try {
+      const result = await api.accountAutodiscover(email)
+      const incoming = result.incoming
+      if (incoming) {
+        if (incoming.protocol === 'pop3') {
+          setProviderChoice('pop3')
+          update({
+            pop3Host: incoming.host,
+            pop3Port: incoming.port,
+            pop3Security: incoming.security,
+          })
+        } else {
+          setProviderChoice('imap')
+          update({
+            imapHost: incoming.host,
+            imapPort: incoming.port,
+            imapSecurity: incoming.security,
+          })
+        }
+      }
+      const outgoing = result.outgoing
+      if (outgoing) {
+        update({
+          smtpHost: outgoing.host,
+          smtpPort: outgoing.port,
+          smtpSecurity: outgoing.security,
+        })
+      }
+      toast.success(t(locale, 'acct.autodiscoverOk'))
+    } catch (cause) {
+      toast.error(cause instanceof Error ? cause.message : String(cause))
+    } finally {
+      setDiscovering(false)
+    }
+  }
+
+  /** W4-D：本地邮件一键建号（幂等）。 */
+  const createLocalMail = async () => {
+    setBusy(true)
+    setError('')
+    try {
+      const result = await api.accountLocalMail()
+      await reloadMeta()
+      toast.success(`${t(locale, 'acct.localMailOk')} (#${result.accountId})`)
+      closeDialog()
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : String(cause))
+    } finally {
+      setBusy(false)
+    }
+  }
 
   const test = async () => {
     if (!form.email.includes('@') || !form.password) {
@@ -172,7 +267,7 @@ export function AccountWizard() {
     setError('')
     setAuthPhase('auth')
     try {
-      const begin = await api.oauthBegin(form.tenantId.trim() || 'common', form.clientId.trim(), form.clientSecret.trim() || undefined)
+      const begin = await api.oauthBegin(form.tenantId.trim() || 'common', form.clientId.trim())
       authStateRef.current = begin.state
       setAuthUrl(begin.authorizeUrl)
       window.open(begin.authorizeUrl, '_blank', 'noopener')
@@ -204,28 +299,78 @@ export function AccountWizard() {
     }
   }
 
+  const addPop3 = async () => {
+    if (!form.pop3Host.trim()) {
+      setError(t(locale, 'acct.pop3Required'))
+      setAdvanced(true)
+      return
+    }
+    setBusy(true)
+    setError('')
+    try {
+      await api.accountCreatePop3(pop3Payload())
+      await reloadMeta()
+      void useMail.getState().sync()
+      toast.success(t(locale, 'wizard.added'))
+      closeDialog()
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : String(cause))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  /** W5-B：JMAP 密码建号。URL/用户名前端预校验，后端同款校验兜底。 */
+  const addJmap = async () => {
+    const jmapUrl = form.jmapUrl.trim()
+    if (!jmapUrl) {
+      setError(t(locale, 'acct.jmapUrlRequired'))
+      return
+    }
+    if (!/^https?:\/\//i.test(jmapUrl)) {
+      setError(t(locale, 'acct.jmapUrlInvalid'))
+      return
+    }
+    setBusy(true)
+    setError('')
+    try {
+      const result = await api.accountCreateJmap(jmapPayload())
+      await reloadMeta()
+      void useMail.getState().sync()
+      toast.success(`${t(locale, 'acct.jmapCreated')} (#${result.accountId})`)
+      closeDialog()
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : String(cause))
+    } finally {
+      setBusy(false)
+    }
+  }
+
   const submit = async () => {
     if (isGraph) {
-      if (form.graphMode === 'app') {
-        // 纯后台接入：无浏览器交互，直接创建并验证
-        if (!form.clientSecret.trim()) {
-          setError(t(locale, 'wizard.clientSecretRequired'))
-          return
-        }
-        setBusy(true)
-        setError('')
-        try {
-          await addAccount(graphAppPayload())
-          toast.success(t(locale, 'wizard.added'))
-          closeDialog()
-        } catch (cause) {
-          setError(cause instanceof Error ? cause.message : String(cause))
-        } finally {
-          setBusy(false)
-        }
+      // 上游只支持浏览器授权（公共客户端 + PKCE）；纯后台 client_credentials
+      // 不再是选项，避免用户建出一个新引擎不会同步的账户。
+      await authorizeAndAdd()
+      return
+    }
+    if (isLocal) {
+      await createLocalMail()
+      return
+    }
+    if (isJmap) {
+      if (!form.email.includes('@') || !form.password) {
+        setError(t(locale, 'wizard.required'))
         return
       }
-      await authorizeAndAdd()
+      await addJmap()
+      return
+    }
+    if (isPop3) {
+      if (!form.email.includes('@') || !form.password) {
+        setError(t(locale, 'wizard.required'))
+        return
+      }
+      await addPop3()
       return
     }
     if (!form.email.includes('@') || !form.password) {
@@ -255,6 +400,14 @@ export function AccountWizard() {
     }
   }
 
+  const typeLabel = (choice: ProviderChoice): string => {
+    if (choice === 'imap') return t(locale, 'wizard.provider.imap')
+    if (choice === 'graph') return t(locale, 'wizard.provider.graph')
+    if (choice === 'jmap') return t(locale, 'acct.typeJmap')
+    if (choice === 'pop3') return t(locale, 'acct.typePop3')
+    return t(locale, 'acct.localMail')
+  }
+
   return (
     <div className="overlay" style={{ zIndex: 45 }}>
       <div className="dialog md">
@@ -268,18 +421,98 @@ export function AccountWizard() {
 
         <div className="dialog-body">
           <div className="field">
-            <span className="field-label">{t(locale, 'wizard.email')}</span>
-            <input
-              className="input"
-              autoFocus
-              value={form.email}
-              placeholder="name@example.com"
-              onChange={(event) => update({ email: event.target.value })}
-              onKeyDown={(event) => {
-                if (event.key === 'Enter' && !isGraph) void submit()
-              }}
-            />
+            <span className="field-label">{t(locale, 'wizard.provider')}</span>
+            <div className="field-row" data-test="wizard-types" style={{ flexWrap: 'wrap', marginBottom: 4 }}>
+              {TYPE_CHOICES.map((choice) => (
+                <button
+                  key={choice}
+                  type="button"
+                  className={`btn btn-sm${providerChoice === choice ? ' btn-primary' : ''}`}
+                  data-test={`wizard-type-${choice}`}
+                  onClick={() => {
+                    setProviderChoice(choice)
+                    setAuthPhase('idle')
+                    setError('')
+                  }}
+                >
+                  {choice === 'local' && <MailboxIcon size={13} />}
+                  {typeLabel(choice)}
+                </button>
+              ))}
+            </div>
+            <span className="hint">
+              {isLocal
+                ? t(locale, 'acct.localMailDesc')
+                : isJmap
+                  ? t(locale, 'acct.jmapHint')
+                  : isPop3
+                    ? t(locale, 'acct.pop3Hint')
+                    : t(locale, 'wizard.providerHint')}
+            </span>
           </div>
+
+          {!isLocal && (
+            <div className="field">
+              <span className="field-label">{t(locale, 'wizard.email')}</span>
+              <div className="field-row">
+                <input
+                  className="input"
+                  autoFocus
+                  value={form.email}
+                  placeholder="name@example.com"
+                  onChange={(event) => update({ email: event.target.value })}
+                  onKeyDown={(event) => {
+                    if (event.key === 'Enter' && !isGraph) void submit()
+                  }}
+                />
+                {(providerChoice === 'imap' || providerChoice === 'pop3') && (
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    data-test="wizard-autodiscover"
+                    disabled={discovering || !form.email.includes('@')}
+                    title={t(locale, 'acct.autodiscover')}
+                    onClick={() => void runAutodiscover()}
+                  >
+                    {discovering ? <Loader2 size={13} className="spin" /> : <Search size={13} />}
+                    {discovering ? t(locale, 'acct.autodiscovering') : t(locale, 'acct.autodiscover')}
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
+          {isJmap && (
+            <>
+              <div className="field">
+                <span className="field-label">{t(locale, 'acct.jmapUrl')}</span>
+                <input
+                  className="input"
+                  data-test="wizard-jmap-url"
+                  value={form.jmapUrl}
+                  placeholder="https://jmap.example.com/.well-known/jmap"
+                  onChange={(event) => update({ jmapUrl: event.target.value })}
+                  onKeyDown={(event) => {
+                    if (event.key === 'Enter') void submit()
+                  }}
+                />
+                <span className="hint">{t(locale, 'acct.jmapUrlHint')}</span>
+              </div>
+              <div className="field">
+                <span className="field-label">{t(locale, 'acct.jmapUsername')}</span>
+                <input
+                  className="input"
+                  data-test="wizard-jmap-username"
+                  value={form.jmapUsername}
+                  placeholder={form.email || 'name@example.com'}
+                  onChange={(event) => update({ jmapUsername: event.target.value })}
+                  onKeyDown={(event) => {
+                    if (event.key === 'Enter') void submit()
+                  }}
+                />
+              </div>
+            </>
+          )}
 
           {isGraph ? (
             <>
@@ -306,50 +539,6 @@ export function AccountWizard() {
                 />
                 <span className="hint">{t(locale, 'wizard.clientIdHint')}</span>
               </div>
-              <div className="field">
-                <span className="field-label">{t(locale, 'wizard.graphMode')}</span>
-                <select
-                  className="select"
-                  value={form.graphMode}
-                  onChange={(event) => update({ graphMode: event.target.value as 'browser' | 'app' })}
-                >
-                  <option value="browser">{t(locale, 'wizard.graphMode.browser')}</option>
-                  <option value="app">{t(locale, 'wizard.graphMode.app')}</option>
-                </select>
-              </div>
-              <div className="field">
-                <span className="field-label">
-                  {t(locale, 'wizard.clientSecret')}
-                  {form.graphMode === 'app' ? ' *' : ''}
-                </span>
-                <input
-                  className="input"
-                  type="password"
-                  value={form.clientSecret}
-                  onChange={(event) => update({ clientSecret: event.target.value })}
-                  onKeyDown={(event) => {
-                    if (event.key === 'Enter') void submit()
-                  }}
-                />
-                <span className="hint">
-                  {t(locale, form.graphMode === 'app' ? 'wizard.clientSecretHint.app' : 'wizard.clientSecretHint.browser')}
-                </span>
-              </div>
-              {form.graphMode === 'app' && (
-                <div className="field">
-                  <span className="field-label">{t(locale, 'wizard.userId')}</span>
-                  <input
-                    className="input"
-                    value={form.userId}
-                    placeholder={form.email}
-                    onChange={(event) => update({ userId: event.target.value })}
-                    onKeyDown={(event) => {
-                      if (event.key === 'Enter') void submit()
-                    }}
-                  />
-                  <span className="hint">{t(locale, 'wizard.userIdHint')}</span>
-                </div>
-              )}
               <div
                 style={{
                   display: 'flex',
@@ -363,10 +552,10 @@ export function AccountWizard() {
                   lineHeight: 1.55,
                 }}
               >
-                <CheckCircle2 size={14} style={{ marginTop: 1, flex: 'none' }} />
-                <span>{t(locale, form.graphMode === 'app' ? 'wizard.appGuide' : 'wizard.azureGuide')}</span>
+                <ShieldHint />
+                <span>{t(locale, 'wizard.azureGuide')}</span>
               </div>
-              {authPhase === 'auth' && authUrl && (
+              {authUrl && (
                 <div className="field">
                   <span className="field-label">{t(locale, 'wizard.authWaiting')}</span>
                   <div className="field-row">
@@ -384,22 +573,36 @@ export function AccountWizard() {
                 </div>
               )}
             </>
+          ) : isLocal ? (
+            <div
+              style={{
+                display: 'flex',
+                gap: 8,
+                padding: '9px 11px',
+                borderRadius: 10,
+                background: 'var(--accent-tint)',
+                color: 'var(--accent)',
+                fontSize: 12.5,
+                marginBottom: 12,
+              }}
+            >
+              <MailboxIcon size={14} style={{ marginTop: 1, flex: 'none' }} />
+              <span>{t(locale, 'acct.localMailDesc')}</span>
+            </div>
           ) : (
-            <>
-              <div className="field">
-                <span className="field-label">{t(locale, 'wizard.password')}</span>
-                <input
-                  className="input"
-                  type="password"
-                  value={form.password}
-                  onChange={(event) => update({ password: event.target.value })}
-                  onKeyDown={(event) => {
-                    if (event.key === 'Enter') void submit()
-                  }}
-                />
-                <span className="hint">{t(locale, 'wizard.passwordHint')}</span>
-              </div>
-            </>
+            <div className="field">
+              <span className="field-label">{t(locale, 'wizard.password')}</span>
+              <input
+                className="input"
+                type="password"
+                value={form.password}
+                onChange={(event) => update({ password: event.target.value })}
+                onKeyDown={(event) => {
+                  if (event.key === 'Enter') void submit()
+                }}
+              />
+              <span className="hint">{t(locale, 'wizard.passwordHint')}</span>
+            </div>
           )}
 
           <div className="field">
@@ -411,7 +614,7 @@ export function AccountWizard() {
             />
           </div>
 
-          {matched && providerChoice === 'auto' && (
+          {matched && providerChoice === 'imap' && (
             <div
               style={{
                 display: 'flex',
@@ -432,58 +635,55 @@ export function AccountWizard() {
             </div>
           )}
 
-          <button
-            className="btn btn-ghost btn-sm"
-            style={{ marginBottom: advanced ? 10 : 4 }}
-            onClick={() => setAdvanced(!advanced)}
-          >
-            <Server size={13} />
-            {advanced ? t(locale, 'action.hideDetails') : t(locale, 'wizard.advanced')}
-            <ChevronDown size={13} style={{ transform: advanced ? 'rotate(180deg)' : 'none' }} />
-          </button>
+          {!isLocal && !isGraph && !isJmap && (
+            <>
+              <button
+                className="btn btn-ghost btn-sm"
+                style={{ marginBottom: advanced ? 10 : 4 }}
+                onClick={() => setAdvanced(!advanced)}
+              >
+                <Server size={13} />
+                {advanced ? t(locale, 'action.hideDetails') : t(locale, 'wizard.advanced')}
+                <ChevronDown size={13} style={{ transform: advanced ? 'rotate(180deg)' : 'none' }} />
+              </button>
 
-          {advanced && (
-            <div className="fade-in">
-              <div className="field">
-                <span className="field-label">{t(locale, 'wizard.provider')}</span>
-                <select
-                  className="select"
-                  value={providerChoice}
-                  onChange={(event) => {
-                    setProviderChoice(event.target.value as ProviderChoice)
-                    setAuthPhase('idle')
-                    setError('')
-                  }}
-                >
-                  <option value="auto">{t(locale, 'wizard.provider.auto')}</option>
-                  <option value="imap">{t(locale, 'wizard.provider.imap')}</option>
-                  <option value="graph">{t(locale, 'wizard.provider.graph')}</option>
-                </select>
-                <span className="hint">{t(locale, 'wizard.providerHint')}</span>
-              </div>
-
-              {!isGraph && (
-                <>
+              {advanced && (
+                <div className="fade-in">
                   <div className="field-label" style={{ marginBottom: 6 }}>
-                    {t(locale, 'wizard.imap')}
+                    {isPop3 ? t(locale, 'acct.pop3Host') : t(locale, 'wizard.imap')}
                   </div>
                   <div className="field-row" style={{ marginBottom: 12 }}>
                     <input
                       className="input"
-                      placeholder="imap.example.com"
-                      value={form.imapHost}
-                      onChange={(event) => update({ imapHost: event.target.value })}
+                      data-test={isPop3 ? 'wizard-pop3-host' : undefined}
+                      placeholder={isPop3 ? 'pop.example.com' : 'imap.example.com'}
+                      value={isPop3 ? form.pop3Host : form.imapHost}
+                      onChange={(event) =>
+                        update(isPop3 ? { pop3Host: event.target.value } : { imapHost: event.target.value })
+                      }
                     />
                     <input
                       className="input"
                       type="number"
-                      value={form.imapPort}
-                      onChange={(event) => update({ imapPort: Number(event.target.value) || 993 })}
+                      value={isPop3 ? form.pop3Port : form.imapPort}
+                      onChange={(event) =>
+                        update(
+                          isPop3
+                            ? { pop3Port: Number(event.target.value) || 995 }
+                            : { imapPort: Number(event.target.value) || 993 },
+                        )
+                      }
                     />
                     <select
                       className="select"
-                      value={form.imapSecurity}
-                      onChange={(event) => update({ imapSecurity: event.target.value })}
+                      value={isPop3 ? form.pop3Security : form.imapSecurity}
+                      onChange={(event) =>
+                        update(
+                          isPop3
+                            ? { pop3Security: event.target.value }
+                            : { imapSecurity: event.target.value },
+                        )
+                      }
                     >
                       <option value="tls">{t(locale, 'wizard.security.tls')}</option>
                       <option value="starttls">{t(locale, 'wizard.security.starttls')}</option>
@@ -517,18 +717,18 @@ export function AccountWizard() {
                       <option value="none">{t(locale, 'wizard.security.none')}</option>
                     </select>
                   </div>
-                </>
-              )}
 
-              <div className="field">
-                <span className="field-label">{t(locale, 'settings.signature')}</span>
-                <textarea
-                  className="input"
-                  value={form.signature}
-                  onChange={(event) => update({ signature: event.target.value })}
-                />
-              </div>
-            </div>
+                  <div className="field">
+                    <span className="field-label">{t(locale, 'settings.signature')}</span>
+                    <textarea
+                      className="input"
+                      value={form.signature}
+                      onChange={(event) => update({ signature: event.target.value })}
+                    />
+                  </div>
+                </div>
+              )}
+            </>
           )}
 
           {error && (
@@ -544,7 +744,7 @@ export function AccountWizard() {
         </div>
 
         <div className="dialog-foot">
-          {!isGraph && (
+          {providerChoice === 'imap' && (
             <button className="btn btn-ghost" onClick={() => void test()} disabled={testing}>
               {testing ? <Loader2 size={13} className="spin" /> : <Server size={13} />}
               {testing ? t(locale, 'wizard.testing') : t(locale, 'wizard.test')}
@@ -554,18 +754,32 @@ export function AccountWizard() {
           <button className="btn" onClick={closeDialog}>
             {t(locale, 'action.cancel')}
           </button>
-          <button className="btn btn-primary" onClick={() => void submit()} disabled={busy || authPhase === 'auth'}>
+          <button
+            className="btn btn-primary"
+            data-test={isLocal ? 'wizard-local-create' : 'wizard-add'}
+            onClick={() => void submit()}
+            disabled={busy || authPhase === 'auth'}
+          >
             {busy ? <Loader2 size={13} className="spin" /> : <Plus size={13} />}
-            {isGraph
+            {isLocal
               ? busy
-                ? t(locale, 'wizard.authorizing')
-                : t(locale, 'wizard.authAdd')
-              : busy
-                ? t(locale, 'wizard.adding')
-                : t(locale, 'wizard.add')}
+                ? t(locale, 'acct.localMailCreating')
+                : t(locale, 'acct.localMailCreate')
+              : isGraph
+                ? busy
+                  ? t(locale, 'wizard.authorizing')
+                  : t(locale, 'wizard.authAdd')
+                : busy
+                  ? t(locale, 'wizard.adding')
+                  : t(locale, 'wizard.add')}
           </button>
         </div>
       </div>
     </div>
   )
+}
+
+/** Graph 授权提示（独立小组件，避免与上面的提示块重复内联样式） */
+function ShieldHint() {
+  return <CheckCircle2 size={14} style={{ marginTop: 1, flex: 'none' }} />
 }

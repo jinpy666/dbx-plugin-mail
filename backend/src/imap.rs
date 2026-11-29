@@ -120,7 +120,7 @@ impl ImapClient {
             let identification = [
                 ("name", Some("DBX Mail")),
                 ("version", Some(env!("CARGO_PKG_VERSION"))),
-                ("vendor", Some("mjj3610")),
+                ("vendor", Some("jinpy")),
             ];
             let _ = tokio::time::timeout(COMMAND_TIMEOUT, session.id(identification)).await;
         }

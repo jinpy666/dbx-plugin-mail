@@ -58,10 +58,17 @@ export function hostAppearance(): 'light' | 'dark' {
   return source === 'dark' ? 'dark' : 'light'
 }
 
-/** 宿主语言归一化为 zh-CN / en */
+/** 宿主语言归一化为插件支持的 7 种 locale；未知语言回退英文 */
 export function hostLocale(): string {
-  const raw = (bridge()?.locale ?? 'zh-CN').toLowerCase()
-  return raw.startsWith('zh') ? 'zh-CN' : 'en'
+  const raw = (bridge()?.locale ?? 'zh-CN').toLowerCase().replace('_', '-')
+  if (raw.startsWith('zh')) {
+    return raw.includes('tw') || raw.includes('hk') || raw.includes('hant') ? 'zh-TW' : 'zh-CN'
+  }
+  if (raw.startsWith('ja')) return 'ja'
+  if (raw.startsWith('es')) return 'es'
+  if (raw.startsWith('it')) return 'it'
+  if (raw.startsWith('pt')) return 'pt'
+  return 'en'
 }
 
 /**

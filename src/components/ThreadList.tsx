@@ -1,29 +1,56 @@
-import { useEffect, useRef, useState } from 'react'
+import { Fragment, useEffect, useMemo, useRef, useState } from 'react'
+import type { CSSProperties } from 'react'
 import {
   Archive,
   ArrowLeft,
+  Check,
   ChevronDown,
   Clock3,
   Download,
   FileText,
+  HelpCircle,
   Inbox,
+  LayoutPanelLeft,
+  ListFilter,
+  MoreVertical,
+  PanelLeft,
   Loader2,
   Mail,
   Paperclip,
   RefreshCw,
   Reply,
   Search,
+  Server,
+  Settings2,
   Star,
   Trash2,
   X,
 } from 'lucide-react'
 import { t } from '../lib/i18n'
 import { avatarColor, displayName, formatListTime, initials } from '../lib/format'
+import {
+  parseSearch,
+  parseSearchQuery,
+  withoutOperator,
+  type SearchTokens,
+} from '../lib/searchQuery'
+import { searchMail } from '../lib/rpc/search'
+import type { SearchMailPage } from '../lib/rpc/search'
+import type { ThreadItem } from '../lib/rpc'
 import { useMail } from '../stores/mail'
-import type { FilterKind, Scope } from '../stores/mail'
+import type { FilterKind, MailTab, Scope } from '../stores/mail'
+import { useSearchPrefs } from '../stores/searchPrefs'
 import { useUI, pickDirectory, pickFile } from '../stores/ui'
+import { useTabs } from '../stores/tabs'
 import { openDraft } from '../stores/composer'
 import { cancelOutbox, deleteOutbox, retryOutbox } from '../lib/rpc'
+import { extraListActions } from './list/extraActions'
+import { extraListRuleActions } from './list/extraActions.rules'
+import { SearchHints, SearchHintsOpenButton } from './search/SearchHints'
+import { SortMenu } from './search/SortMenu'
+import { useServerSearch } from './search/useServerSearch'
+import '../styles/search.css'
+import './list/tabs.css'
 import { toast } from 'sonner'
 
 const FILTERS: Array<{ key: FilterKind; label: string }> = [
@@ -31,6 +58,14 @@ const FILTERS: Array<{ key: FilterKind; label: string }> = [
   { key: 'unread', label: 'list.filter.unread' },
   { key: 'flagged', label: 'list.filter.flagged' },
   { key: 'files', label: 'list.filter.files' },
+]
+
+/** W4-A：列表分栏（对标 flectar Mail M04）。important/other 传 mail/list 的
+ * tab 参数（core split_id -1/-2）；legacy/无分栏能力的引擎忽略该参数。 */
+const MAIL_TABS: Array<{ key: MailTab; label: string }> = [
+  { key: 'all', label: 'list.tab.all' },
+  { key: 'important', label: 'list.tab.important' },
+  { key: 'other', label: 'list.tab.other' },
 ]
 
 export function scopeTitle(scope: Scope, locale: string): string {
@@ -45,6 +80,10 @@ export function scopeTitle(scope: Scope, locale: string): string {
       return t(locale, 'nav.drafts')
     case 'all':
       return t(locale, 'nav.all')
+    case 'label': {
+      const label = useMail.getState().labels.find((item) => item.id === scope.labelId)
+      return label?.name ?? t(locale, 'nav.labels')
+    }
     case 'account': {
       const account = useMail.getState().accounts.find((item) => item.id === scope.accountId)
       return account?.email ?? t(locale, 'nav.accounts')
@@ -77,11 +116,91 @@ export function ThreadList() {
   const mail = useMail()
   const setQuery = useMail((state) => state.setQuery)
   const locale = useUI((state) => state.locale)
+  const workspaceMode = useUI((state) => state.workspaceMode)
+  const toggleWorkspaceMode = useUI((state) => state.toggleWorkspaceMode)
+  const sidebarHidden = useUI((state) => state.sidebarHidden)
+  const toggleSidebar = useUI((state) => state.toggleSidebar)
+  const openDialog = useUI((state) => state.openDialog)
   const [searchOpen, setSearchOpen] = useState(false)
   const [draftQuery, setDraftQuery] = useState(mail.query)
   const [menuOpen, setMenuOpen] = useState(false)
+  const [filterOpen, setFilterOpen] = useState(false)
+  const [hintsOpen, setHintsOpen] = useState(false)
+  // W4-A：仅重要筛选、标记全部已读二次确认、分栏菜单
+  const [importantOnly, setImportantOnly] = useState(false)
+  const [confirmMarkAll, setConfirmMarkAll] = useState(false)
+  const [routeMenuFor, setRouteMenuFor] = useState<string | null>(null)
+  const selectAllRef = useRef<HTMLInputElement | null>(null)
   const menuRef = useRef<HTMLDivElement | null>(null)
   const inputRef = useRef<HTMLInputElement | null>(null)
+
+  /* ---- B3 结构化搜索：本地结果页 + 服务器续搜 + 排序记忆 ---- */
+  const [searchPage, setSearchPage] = useState<SearchMailPage | null>(null)
+  const [searchLoading, setSearchLoading] = useState(false)
+  const searchSeq = useRef(0)
+  const committedQuery = mail.query
+  const committedParse = useMemo(() => parseSearchQuery(committedQuery), [committedQuery])
+  const searchOrder = useSearchPrefs((state) => state.orderFor(mail.scope))
+  const setSearchOrder = useSearchPrefs((state) => state.setOrder)
+  const accountIds = useMemo(() => mail.accounts.map((account) => account.id), [mail.accounts])
+  const server = useServerSearch(committedQuery.trim() ? committedParse.query : null, accountIds)
+
+  /** 本地结构化搜索（mail/search）；失败（legacy 等）时回落 mail/list 流 */
+  useEffect(() => {
+    const trimmed = committedQuery.trim()
+    if (mail.scope.kind === 'drafts' || mail.scope.kind === 'outbox' || !trimmed) {
+      searchSeq.current += 1
+      setSearchPage(null)
+      setSearchLoading(false)
+      return
+    }
+    const seq = ++searchSeq.current
+    setSearchLoading(true)
+    searchMail({ query: committedParse.query, limit: Math.max(20, mail.settings.pageSize || 60), offset: 0 })
+      .then((page) => {
+        if (searchSeq.current !== seq) return
+        setSearchPage(page)
+        setSearchLoading(false)
+      })
+      .catch(() => {
+        if (searchSeq.current !== seq) return
+        setSearchPage(null)
+        setSearchLoading(false)
+      })
+    // committedParse.query 随 committedQuery 单调变化，避免重复请求
+  }, [committedQuery, mail.scope.kind])
+
+  /** 查询/范围变化时服务器续搜从头开始 */
+  useEffect(() => {
+    server.reset()
+  }, [committedQuery, mail.scope.kind]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  /** 搜索模式下本地结果加载下一页 */
+  const loadMoreSearch = async () => {
+    if (!searchPage?.nextOffset || searchLoading) return
+    const offset = searchPage.nextOffset
+    setSearchLoading(true)
+    try {
+      const page = await searchMail({
+        query: committedParse.query,
+        limit: Math.max(20, mail.settings.pageSize || 60),
+        offset,
+      })
+      const seen = new Set(searchPage.items.map((item) => item.threadId))
+      const fresh = page.items.filter((item) => !seen.has(item.threadId))
+      setSearchPage({
+        ...page,
+        items: [...searchPage.items, ...fresh],
+        offset: searchPage.offset,
+        nextOffset: page.nextOffset,
+      })
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : String(error))
+    } finally {
+      setSearchLoading(false)
+    }
+  }
+  /* ---- B3 结束 ---- */
 
   /** 当前打开的是具体文件夹时返回它的 id：刷新只同步这一个，别把整账户重拉一遍 */
   const currentMailboxId = (): number | undefined =>
@@ -99,19 +218,24 @@ export function ThreadList() {
   }, [searchOpen])
 
   useEffect(() => {
-    const open = () => setSearchOpen(true)
+    const open = () => {
+      setSearchOpen(true)
+      // 已经打开时 effect 不会重跑，这里补一次聚焦
+      window.setTimeout(() => inputRef.current?.focus(), 0)
+    }
     window.addEventListener('mail:search', open)
     return () => window.removeEventListener('mail:search', open)
   }, [])
 
   // 切换文件夹/账户会清空查询，输入框跟着同步，避免「框里有词、列表却是全部」
-  const committedQuery = mail.query
   useEffect(() => {
     setDraftQuery(committedQuery)
   }, [committedQuery])
 
   useEffect(() => {
     if (!searchOpen) return
+    // TODO(protocol v2): 后端 `search/query` 就绪后改为传 parseSearch(draftQuery) 的结构化条件；
+    // 当前 mail/list 只接受单一 search 字符串，所以操作符原样拼回查询串。
     const timer = window.setTimeout(() => setQuery(draftQuery.trim()), 380)
     return () => window.clearTimeout(timer)
   }, [draftQuery, searchOpen, setQuery])
@@ -125,10 +249,110 @@ export function ThreadList() {
     return () => document.removeEventListener('mousedown', onClick)
   }, [menuOpen])
 
+  /** 搜索模式：mail/search 结构化结果已就绪且非草稿/发件箱视图 */
+  const searchActive =
+    mail.scope.kind !== 'drafts' &&
+    mail.scope.kind !== 'outbox' &&
+    committedQuery.trim().length > 0 &&
+    searchPage !== null
+
+  /** 搜索结果上的顶部筛选（store 列表路径由 mail/list 的 kind 参数承担） */
+  const applySearchFilter = (items: ThreadItem[]): ThreadItem[] => {
+    switch (mail.filter) {
+      case 'unread':
+        return items.filter((item) => item.unread > 0)
+      case 'flagged':
+        return items.filter((item) => item.flagged)
+      case 'files':
+        return items.filter((item) => item.hasAttachments)
+      default:
+        return items
+    }
+  }
+
+  /** 展示列表：搜索模式 = 本地结构化结果 + 服务器续搜（按 threadId 去重）；否则 store 列表 */
+  const displayThreads = useMemo(() => {
+    if (!searchActive || !searchPage) return mail.threads as ThreadItem[]
+    const seen = new Set<string>()
+    const merged: ThreadItem[] = []
+    for (const item of [
+      ...applySearchFilter(searchPage.items),
+      ...applySearchFilter(server.items),
+    ]) {
+      if (seen.has(item.threadId)) continue
+      seen.add(item.threadId)
+      merged.push(item)
+    }
+    return merged
+    // applySearchFilter 是纯闭包，依赖 mail.filter 即可
+  }, [searchActive, searchPage, server.items, mail.filter, mail.threads])
+
+  /** 「最早」序：累积数组整体翻转展示（分页仍按最新序向后取，游标语义不变） */
+  const orderedThreads = useMemo(() => {
+    const base = searchOrder === 'oldest' ? displayThreads.slice().reverse() : displayThreads
+    // W4-A「仅重要」：前端按 highImportance 过滤当前列表，不必后端支持
+    return importantOnly ? base.filter((item) => item.highImportance) : base
+  }, [displayThreads, searchOrder, importantOnly])
+
+  const groupedThreads = useMemo(() => {
+    if (!mail.settings.groupMailByDate) {
+      return [{ key: 'all', label: '', items: orderedThreads }]
+    }
+    const groups: Array<{ key: string; label: string; items: ThreadItem[] }> = []
+    for (const thread of orderedThreads) {
+      const date = new Date(thread.date)
+      const key = `${date.getFullYear()}-${date.getMonth()}-${date.getDate()}`
+      let group = groups[groups.length - 1]
+      if (!group || group.key !== key) {
+        group = { key, label: dayLabel(thread.date, locale), items: [] }
+        groups.push(group)
+      }
+      group.items.push(thread)
+    }
+    return groups
+  }, [orderedThreads, mail.settings.groupMailByDate, locale])
+
   const title = mail.query ? t(locale, 'search.results', { query: mail.query }) : scopeTitle(mail.scope, locale)
   const isDrafts = mail.scope.kind === 'drafts'
   const isOutbox = mail.scope.kind === 'outbox'
   const showFilters = !isDrafts && !isOutbox
+  // W4-A：分栏条只属于会话列表视图（草稿/发件箱/稍后处理三视图除外）
+  const isLaterView =
+    mail.scope.kind === 'snoozed' || mail.scope.kind === 'reminders' || mail.scope.kind === 'scheduled'
+  const showTabs = showFilters && !isLaterView
+  /** 分栏内允许「移到对方栏」：需要当前在重点/其他，且引擎支持 routeTab
+   * （默认引擎能力探测 tabRouting；demo 恒可用；legacy 模式下菜单不出现） */
+  const canRouteTab =
+    (mail.tab === 'important' || mail.tab === 'other') && (mail.demo || mail.tabRouting)
+
+  const searchParse = useMemo(() => parseSearchQuery(draftQuery), [draftQuery])
+  const searchTokens = useMemo(() => parseSearch(draftQuery), [draftQuery])
+  const searchChips = useMemo(() => {
+    const chips: Array<{ key: keyof SearchTokens; label: string }> = []
+    if (searchTokens.from) {
+      chips.push({ key: 'from', label: `${t(locale, 'search.op.from')}: ${searchTokens.from}` })
+    }
+    if (searchTokens.to) {
+      chips.push({ key: 'to', label: `${t(locale, 'search.op.to')}: ${searchTokens.to}` })
+    }
+    if (searchTokens.subject) {
+      chips.push({ key: 'subject', label: `${t(locale, 'search.op.subject')}: ${searchTokens.subject}` })
+    }
+    if (searchTokens.hasAttachment) {
+      chips.push({ key: 'hasAttachment', label: t(locale, 'search.op.attachment') })
+    }
+    if (searchTokens.unread) {
+      chips.push({ key: 'unread', label: t(locale, 'search.op.unread') })
+    }
+    if (searchTokens.mailbox) {
+      chips.push({ key: 'mailbox', label: `${t(locale, 'search.op.mailbox')}: ${searchTokens.mailbox}` })
+    }
+    return chips
+  }, [searchTokens, locale])
+
+  const removeOperator = (operator: keyof SearchTokens) => {
+    setDraftQuery(withoutOperator(searchTokens, operator))
+  }
 
   const closeSearch = () => {
     setSearchOpen(false)
@@ -154,8 +378,63 @@ export function ThreadList() {
     for (const id of ids) mail.toggleCheck(id)
   }
 
+  /* ---- W4-A：分栏工具条（全选 / 仅重要 / 标记全部已读 / 行内移栏）---- */
+  /** 展示中会话的勾选 id（latestId，去重）：全选框的基准 */
+  const viewIds = useMemo(
+    () => Array.from(new Set(orderedThreads.map((item) => item.latestId))),
+    [orderedThreads],
+  )
+  const allChecked = viewIds.length > 0 && viewIds.every((id) => mail.checked.includes(id))
+  const someChecked = viewIds.some((id) => mail.checked.includes(id))
+  useEffect(() => {
+    if (selectAllRef.current) selectAllRef.current.indeterminate = someChecked && !allChecked
+  }, [someChecked, allChecked])
+  const toggleSelectAll = () => {
+    if (allChecked) {
+      mail.clearCheck()
+      return
+    }
+    for (const id of viewIds) {
+      if (!mail.checked.includes(id)) mail.toggleCheck(id)
+    }
+  }
+  /** 当前视图未读总数：标记全部已读的确认文案与「没有未读」提示用 */
+  const unreadInView = useMemo(
+    () => displayThreads.reduce((sum, item) => sum + Math.max(0, item.unread), 0),
+    [displayThreads],
+  )
+  const doMarkAllRead = async () => {
+    setConfirmMarkAll(false)
+    try {
+      const updated = await mail.markAllRead()
+      toast.success(t(locale, 'list.markAllReadDone', { count: updated }))
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : String(error))
+    }
+  }
+  const routeThread = (threadId: string) => {
+    const target: 'important' | 'other' = mail.tab === 'important' ? 'other' : 'important'
+    setRouteMenuFor(null)
+    mail
+      .routeTab(threadId, target)
+      .then(() => toast.success(t(locale, target === 'other' ? 'list.routeDoneOther' : 'list.routeDoneImportant')))
+      .catch((error) => toast.error(error instanceof Error ? error.message : String(error)))
+  }
+  useEffect(() => {
+    if (!routeMenuFor) return
+    const close = () => setRouteMenuFor(null)
+    document.addEventListener('click', close)
+    return () => document.removeEventListener('click', close)
+  }, [routeMenuFor])
+  // 换视图时收起临时状态，避免残留的确认/筛选串到新列表
+  useEffect(() => {
+    setImportantOnly(false)
+    setConfirmMarkAll(false)
+    setRouteMenuFor(null)
+  }, [mail.scope])
+
   return (
-    <section className="list-pane">
+    <section className={`list-pane ${mail.settings.showAvatars ? '' : 'no-avatars'}`}>
       {mail.demo && (
         <div className="demo-strip" title={t(locale, 'app.demoHint')}>
           <Star size={12} />
@@ -163,6 +442,15 @@ export function ThreadList() {
         </div>
       )}
       <div className="list-head">
+        {workspaceMode !== 'minimal' && (
+          <button
+            className={`cap-btn ${sidebarHidden ? 'active' : ''}`}
+            title={t(locale, 'action.toggleSidebar')}
+            onClick={toggleSidebar}
+          >
+            <PanelLeft size={15} />
+          </button>
+        )}
         <div className="list-title-wrap">
           <h1 className="list-title">{title}</h1>
           <div className="list-meta">
@@ -172,7 +460,7 @@ export function ThreadList() {
               <span>{t(locale, 'misc.of', { count: mail.outboxItems.length })}</span>
             ) : (
               <>
-                <span>{t(locale, 'misc.of', { count: mail.threads.length })}</span>
+                <span>{t(locale, 'misc.of', { count: orderedThreads.length })}</span>
                 {unreadBadge > 0 && mail.scope.kind !== 'starred' && (
                   <span>· {t(locale, 'list.unreadCount', { count: unreadBadge })}</span>
                 )}
@@ -181,6 +469,64 @@ export function ThreadList() {
           </div>
         </div>
         <div className="capsule">
+          {workspaceMode === 'minimal' && (
+            <>
+              <button
+                className="cap-btn"
+                title={t(locale, 'workspace.toggleFull')}
+                onClick={toggleWorkspaceMode}
+              >
+                <LayoutPanelLeft size={15} />
+              </button>
+              <button
+                className="cap-btn"
+                title={t(locale, 'action.settings')}
+                onClick={() => openDialog('settings')}
+              >
+                <Settings2 size={15} />
+              </button>
+              <span className="cap-sep" />
+            </>
+          )}
+          {showFilters && (
+            <>
+              <SortMenu
+                value={searchOrder}
+                onChange={(order) => setSearchOrder(mail.scope, order)}
+              />
+              <div style={{ position: 'relative' }}>
+                <button
+                  className={`cap-btn ${mail.filter !== 'all' ? 'active' : ''}`}
+                  title={t(locale, 'action.filter')}
+                  onClick={() => setFilterOpen(!filterOpen)}
+                >
+                  <ListFilter size={15} />
+                </button>
+            {filterOpen && (
+              <>
+                <div
+                  style={{ position: 'fixed', inset: 0, zIndex: 30 }}
+                  onClick={() => setFilterOpen(false)}
+                />
+                <div className="menu" style={{ right: 0, top: 36 }}>
+                  {FILTERS.map((filter) => (
+                    <button
+                      key={filter.key}
+                      onClick={() => {
+                        setFilterOpen(false)
+                        mail.setFilter(filter.key)
+                      }}
+                    >
+                      {mail.filter === filter.key ? <Check size={14} /> : <span style={{ width: 14 }} />}
+                      {t(locale, filter.label)}
+                    </button>
+                  ))}
+                </div>
+              </>
+            )}
+              </div>
+            </>
+          )}
           <button
             className={`cap-btn ${searchOpen ? 'active' : ''}`}
             title={t(locale, 'action.search')}
@@ -218,6 +564,14 @@ export function ThreadList() {
                 <button onClick={doImport}>
                   <Download size={14} /> {t(locale, 'action.import')}
                 </button>
+                <button
+                  onClick={() => {
+                    setMenuOpen(false)
+                    setHintsOpen(true)
+                  }}
+                >
+                  <HelpCircle size={14} /> {t(locale, 'search.hints.open')}
+                </button>
                 <div className="sep" />
                 <button
                   onClick={() => {
@@ -235,30 +589,128 @@ export function ThreadList() {
 
       {searchOpen && (
         <div style={{ padding: '0 18px 8px' }} className="fade-in">
-          <input
-            ref={inputRef}
-            className="input"
-            placeholder={t(locale, 'search.placeholder')}
-            value={draftQuery}
-            onChange={(event) => setDraftQuery(event.target.value)}
-            onKeyDown={(event) => {
-              if (event.key === 'Escape') closeSearch()
-            }}
-          />
+          <div className="searchbar-row">
+            <input
+              ref={inputRef}
+              className="input"
+              placeholder={t(locale, 'search.placeholder')}
+              value={draftQuery}
+              onChange={(event) => setDraftQuery(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === 'Escape') closeSearch()
+              }}
+            />
+            <SearchHintsOpenButton onOpen={() => setHintsOpen(true)} />
+          </div>
+          {searchParse.errors.length > 0 && (
+            <div className="search-syntax" title={t(locale, 'search.error.title')}>
+              {searchParse.errors.map((error, index) => (
+                <span key={`${error.code}-${index}`} className="search-syntax-item">
+                  {t(locale, `search.error.${error.code}`, { token: error.token })}
+                </span>
+              ))}
+            </div>
+          )}
+          {searchChips.length > 0 ? (
+            <div className="search-chips">
+              {searchChips.map((chip) => (
+                <button
+                  key={chip.key}
+                  type="button"
+                  className="search-chip"
+                  title={t(locale, 'action.remove')}
+                  onClick={() => removeOperator(chip.key)}
+                >
+                  <span>{chip.label}</span>
+                  <X size={11} />
+                </button>
+              ))}
+            </div>
+          ) : (
+            <div className="search-hint">{t(locale, 'search.opsHint')}</div>
+          )}
         </div>
       )}
 
-      {showFilters && (
-        <div className="filter-row">
-          {FILTERS.map((filter) => (
-            <button
-              key={filter.key}
-              className={`chip ${mail.filter === filter.key ? 'active' : ''}`}
-              onClick={() => mail.setFilter(filter.key)}
-            >
-              {t(locale, filter.label)}
-            </button>
-          ))}
+      {/* W4-A：分栏条（全部/重点/其他）+ 仅重要 + 全选 + 标记全部已读 */}
+      {showTabs && (
+        <div className="mail-tabs-bar" data-testid="mail-tabs-bar">
+          <div className="mail-tabs">
+            {MAIL_TABS.map((tab) => (
+              <button
+                key={tab.key}
+                type="button"
+                className={`mail-tab ${mail.tab === tab.key ? 'on' : ''}`}
+                data-testid={`mail-tab-${tab.key}`}
+                onClick={() => mail.setTab(tab.key)}
+              >
+                {t(locale, tab.label)}
+              </button>
+            ))}
+          </div>
+          <div className="mail-tabs-tools">
+            {/* 确认时只留确认/取消一对，避免窄列表里挤进阅读区 */}
+            {confirmMarkAll ? (
+              <>
+                <button
+                  type="button"
+                  className="btn btn-danger btn-sm"
+                  data-testid="mail-markAllRead-confirm"
+                  onClick={() => void doMarkAllRead()}
+                >
+                  {t(locale, 'list.markAllReadConfirm', { count: unreadInView })}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  data-testid="mail-markAllRead-cancel"
+                  onClick={() => setConfirmMarkAll(false)}
+                >
+                  {t(locale, 'action.cancel')}
+                </button>
+              </>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  className={`mail-important-toggle ${importantOnly ? 'on' : ''}`}
+                  data-testid="mail-important-only"
+                  title={t(locale, 'list.onlyImportant')}
+                  aria-pressed={importantOnly}
+                  onClick={() => setImportantOnly((value) => !value)}
+                >
+                  {t(locale, 'list.onlyImportant')}
+                </button>
+                <label className="mail-select-all" title={t(locale, 'list.selectAll')}>
+                  <input
+                    ref={selectAllRef}
+                    type="checkbox"
+                    aria-label={t(locale, 'list.selectAll')}
+                    data-testid="mail-select-all"
+                    checked={allChecked}
+                    onChange={toggleSelectAll}
+                  />
+                </label>
+                {mail.scope.kind !== 'label' && (
+                  <button
+                    type="button"
+                    className="mail-markall-btn"
+                    data-testid="mail-markAllRead"
+                    title={t(locale, 'list.markAllRead')}
+                    onClick={() => {
+                      if (unreadInView === 0) {
+                        toast(t(locale, 'list.markAllReadNone'))
+                        return
+                      }
+                      setConfirmMarkAll(true)
+                    }}
+                  >
+                    {t(locale, 'list.markAllRead')}
+                  </button>
+                )}
+              </>
+            )}
+          </div>
         </div>
       )}
 
@@ -307,6 +759,18 @@ export function ThreadList() {
           >
             <X size={15} />
           </button>
+          {/* B0 插槽：后续批次在 extraListActions 注册批量动作，不直接改本文件 */}
+          {[...extraListActions, ...extraListRuleActions].map((action) => (
+            <button
+              key={action.id}
+              className="icon-btn"
+              title={action.title}
+              style={{ color: 'inherit' }}
+              onClick={() => action.run({ threadIds: mail.checked, clearSelection: () => mail.clearCheck() })}
+            >
+              {action.icon}
+            </button>
+          ))}
         </div>
       )}
 
@@ -315,9 +779,13 @@ export function ThreadList() {
           <OutboxList />
         ) : isDrafts ? (
           <DraftList />
-        ) : mail.loadingList && mail.threads.length === 0 ? (
+        ) : (searchActive || !mail.query.trim()) &&
+          searchLoading &&
+          orderedThreads.length === 0 ? (
           <SkeletonList />
-        ) : mail.threads.length === 0 ? (
+        ) : !searchActive && mail.loadingList && mail.threads.length === 0 ? (
+          <SkeletonList />
+        ) : orderedThreads.length === 0 ? (
           <div className="empty-list">
             <div className="art">
               {mail.query ? <Search size={22} /> : <Inbox size={22} />}
@@ -343,9 +811,15 @@ export function ThreadList() {
           </div>
         ) : (
           <>
-            {mail.threads.map((thread) => {
+            {groupedThreads.map((group) => (
+              <Fragment key={group.key}>
+                {group.label && <div className="date-header">{group.label}</div>}
+                {group.items.map((thread) => {
               const active =
                 mail.thread?.threadId === thread.threadId && mail.thread?.accountId === thread.accountId
+              const threadLabels = mail.labels.filter((label) =>
+                (thread.labelIds ?? []).includes(label.id),
+              )
               const checked = mail.checked.includes(thread.latestId)
               return (
                 <button
@@ -359,8 +833,24 @@ export function ThreadList() {
                     }
                     void mail.openThread(thread)
                   }}
+                  onAuxClick={(event) => {
+                    // 中键：按 flectar 语义新开一个标签，而不是替换当前标签。
+                    if (event.button !== 1) return
+                    event.preventDefault()
+                    useTabs.getState().open(thread)
+                    void mail.openThread(thread)
+                  }}
+                  onContextMenu={(event) => {
+                    // W4-A：分栏内右键呼出「移到对方栏」菜单（legacy 不出现）
+                    if (!canRouteTab) return
+                    event.preventDefault()
+                    setRouteMenuFor(thread.threadId)
+                  }}
                 >
-                  <span className="row-avatar" style={{ background: avatarColor(thread.fromAddr) }}>
+                  <span
+                    className="row-avatar"
+                    style={{ background: thread.accountColor || avatarColor(thread.fromAddr) }}
+                  >
                     {initials(thread.fromName, thread.fromAddr)}
                   </span>
                   <span className="row-main">
@@ -368,50 +858,107 @@ export function ThreadList() {
                       <span className="row-from">
                         {displayName(thread.fromName, thread.fromAddr) || t(locale, 'misc.unknownSender')}
                       </span>
-                      <span className="row-time">{formatListTime(thread.date, locale)}</span>
-                    </span>
-                    <span className="row-subject">
+                      {thread.unread > 0 && <span className="unread-dot" />}
+                      {thread.highImportance && (
+                        <span
+                          className="row-important"
+                          title={t(locale, 'list.importantBadge')}
+                          data-testid="row-important"
+                        >
+                          ❗
+                        </span>
+                      )}
+                      {thread.hasAttachments && (
+                        <Paperclip size={12} className="row-indicator" aria-label={t(locale, 'misc.attachment')} />
+                      )}
+                      {thread.answered && (
+                        <Reply size={12} className="row-indicator" aria-label={t(locale, 'action.reply')} />
+                      )}
+                      {server.itemIds.has(thread.threadId) && (
+                        <span className="search-server-badge">{t(locale, 'search.server.badge')}</span>
+                      )}
+                      <span className="row-fill" />
                       {thread.count > 1 && (
-                        <span className="tag" style={{ flex: 'none' }}>
+                        <span className="row-count" title={`${thread.count}`}>
+                          <Reply size={11} />
                           {thread.count}
                         </span>
                       )}
-                      <span
-                        style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
-                      >
-                        {thread.subject || t(locale, 'misc.noSubject')}
-                      </span>
+                      <span className="row-time">{formatListTime(thread.date, locale)}</span>
                     </span>
-                    <span className="row-snippet">{thread.snippet}</span>
-                    {(thread.hasAttachments || thread.answered || thread.accountId > 0) && (
-                      <span className="row-tags">
-                        {thread.hasAttachments && (
-                          <span className="tag">
-                            <Paperclip size={10} /> {t(locale, 'misc.attachment')}
-                          </span>
-                        )}
-                        {thread.answered && (
-                          <span className="tag">
-                            <Reply size={10} /> {t(locale, 'action.reply')}
-                          </span>
-                        )}
-                        {mail.accounts.length > 1 && (
-                          <span className="tag" title={thread.accountEmail}>
+                    <span className="row-subject">{thread.subject || t(locale, 'misc.noSubject')}</span>
+                    <span className="row-bottom">
+                      {threadLabels.length > 0 && (
+                        <span className="row-labels">
+                          {threadLabels.slice(0, 2).map((label) => (
                             <span
-                              style={{
-                                width: 6,
-                                height: 6,
-                                borderRadius: 3,
-                                background: thread.accountColor,
-                              }}
-                            />
-                            {thread.accountEmail.split('@')[0]}
-                          </span>
-                        )}
-                      </span>
-                    )}
+                              key={label.id}
+                              className="row-label"
+                              style={{ '--label-color': label.color } as CSSProperties}
+                            >
+                              {label.name}
+                            </span>
+                          ))}
+                          {threadLabels.length > 2 && (
+                            <span className="row-label more">+{threadLabels.length - 2}</span>
+                          )}
+                        </span>
+                      )}
+                      {thread.accountId > 0 && mail.accounts.length > 1 && (
+                        <span className="row-account" title={thread.accountEmail}>
+                          <span
+                            className="row-account-dot"
+                            style={{ background: thread.accountColor || 'var(--icon-other)' }}
+                          />
+                          {accountLabel(thread.accountId, mail.accounts, thread.accountEmail)}
+                        </span>
+                      )}
+                      {mail.settings.previewLines > 0 && (
+                        <span
+                          className="row-snippet"
+                          style={{ WebkitLineClamp: mail.settings.previewLines }}
+                        >
+                          {thread.snippet}
+                        </span>
+                      )}
+                    </span>
                   </span>
                   <span className="row-flags">
+                    {canRouteTab && (
+                      <>
+                        <span
+                          role="button"
+                          tabIndex={-1}
+                          className="route-btn"
+                          data-testid="row-route"
+                          title={mail.tab === 'important' ? t(locale, 'list.routeToOther') : t(locale, 'list.routeToImportant')}
+                          onClick={(event) => {
+                            event.stopPropagation()
+                            setRouteMenuFor(routeMenuFor === thread.threadId ? null : thread.threadId)
+                          }}
+                        >
+                          <MoreVertical size={14} />
+                        </span>
+                        {routeMenuFor === thread.threadId && (
+                          <span className="route-menu" data-testid="route-menu">
+                            <span
+                              role="menuitem"
+                              tabIndex={-1}
+                              className="route-menu-item"
+                              data-testid={mail.tab === 'important' ? 'route-to-other' : 'route-to-important'}
+                              onClick={(event) => {
+                                event.stopPropagation()
+                                routeThread(thread.threadId)
+                              }}
+                            >
+                              {mail.tab === 'important'
+                                ? t(locale, 'list.routeToOther')
+                                : t(locale, 'list.routeToImportant')}
+                            </span>
+                          </span>
+                        )}
+                      </>
+                    )}
                     <span
                       role="button"
                       tabIndex={-1}
@@ -423,29 +970,107 @@ export function ThreadList() {
                     >
                       <Star size={14} fill={thread.flagged ? 'currentColor' : 'none'} />
                     </span>
-                    {thread.unread > 0 && <span className="unread-dot" />}
                   </span>
                 </button>
               )
-            })}
-            {mail.more && (
-              <div style={{ padding: '4px 10px 8px' }}>
-                <button
-                  className="btn btn-ghost"
-                  style={{ width: '100%' }}
-                  onClick={() => void mail.loadList(false)}
-                  disabled={mail.loadingList}
-                >
-                  {mail.loadingList ? <Loader2 size={14} className="spin" /> : <ChevronDown size={14} />}
-                  {t(locale, 'list.loadMore')}
-                </button>
-              </div>
+                })}
+              </Fragment>
+            ))}
+            {searchActive ? (
+              searchPage?.nextOffset ? (
+                <div style={{ padding: '4px 10px 8px' }}>
+                  <button
+                    className="btn btn-ghost"
+                    style={{ width: '100%' }}
+                    onClick={() => void loadMoreSearch()}
+                    disabled={searchLoading}
+                  >
+                    {searchLoading ? <Loader2 size={14} className="spin" /> : <ChevronDown size={14} />}
+                    {t(locale, 'list.loadMore')}
+                  </button>
+                </div>
+              ) : null
+            ) : (
+              mail.more && (
+                <div style={{ padding: '4px 10px 8px' }}>
+                  <button
+                    className="btn btn-ghost"
+                    style={{ width: '100%' }}
+                    onClick={() => void mail.loadList(false)}
+                    disabled={mail.loadingList}
+                  >
+                    {mail.loadingList ? <Loader2 size={14} className="spin" /> : <ChevronDown size={14} />}
+                    {t(locale, 'list.loadMore')}
+                  </button>
+                </div>
+              )
             )}
           </>
         )}
+        {searchActive && (
+          <div className="search-server-row">
+            {!server.started ? (
+              <button
+                className="search-server-btn"
+                onClick={server.start}
+                disabled={server.running}
+              >
+                <Server size={13} />
+                {t(locale, 'search.server.search')}
+              </button>
+            ) : server.running ? (
+              <span className="search-server-note">
+                <Loader2 size={13} className="spin" style={{ verticalAlign: -2 }} />{' '}
+                {t(locale, 'search.server.searching')}
+              </span>
+            ) : server.error ? (
+              <span className="search-server-note">
+                {t(locale, 'search.server.failed', { error: server.error })}
+              </span>
+            ) : !server.done ? (
+              <>
+                <button className="search-server-btn" onClick={server.continueSearch}>
+                  <Server size={13} />
+                  {t(locale, 'search.server.continue')}
+                </button>
+                {server.unsearchable.length > 0 && (
+                  <span className="search-server-note">{t(locale, 'search.server.unsearchable')}</span>
+                )}
+              </>
+            ) : (
+              <span className="search-server-note">
+                {server.items.length > 0
+                  ? t(locale, 'search.server.done')
+                  : t(locale, 'search.server.none')}
+              </span>
+            )}
+          </div>
+        )}
       </div>
+      <SearchHints open={hintsOpen} onClose={() => setHintsOpen(false)} />
     </section>
   )
+}
+
+/** 列表日期分组标题：今天/昨天用本地化词，其余用月日（跨年带年份）。 */
+function dayLabel(timestamp: number, locale: string): string {
+  const date = new Date(timestamp)
+  const now = new Date()
+  const startOf = (value: Date) => new Date(value.getFullYear(), value.getMonth(), value.getDate()).getTime()
+  const day = 24 * 60 * 60 * 1000
+  if (startOf(date) === startOf(now)) return t(locale, 'date.today')
+  if (startOf(date) === startOf(now) - day) return t(locale, 'date.yesterday')
+  return new Intl.DateTimeFormat(locale, {
+    month: 'short',
+    day: 'numeric',
+    ...(date.getFullYear() !== now.getFullYear() ? { year: 'numeric' } : {}),
+  }).format(date)
+}
+
+/** 统一收件箱里的账户标签：优先显示账户名，其次是邮箱前缀。 */
+function accountLabel(accountId: number, accounts: Array<{ id: number; displayName: string; email: string }>, email: string): string {
+  const account = accounts.find((item) => item.id === accountId)
+  return account?.displayName || (email ? email.split('@')[0] : '')
 }
 
 function SkeletonList() {

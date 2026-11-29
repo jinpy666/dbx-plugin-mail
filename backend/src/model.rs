@@ -48,6 +48,10 @@ pub struct Account {
     pub user_id: String,
 }
 
+fn default_synced() -> bool {
+    true
+}
+
 /// 邮箱（服务器文件夹）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -63,6 +67,21 @@ pub struct Mailbox {
     pub uid_validity: i64,
     pub last_uid: i64,
     pub selectable: bool,
+    /// 该文件夹下还能建子文件夹
+    #[serde(default)]
+    pub can_create_children: bool,
+    /// 可重命名（系统文件夹为 false）
+    #[serde(default)]
+    pub can_rename: bool,
+    /// 可删除（系统文件夹为 false）
+    #[serde(default)]
+    pub can_delete: bool,
+    /// 是否被用户在设置里隐藏（邮件仍同步，只是不在侧栏）
+    #[serde(default)]
+    pub hidden: bool,
+    /// 是否参与后台同步（IMAP 可暂停）
+    #[serde(default = "default_synced")]
+    pub synced: bool,
     pub sort_order: i64,
 }
 
@@ -88,7 +107,13 @@ pub struct ThreadItem {
     pub flagged: bool,
     pub has_attachments: bool,
     pub answered: bool,
+    /// 会话里有高重要度（Importance: high）的邮件（flectar 提供，legacy 恒 false）
+    #[serde(default)]
+    pub high_importance: bool,
     pub participants: Vec<Participant>,
+    /// 会话上的 core 标签 id（用于列表/阅读器 chips 与标签菜单）
+    #[serde(default)]
+    pub label_ids: Vec<i64>,
 }
 
 /// 会话参与者（头像用）
@@ -123,6 +148,9 @@ pub struct MessageSummary {
     pub answered: bool,
     pub draft: bool,
     pub has_attachments: bool,
+    /// 该邮件以高重要度发送（flectar 提供，legacy 恒 false）
+    #[serde(default)]
+    pub high_importance: bool,
     pub body_loaded: bool,
 }
 
@@ -230,6 +258,12 @@ pub struct Settings {
     pub conversations: bool,
     /// 列表每页条数
     pub page_size: i64,
+    /// 列表摘要行数（0 = 不显示摘要）
+    pub preview_lines: i64,
+    /// 列表/阅读器显示发件人头像
+    pub show_avatars: bool,
+    /// 列表按本地日期分组
+    pub group_mail_by_date: bool,
 }
 
 impl Default for Settings {
@@ -247,6 +281,9 @@ impl Default for Settings {
             layout: "split".into(),
             conversations: true,
             page_size: 60,
+            preview_lines: 1,
+            show_avatars: true,
+            group_mail_by_date: true,
         }
     }
 }

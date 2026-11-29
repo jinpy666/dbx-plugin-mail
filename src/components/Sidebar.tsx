@@ -1,22 +1,39 @@
+import { Fragment, useEffect, useRef, useState } from 'react'
+import type { CSSProperties } from 'react'
 import {
   Archive,
   Clock3,
   FileText,
   Folder,
   Inbox,
+  LayoutPanelLeft,
   Mail,
+  Pencil,
+  PenLine,
   Plus,
+  Search,
   Send,
+  Tag,
   Settings2,
   ShieldAlert,
   Star,
   Trash2,
+  X,
 } from 'lucide-react'
+import { ChevronDown, ChevronUp } from 'lucide-react'
 import type { LucideIcon } from 'lucide-react'
 import { t } from '../lib/i18n'
+import * as api from '../lib/rpc'
+import { moveSavedSearch } from '../lib/rpc/search'
+import { retainSavedCounts, useSavedCounts } from './search/useSavedCounts'
+import { viewsNavSections } from './nav/viewsSections'
+import { initials } from '../lib/format'
 import { useMail } from '../stores/mail'
 import type { Scope } from '../stores/mail'
-import { useUI } from '../stores/ui'
+import { openNewMessage } from '../stores/composer'
+import { activeProfile, DEFAULT_PROFILE_ID, profileAccountIds, useUI } from '../stores/ui'
+import { extraNavSections } from './nav/extraSections'
+import { toast } from 'sonner'
 
 const ROLE_ICONS: Record<string, LucideIcon> = {
   inbox: Inbox,
@@ -46,37 +63,187 @@ function sameScope(scope: Scope, other: Scope): boolean {
   return (
     scope.kind === other.kind &&
     (scope.mailboxId ?? 0) === (other.mailboxId ?? 0) &&
-    (scope.accountId ?? 0) === (other.accountId ?? 0)
+    (scope.accountId ?? 0) === (other.accountId ?? 0) &&
+    (scope.labelId ?? 0) === (other.labelId ?? 0)
   )
 }
 
 export function Sidebar() {
-  const { accounts, mailboxes, counts, scope, syncing, setScope } = useMail()
+  const { accounts, mailboxes, labels, savedSearches, counts, scope, syncing, setScope, setProfile } = useMail()
+  const savedCounts = useSavedCounts((state) => state.counts)
+  useEffect(() => retainSavedCounts(), [])
+  const mailQuery = useMail((state) => state.query)
   const locale = useUI((state) => state.locale)
   const openDialog = useUI((state) => state.openDialog)
+  const workspaceMode = useUI((state) => state.workspaceMode)
+  const toggleWorkspaceMode = useUI((state) => state.toggleWorkspaceMode)
+  const profiles = useUI((state) => state.profiles)
+  const profile = useUI((state) => activeProfile(state))
+  // W5-A：侧栏顶部的 Profile 切换器（default + 各 Profile），切换经 mail store
+  // 的 setProfile（写 ui store activeProfileId + 按新 scope 重载列表）
+  const [profileOpen, setProfileOpen] = useState(false)
+  const profileSwitchRef = useRef<HTMLDivElement | null>(null)
+  useEffect(() => {
+    if (!profileOpen) return
+    const onOutside = (event: MouseEvent) => {
+      if (profileSwitchRef.current && !profileSwitchRef.current.contains(event.target as Node)) {
+        setProfileOpen(false)
+      }
+    }
+    document.addEventListener('mousedown', onOutside)
+    return () => document.removeEventListener('mousedown', onOutside)
+  }, [profileOpen])
+  const [folderQuery, setFolderQuery] = useState('')
+  const query = folderQuery.trim().toLowerCase()
+  const matches = (text: string) => !query || text.toLowerCase().includes(query)
+  const folderHit = (mailbox: { name: string; role: string }) =>
+    matches(mailbox.name) || (ROLE_KEYS[mailbox.role] ? matches(t(locale, ROLE_KEYS[mailbox.role])) : false)
+  // 搜索命中的收藏项：整组都不命中时隐藏（与上游「Find folder」一致）
+  const favoritesVisible =
+    !query ||
+    matches(t(locale, 'nav.favorites')) ||
+    [t(locale, 'nav.allInbox'), t(locale, 'nav.starred'), t(locale, 'nav.outbox'), t(locale, 'nav.drafts')].some(matches)
+  const [labelDraft, setLabelDraft] = useState<{ id?: number; name: string; color: string } | null>(null)
+  const [folderDraft, setFolderDraft] = useState<{
+    mode: 'create' | 'rename'
+    mailboxId?: number
+    accountId: number
+    name: string
+  } | null>(null)
+  const [searchDraft, setSearchDraft] = useState<{ id?: number; name: string; query: string } | null>(null)
+  const [contextMenu, setContextMenu] = useState<{
+    kind: 'label' | 'folder' | 'saved'
+    id: number
+    name: string
+    x: number
+    y: number
+    canRename: boolean
+    canDelete: boolean
+  } | null>(null)
+
+  const LABEL_COLORS = ['#3584e4', '#22a06b', '#f5b301', '#f59e0b', '#8b5cf6', '#d946ef', '#ff5b4d', '#64748b']
+
+  const accountForNewFolder = (): number => {
+    if (scope.accountId) return scope.accountId
+    if (scope.mailboxId) {
+      const box = mailboxes.find((item) => item.id === scope.mailboxId)
+      if (box) return box.accountId
+    }
+    return visibleAccounts[0]?.id ?? 0
+  }
+
+  const submitLabel = async () => {
+    if (!labelDraft || !labelDraft.name.trim()) return
+    try {
+      await useMail.getState().saveLabel({
+        id: labelDraft.id,
+        name: labelDraft.name.trim(),
+        color: labelDraft.color,
+      })
+      toast.success(t(locale, 'toast.labelSaved'))
+      setLabelDraft(null)
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : String(error))
+    }
+  }
+
+  const submitFolder = async () => {
+    if (!folderDraft || !folderDraft.name.trim()) return
+    try {
+      if (folderDraft.mode === 'create') {
+        await api.createFolder({
+          accountId: folderDraft.accountId,
+          name: folderDraft.name.trim(),
+        })
+        toast.success(t(locale, 'toast.folderCreated'))
+      } else if (folderDraft.mailboxId) {
+        await api.renameFolder(folderDraft.mailboxId, folderDraft.name.trim())
+        toast.success(t(locale, 'toast.folderRenamed'))
+      }
+      setFolderDraft(null)
+      await useMail.getState().reloadMeta()
+      await useMail.getState().loadList(true)
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : String(error))
+    }
+  }
+
+  const submitSearch = async () => {
+    if (!searchDraft || !searchDraft.name.trim()) return
+    try {
+      await useMail.getState().saveSearch({
+        id: searchDraft.id,
+        name: searchDraft.name.trim(),
+        query: searchDraft.query,
+      })
+      toast.success(t(locale, 'toast.searchSaved'))
+      setSearchDraft(null)
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : String(error))
+    }
+  }
+
+  const deleteTarget = async (menu: NonNullable<typeof contextMenu>) => {
+    try {
+      if (menu.kind === 'saved') {
+        await useMail.getState().deleteSavedSearch(menu.id)
+        toast.success(t(locale, 'toast.searchDeleted'))
+      } else if (menu.kind === 'label') {
+        await useMail.getState().deleteLabel(menu.id)
+        toast.success(t(locale, 'toast.labelDeleted'))
+      } else {
+        await api.deleteFolder(menu.id)
+        toast.success(t(locale, 'toast.folderDeleted'))
+        await useMail.getState().reloadMeta()
+        await useMail.getState().loadList(true)
+      }
+      setContextMenu(null)
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : String(error))
+    }
+  }
+
+  // Profile 只过滤「侧栏里显示哪些账户」；过滤后为空时仍回退到全部，避免侧栏空白
+  const allowed = profileAccountIds(profile)
+  const filtered = allowed ? accounts.filter((account) => allowed.includes(account.id)) : accounts
+  const visibleAccounts = filtered.length ? filtered : accounts
+  const profileName = profile?.name || t(locale, 'profile.default')
 
   return (
     <aside className="sidebar">
-      <div className="sidebar-head">
-        <div className="brand">
-          <span className="brand-mark">
-            <Mail size={15} strokeWidth={2.4} />
-          </span>
-          <span className="brand-name">{t(locale, 'app.name')}</span>
-        </div>
-        <button
-          className="icon-btn"
-          title={t(locale, 'action.settings')}
-          onClick={() => openDialog('settings')}
-        >
-          <Settings2 size={16} />
+      <div className="sidebar-top">
+        <button className="compose-btn" onClick={() => openNewMessage()}>
+          <PenLine size={16} />
+          <span>{t(locale, 'action.compose')}</span>
         </button>
+        <label className="folder-search">
+          <Search size={14} />
+          <input
+            value={folderQuery}
+            onChange={(event) => setFolderQuery(event.target.value)}
+            placeholder={t(locale, 'nav.searchFolders')}
+            aria-label={t(locale, 'nav.searchFolders')}
+          />
+          {folderQuery && (
+            <button
+              className="folder-search-clear"
+              onClick={() => setFolderQuery('')}
+              title={t(locale, 'nav.clearSearch')}
+              type="button"
+            >
+              <X size={12} />
+            </button>
+          )}
+        </label>
       </div>
 
       <div className="side-scroll">
+        {favoritesVisible && (
+          <>
         <div className="side-label">{t(locale, 'nav.favorites')}</div>
         <button
           className={`nav-row ${sameScope(scope, { kind: 'all-inbox' }) ? 'active' : ''}`}
+          data-role="inbox"
           onClick={() => setScope({ kind: 'all-inbox' })}
         >
           <span className="nav-icon">
@@ -87,6 +254,7 @@ export function Sidebar() {
         </button>
         <button
           className={`nav-row ${sameScope(scope, { kind: 'starred' }) ? 'active' : ''}`}
+          data-role="starred"
           onClick={() => setScope({ kind: 'starred' })}
         >
           <span className="nav-icon">
@@ -97,6 +265,7 @@ export function Sidebar() {
         </button>
         <button
           className={`nav-row ${sameScope(scope, { kind: 'outbox' }) ? 'active' : ''}`}
+          data-role="scheduled"
           onClick={() => setScope({ kind: 'outbox' })}
         >
           <span className="nav-icon">
@@ -107,6 +276,7 @@ export function Sidebar() {
         </button>
         <button
           className={`nav-row ${sameScope(scope, { kind: 'drafts' }) ? 'active' : ''}`}
+          data-role="drafts"
           onClick={() => setScope({ kind: 'drafts' })}
         >
           <span className="nav-icon">
@@ -115,9 +285,179 @@ export function Sidebar() {
           <span className="nav-text">{t(locale, 'nav.drafts')}</span>
           {counts.drafts > 0 && <span className="nav-count">{counts.drafts}</span>}
         </button>
+          </>
+        )}
 
-        <div className="side-label">{t(locale, 'nav.accounts')}</div>
-        {accounts.map((account) => {
+        {(savedSearches.length > 0 || mailQuery.trim()) && (
+          <>
+            <div className="side-label">
+              <span>{t(locale, 'nav.savedSearches')}</span>
+              <button
+                className="side-label-action"
+                title={t(locale, 'search.save')}
+                onClick={() => {
+                  if (!mailQuery.trim()) return
+                  setSearchDraft({ name: '', query: mailQuery.trim() })
+                }}
+              >
+                <Plus size={12} />
+              </button>
+            </div>
+            {savedSearches.map((search) => (
+              <button
+                key={search.id}
+                className={`nav-row ${mailQuery === search.query ? 'active' : ''}`}
+                data-role="saved"
+                onClick={() => useMail.getState().runSavedSearch(search)}
+                onContextMenu={(event) => {
+                  event.preventDefault()
+                  setContextMenu({
+                    kind: 'saved',
+                    id: search.id,
+                    name: search.name,
+                    x: event.clientX,
+                    y: event.clientY,
+                    canRename: true,
+                    canDelete: true,
+                  })
+                }}
+              >
+                <span className="nav-icon">
+                  <Search size={15} />
+                </span>
+                <span className="nav-text">{search.name}</span>
+                {(savedCounts[String(search.id)] ?? 0) > 0 && (
+                  <span
+                    className="nav-count saved-count"
+                    title={t(locale, 'search.savedCounts.label', { count: savedCounts[String(search.id)] })}
+                  >
+                    {savedCounts[String(search.id)]}
+                  </span>
+                )}
+              </button>
+            ))}
+          </>
+        )}
+
+        {/* B0 插槽：后续批次在 extraNavSections 注册侧栏区块，不直接改本文件 */}
+        {[...extraNavSections, ...viewsNavSections].map((section) => (
+              <Fragment key={section.id}>{section.render()}</Fragment>
+            ))}
+
+        {labels.some((label) => !label.isAuto) && (
+          <>
+            <div className="side-label">
+              <span>{t(locale, 'nav.labels')}</span>
+              <button
+                className="side-label-action"
+                title={t(locale, 'label.new')}
+                onClick={() => setLabelDraft({ name: '', color: LABEL_COLORS[0] })}
+              >
+                <Plus size={12} />
+              </button>
+            </div>
+            {labels.filter((label) => !label.isAuto).map((label) => (
+              <button
+                key={label.id}
+                className={`nav-row ${sameScope(scope, { kind: 'label', labelId: label.id }) ? 'active' : ''}`}
+                data-role="folder"
+                onClick={() => setScope({ kind: 'label', labelId: label.id })}
+                onContextMenu={(event) => {
+                  event.preventDefault()
+                  setContextMenu({
+                    kind: 'label',
+                    id: label.id,
+                    name: label.name,
+                    x: event.clientX,
+                    y: event.clientY,
+                    canRename: !label.isAuto,
+                    canDelete: !label.isAuto,
+                  })
+                }}
+              >
+                <span className="nav-icon" style={{ color: label.color }}>
+                  <Tag size={15} />
+                </span>
+                <span className="nav-text">{label.name}</span>
+                {label.isAuto && <span className="nav-auto">A</span>}
+              </button>
+            ))}
+          </>
+        )}
+
+        {labels.some((label) => label.isAuto) && (
+          <>
+            <div className="side-label">
+              <span>{t(locale, 'nav.categories')}</span>
+            </div>
+            {labels.filter((label) => label.isAuto).map((label) => (
+              <button
+                key={label.id}
+                className={`nav-row ${sameScope(scope, { kind: 'label', labelId: label.id }) ? 'active' : ''}`}
+                data-role="folder"
+                onClick={() => setScope({ kind: 'label', labelId: label.id })}
+              >
+                <span className="nav-icon" style={{ color: label.color }}>
+                  <Tag size={15} />
+                </span>
+                <span className="nav-text">{label.name}</span>
+              </button>
+            ))}
+          </>
+        )}
+
+        <div className="side-label">
+          <span>{t(locale, 'nav.accounts')}</span>
+          {/* W5-A：Profile 切换器。注：徽标计数（counts.*）保持全量口径，
+              不随 Profile 收窄——切换只过滤列表与侧栏账户分组。 */}
+          <div className="profile-switch" ref={profileSwitchRef} data-role="profile-switch">
+            <button
+              className="profile-switch-btn"
+              data-role="profile-current"
+              title={t(locale, 'profile.switcher')}
+              onClick={() => setProfileOpen((open) => !open)}
+            >
+              <span className="side-label-note" title={profileName}>
+                {profileName}
+              </span>
+              <ChevronDown size={12} />
+            </button>
+            {profileOpen && (
+              <div className="profile-switch-menu" data-role="profile-menu" role="listbox">
+                {profiles.map((item, index) => {
+                  const active = item.id === (profile?.id ?? DEFAULT_PROFILE_ID)
+                  const label =
+                    item.name ||
+                    t(locale, item.id === DEFAULT_PROFILE_ID ? 'profile.default' : 'profile.defaultName', {
+                      index: index + 1,
+                    })
+                  return (
+                    <button
+                      key={item.id}
+                      className={`profile-switch-item ${active ? 'active' : ''}`}
+                      data-role="profile-option"
+                      role="option"
+                      aria-selected={active}
+                      onClick={() => {
+                        setProfile(item.id)
+                        setProfileOpen(false)
+                      }}
+                    >
+                      <span className="profile-dot" style={{ background: item.color }} />
+                      <span className="grow">{label}</span>
+                      <span className="profile-count">
+                        {item.accountIds.length
+                          ? t(locale, 'profile.count', { count: item.accountIds.length })
+                          : t(locale, 'profile.allAccounts')}
+                      </span>
+                    </button>
+                  )
+                })}
+              </div>
+            )}
+          </div>
+        </div>
+        {visibleAccounts.map((account) => {
           const own = mailboxes
             .filter((mailbox) => mailbox.accountId === account.id)
             .sort((left, right) => {
@@ -128,17 +468,49 @@ export function Sidebar() {
                 left.sortOrder - right.sortOrder
               )
             })
-          const extras = own.filter((mailbox) => !ROLE_ORDER.includes(mailbox.role) && mailbox.selectable)
+          const accountHit =
+            matches(account.displayName || account.email) || matches(account.email)
+          if (query && !accountHit && !own.some(folderHit)) return null
+          const extras = own.filter(
+            (mailbox) =>
+              !ROLE_ORDER.includes(mailbox.role) && mailbox.selectable && (accountHit || folderHit(mailbox)),
+          )
           const accountScope: Scope = { kind: 'account', accountId: account.id }
           return (
-            <div className="acct" key={account.id}>
+            <div
+              className="acct"
+              key={account.id}
+              style={{ '--acct-color': account.color } as CSSProperties}
+            >
               <button
                 className={`acct-head ${sameScope(scope, accountScope) ? 'active' : ''}`}
                 onClick={() => setScope(accountScope)}
                 title={account.email}
               >
-                <span className="acct-dot" style={{ background: account.color, color: account.color }} />
-                <span className="acct-mail">{account.email}</span>
+                <span className="acct-avatar" style={{ background: account.color }}>
+                  {initials(account.displayName || account.email, account.email)}
+                </span>
+                <span className="acct-meta">
+                  <span className="acct-name">
+                    {account.displayName || account.email.split('@')[0]}
+                    {/* W4-D：账户颜色圆点徽标（account/color 的可视化） */}
+                    <span
+                      className="acct-color-dot"
+                      data-test={`sidebar-acct-color-${account.id}`}
+                      title={account.color}
+                      style={{
+                        display: 'inline-block',
+                        width: 8,
+                        height: 8,
+                        borderRadius: '50%',
+                        background: account.color || 'var(--accent)',
+                        marginLeft: 6,
+                        flex: 'none',
+                      }}
+                    />
+                  </span>
+                  <span className="acct-mail">{account.email}</span>
+                </span>
                 {account.lastError && (
                   <span className="acct-badge" title={account.lastError}>
                     <ShieldAlert size={12} />
@@ -146,7 +518,7 @@ export function Sidebar() {
                 )}
               </button>
               {own
-                .filter((mailbox) => ROLE_ORDER.includes(mailbox.role))
+                .filter((mailbox) => ROLE_ORDER.includes(mailbox.role) && (accountHit || folderHit(mailbox)))
                 .map((mailbox) => {
                   const Icon = ROLE_ICONS[mailbox.role] ?? Folder
                   const active = sameScope(scope, { kind: 'mailbox', mailboxId: mailbox.id })
@@ -159,7 +531,20 @@ export function Sidebar() {
                     <button
                       key={mailbox.id}
                       className={`nav-row ${active ? 'active' : ''}`}
+                      data-role={mailbox.role}
                       onClick={() => setScope({ kind: 'mailbox', mailboxId: mailbox.id, accountId: account.id })}
+                      onContextMenu={(event) => {
+                        event.preventDefault()
+                        setContextMenu({
+                          kind: 'folder',
+                          id: mailbox.id,
+                          name: mailbox.name,
+                          x: event.clientX,
+                          y: event.clientY,
+                          canRename: mailbox.canRename ?? mailbox.role === 'custom',
+                          canDelete: mailbox.canDelete ?? mailbox.role === 'custom',
+                        })
+                      }}
                     >
                       <span className="nav-icon">
                         <Icon size={15} />
@@ -181,7 +566,20 @@ export function Sidebar() {
                   <button
                     key={mailbox.id}
                     className={`nav-row ${active ? 'active' : ''}`}
+                    data-role="folder"
                     onClick={() => setScope({ kind: 'mailbox', mailboxId: mailbox.id, accountId: account.id })}
+                    onContextMenu={(event) => {
+                      event.preventDefault()
+                      setContextMenu({
+                        kind: 'folder',
+                        id: mailbox.id,
+                        name: mailbox.name,
+                        x: event.clientX,
+                        y: event.clientY,
+                        canRename: mailbox.canRename ?? true,
+                        canDelete: mailbox.canDelete ?? true,
+                      })
+                    }}
                     title={mailbox.name}
                   >
                     <span className="nav-icon">
@@ -196,7 +594,22 @@ export function Sidebar() {
           )
         })}
 
-        <button className="nav-row" style={{ marginTop: 6 }} onClick={() => openDialog('wizard')}>
+        <button
+          className="nav-row"
+          style={{ marginTop: 4 }}
+          onClick={() => {
+            const accountId = accountForNewFolder()
+            if (!accountId) return
+            setFolderDraft({ mode: 'create', accountId, name: '' })
+          }}
+        >
+          <span className="nav-icon">
+            <Folder size={16} />
+          </span>
+          <span className="nav-text">{t(locale, 'folder.new')}</span>
+        </button>
+
+        <button className="nav-row" style={{ marginTop: 2 }} onClick={() => openDialog('wizard')}>
           <span className="nav-icon">
             <Plus size={16} />
           </span>
@@ -211,6 +624,22 @@ export function Sidebar() {
         </span>
         <button
           className="icon-btn"
+          title={t(locale, workspaceMode === 'full' ? 'workspace.toggleMinimal' : 'workspace.toggleFull')}
+          onClick={toggleWorkspaceMode}
+          style={{ width: 26, height: 26 }}
+        >
+          <LayoutPanelLeft size={14} />
+        </button>
+        <button
+          className="icon-btn"
+          title={t(locale, 'action.settings')}
+          onClick={() => openDialog('settings')}
+          style={{ width: 26, height: 26 }}
+        >
+          <Settings2 size={14} />
+        </button>
+        <button
+          className="icon-btn"
           title={t(locale, 'misc.help')}
           onClick={() => openDialog('shortcuts')}
           style={{ width: 26, height: 26 }}
@@ -218,6 +647,225 @@ export function Sidebar() {
           <span style={{ fontSize: 12, fontWeight: 700 }}>?</span>
         </button>
       </div>
+
+      {contextMenu && (
+        <>
+          <div className="context-scrim" onClick={() => setContextMenu(null)} />
+          <div
+            className="menu context-menu"
+            style={{
+              left: Math.min(contextMenu.x, window.innerWidth - 200),
+              top: Math.min(contextMenu.y, window.innerHeight - 120),
+            }}
+          >
+            {contextMenu.canRename && (
+              <button
+                onClick={() => {
+                  const menu = contextMenu
+                  setContextMenu(null)
+                  if (menu.kind === 'saved') {
+                    const saved = savedSearches.find((item) => item.id === menu.id)
+                    setSearchDraft({ id: menu.id, name: menu.name, query: saved?.query ?? '' })
+                  } else if (menu.kind === 'label') {
+                    const label = labels.find((item) => item.id === menu.id)
+                    setLabelDraft({
+                      id: menu.id,
+                      name: menu.name,
+                      color: label?.color ?? LABEL_COLORS[0],
+                    })
+                  } else {
+                    const box = mailboxes.find((item) => item.id === menu.id)
+                    setFolderDraft({
+                      mode: 'rename',
+                      mailboxId: menu.id,
+                      accountId: box?.accountId ?? 0,
+                      name: menu.name,
+                    })
+                  }
+                }}
+              >
+                <Pencil size={14} />
+                {t(
+                  locale,
+                  contextMenu.kind === 'saved'
+                    ? 'search.save'
+                    : contextMenu.kind === 'label'
+                      ? 'label.rename'
+                      : 'folder.rename',
+                )}
+              </button>
+            )}
+            {contextMenu.kind === 'saved' && (
+              <>
+                <button
+                  onClick={() => {
+                    const id = contextMenu.id
+                    setContextMenu(null)
+                    const index = savedSearches.findIndex((item) => item.id === id)
+                    if (index > 0) {
+                      void moveSavedSearch(id, index - 1).then(() => useMail.getState().loadSavedSearches())
+                    }
+                  }}
+                >
+                  <ChevronUp size={14} /> {t(locale, 'search.move.up')}
+                </button>
+                <button
+                  onClick={() => {
+                    const id = contextMenu.id
+                    setContextMenu(null)
+                    const index = savedSearches.findIndex((item) => item.id === id)
+                    if (index >= 0 && index < savedSearches.length - 1) {
+                      void moveSavedSearch(id, index + 1).then(() => useMail.getState().loadSavedSearches())
+                    }
+                  }}
+                >
+                  <ChevronDown size={14} /> {t(locale, 'search.move.down')}
+                </button>
+              </>
+            )}
+            {contextMenu.canDelete && (
+              <button onClick={() => void deleteTarget(contextMenu)}>
+                <Trash2 size={14} />
+                {t(
+                  locale,
+                  contextMenu.kind === 'saved'
+                    ? 'search.delete'
+                    : contextMenu.kind === 'label'
+                      ? 'label.delete'
+                      : 'folder.delete',
+                )}
+              </button>
+            )}
+          </div>
+        </>
+      )}
+
+      {labelDraft && (
+        <div className="overlay" style={{ zIndex: 50 }} onClick={() => setLabelDraft(null)}>
+          <div className="dialog prompt-dialog" onClick={(event) => event.stopPropagation()}>
+            <div className="dialog-head">
+              <h2>{t(locale, labelDraft.id ? 'label.rename' : 'label.new')}</h2>
+              <button className="icon-btn" onClick={() => setLabelDraft(null)}>
+                <X size={16} />
+              </button>
+            </div>
+            <div className="dialog-body">
+              <label className="prompt-field">
+                <span>{t(locale, 'label.name')}</span>
+                <input
+                  className="input"
+                  autoFocus
+                  value={labelDraft.name}
+                  maxLength={64}
+                  onChange={(event) => setLabelDraft({ ...labelDraft, name: event.target.value })}
+                  onKeyDown={(event) => {
+                    if (event.key === 'Enter') void submitLabel()
+                  }}
+                />
+              </label>
+              <div className="prompt-field">
+                <span>{t(locale, 'label.color')}</span>
+                <div className="swatches">
+                  {LABEL_COLORS.map((color) => (
+                    <button
+                      key={color}
+                      className={`swatch ${labelDraft.color === color ? 'active' : ''}`}
+                      style={{ background: color }}
+                      onClick={() => setLabelDraft({ ...labelDraft, color })}
+                      aria-label={color}
+                    />
+                  ))}
+                </div>
+              </div>
+            </div>
+            <div className="dialog-foot">
+              <button className="btn" onClick={() => setLabelDraft(null)}>
+                {t(locale, 'action.cancel')}
+              </button>
+              <button className="btn btn-primary" disabled={!labelDraft.name.trim()} onClick={() => void submitLabel()}>
+                {t(locale, 'action.save')}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {searchDraft && (
+        <div className="overlay" style={{ zIndex: 50 }} onClick={() => setSearchDraft(null)}>
+          <div className="dialog prompt-dialog" onClick={(event) => event.stopPropagation()}>
+            <div className="dialog-head">
+              <h2>{t(locale, 'search.save')}</h2>
+              <button className="icon-btn" onClick={() => setSearchDraft(null)}>
+                <X size={16} />
+              </button>
+            </div>
+            <div className="dialog-body">
+              <label className="prompt-field">
+                <span>{t(locale, 'search.name')}</span>
+                <input
+                  className="input"
+                  autoFocus
+                  value={searchDraft.name}
+                  maxLength={100}
+                  onChange={(event) => setSearchDraft({ ...searchDraft, name: event.target.value })}
+                  onKeyDown={(event) => {
+                    if (event.key === 'Enter') void submitSearch()
+                  }}
+                />
+              </label>
+              <div className="prompt-query">{searchDraft.query}</div>
+            </div>
+            <div className="dialog-foot">
+              <button className="btn" onClick={() => setSearchDraft(null)}>
+                {t(locale, 'action.cancel')}
+              </button>
+              <button
+                className="btn btn-primary"
+                disabled={!searchDraft.name.trim()}
+                onClick={() => void submitSearch()}
+              >
+                {t(locale, 'action.save')}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {folderDraft && (
+        <div className="overlay" style={{ zIndex: 50 }} onClick={() => setFolderDraft(null)}>
+          <div className="dialog prompt-dialog" onClick={(event) => event.stopPropagation()}>
+            <div className="dialog-head">
+              <h2>{t(locale, folderDraft.mode === 'create' ? 'folder.new' : 'folder.rename')}</h2>
+              <button className="icon-btn" onClick={() => setFolderDraft(null)}>
+                <X size={16} />
+              </button>
+            </div>
+            <div className="dialog-body">
+              <label className="prompt-field">
+                <span>{t(locale, 'folder.name')}</span>
+                <input
+                  className="input"
+                  autoFocus
+                  value={folderDraft.name}
+                  maxLength={128}
+                  onChange={(event) => setFolderDraft({ ...folderDraft, name: event.target.value })}
+                  onKeyDown={(event) => {
+                    if (event.key === 'Enter') void submitFolder()
+                  }}
+                />
+              </label>
+            </div>
+            <div className="dialog-foot">
+              <button className="btn" onClick={() => setFolderDraft(null)}>
+                {t(locale, 'action.cancel')}
+              </button>
+              <button className="btn btn-primary" disabled={!folderDraft.name.trim()} onClick={() => void submitFolder()}>
+                {t(locale, 'action.save')}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </aside>
   )
 }

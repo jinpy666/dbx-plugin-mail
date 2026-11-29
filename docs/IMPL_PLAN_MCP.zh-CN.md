@@ -40,7 +40,7 @@
 ```json
 {
   "type": "mcp",
-  "id": "com.mjj3610.mail.mcp",
+  "id": "io.dbx.mail.mcp",
   "description": "Mail tools over the plugin's own accounts: list, read, flag, move and send messages.",
   "external_tools": true,
   "toolsets": [

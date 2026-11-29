@@ -4,6 +4,7 @@ import {
   ChevronDown,
   Code2,
   Italic,
+  KeyRound,
   Link2,
   List,
   ListOrdered,
@@ -11,6 +12,7 @@ import {
   Paperclip,
   Quote,
   RemoveFormatting,
+  ScrollText,
   Send,
   Strikethrough,
   Underline,
@@ -19,12 +21,20 @@ import {
 import { toast } from 'sonner'
 import { sanitizeComposerHtml } from '../lib/html'
 import { t } from '../lib/i18n'
-import { displayName, emailOf, formatBytes } from '../lib/format'
+import { displayName, emailOf, escapeHtml, formatBytes, htmlToText, splitAddresses } from '../lib/format'
+import { pgpEncrypt as pgpEncryptRpc, pgpKeys as pgpKeysRpc, pgpSign as pgpSignRpc, pgpStatus } from '../lib/rpc/pgp'
+import type { PgpKeyInfo } from '../lib/rpc/pgp'
 import { useComposer } from '../stores/composer'
 import type { Composer } from '../stores/composer'
 import { useMail } from '../stores/mail'
 import { useUI } from '../stores/ui'
 import { cancelOutbox } from '../lib/rpc'
+import { identityList, signatureList, snippetList, snippetUse } from '../lib/rpc/identity'
+import { ComposerAi } from './ai/ComposerAi'
+import { useContactSuggest, insertSuggestion } from './composer/useContactSuggest'
+import { ComposerContactMenu } from './composer/ComposerContactMenu'
+import type { NamedSignature, SenderIdentity, SignatureDefaults, Snippet } from '../lib/rpc/identity'
+import { useUndo } from '../stores/undo'
 
 export function ComposerLayer() {
   const items = useComposer((state) => state.items)
@@ -38,8 +48,26 @@ export function ComposerLayer() {
   )
 }
 
+/* ---------------- B5：发送前检查 ---------------- */
+
+/** 检查开关（localStorage；设置页后续接入点：settings 波次把这个键搬进 useUI/settings） */
+const BEFORE_SEND_CHECKS_KEY = 'dbx-mail:beforeSendChecks'
+
+export function beforeSendChecksEnabled(): boolean {
+  try {
+    return window.localStorage.getItem(BEFORE_SEND_CHECKS_KEY) !== '0'
+  } catch {
+    return true
+  }
+}
+
+/** 正文/主题提到附件的关键词（中英，覆盖 attach/attached/enclosed/附件/随附） */
+const ATTACHMENT_HINT_RE = /\battach|\benclos|附件|随附/i
+
 function ComposerWindow({ composer, stacked }: { composer: Composer; stacked: boolean }) {
   const locale = useUI((state) => state.locale)
+  // C02 等价：撰写器拼写检查走浏览器/系统词典（ui store 外观偏好）。
+  const spellcheck = useUI((state) => state.spellcheck)
   const accounts = useMail((state) => state.accounts)
   const patch = useComposer((state) => state.patch)
   const close = useComposer((state) => state.close)
@@ -55,6 +83,120 @@ function ComposerWindow({ composer, stacked }: { composer: Composer; stacked: bo
   const [menuOpen, setMenuOpen] = useState(false)
   const [askDiscard, setAskDiscard] = useState(false)
   const [dragOver, setDragOver] = useState(false)
+
+  /* ---------- B5：发送前检查（空主题 / 提到附件没有附件） ---------- */
+  const [askSendNoSubject, setAskSendNoSubject] = useState(false)
+  const [askSendNoAttachment, setAskSendNoAttachment] = useState(false)
+  // 「仍要发送」后同一窗口内跳过对应检查；换窗口/取消时重置
+  const sendBypass = useRef({ subject: false, attachment: false })
+  const pendingSend = useRef<{ mode: 'now' | 'delay' | 'schedule'; seconds?: number } | null>(null)
+
+  /* ---------- B1：身份/签名/模板 ---------- */
+  // From 菜单当前选中的身份邮箱（空 = 账户主地址）。
+  const [selectedIdentity, setSelectedIdentity] = useState('')
+  const [identities, setIdentities] = useState<SenderIdentity[]>([])
+  const [signatureItems, setSignatureItems] = useState<NamedSignature[]>([])
+  const [signatureDefaults, setSignatureDefaults] = useState<SignatureDefaults>({
+    newId: null,
+    replyId: null,
+  })
+  const [snippets, setSnippets] = useState<Snippet[]>([])
+  const [snippetsOpen, setSnippetsOpen] = useState(false)
+  // 回复/转发的默认签名只注入一次（签名列表加载完成后再尝试）。
+  const replySignatureDone = useRef(false)
+  const sigListFailed = useRef(false)
+
+  /* ---------- W5-C：OpenPGP（签名/加密，GnuPG 桥） ---------- */
+  // null = 探测中；探测失败（无引擎/无 gpg）一律按不可用降级隐藏。
+  const [pgpAvailable, setPgpAvailable] = useState<boolean | null>(null)
+  const [pgpKeyList, setPgpKeyList] = useState<PgpKeyInfo[]>([])
+  const [pgpMenuOpen, setPgpMenuOpen] = useState(false)
+  const [pgpSignOn, setPgpSignOn] = useState(false)
+  const [pgpSignKey, setPgpSignKey] = useState('')
+  const [pgpEncryptOn, setPgpEncryptOn] = useState(false)
+  // 收件人公钥选择：null = 未初始化（默认全选），之后以用户操作为准。
+  const [pgpRecipientKeys, setPgpRecipientKeys] = useState<Set<string> | null>(null)
+  // 口令只在发送弹窗里短暂存在于内存，确认后传入本次调用，不持久化。
+  const [pgpPassDialog, setPgpPassDialog] = useState<{ mode: 'now' | 'delay' | 'schedule'; seconds?: number } | null>(null)
+  const [pgpPassInput, setPgpPassInput] = useState('')
+
+  useEffect(() => {
+    let alive = true
+    pgpStatus()
+      .then((result) => {
+        if (alive) setPgpAvailable(Boolean(result.available))
+      })
+      .catch(() => {
+        if (alive) setPgpAvailable(false)
+      })
+    pgpKeysRpc()
+      .then((result) => {
+        if (!alive) return
+        setPgpKeyList(result.keys)
+        const secret = result.keys.find((key) => key.hasSecret)
+        if (secret) setPgpSignKey(secret.fingerprint)
+      })
+      .catch(() => {
+        if (alive) setPgpKeyList([])
+      })
+    return () => {
+      alive = false
+    }
+  }, [])
+
+  useEffect(() => {
+    let alive = true
+    identityList(composer.accountId)
+      .then((result) => {
+        if (!alive) return
+        setIdentities(result.items)
+        setSelectedIdentity('')
+      })
+      .catch(() => {
+        // legacy 引擎没有该接口：From 菜单退回纯账户列表。
+        if (alive) setIdentities([])
+      })
+    signatureList(composer.accountId)
+      .then((result) => {
+        if (!alive) return
+        setSignatureItems(result.items)
+        setSignatureDefaults(result.defaults)
+      })
+      .catch(() => {
+        if (alive) {
+          sigListFailed.current = true
+          setSignatureItems([])
+        }
+      })
+    return () => {
+      alive = false
+    }
+  }, [composer.accountId])
+
+  // 回复/转发：把账户的「回复默认签名」插到引用块之前（core 同款插入点）。
+  useEffect(() => {
+    if (composer.mode === 'new' || replySignatureDone.current) return
+    if (!signatureItems.length && !sigListFailed.current) return
+    replySignatureDone.current = true
+    const element = bodyRef.current
+    if (!element || element.querySelector('[data-signature]')) return
+    const html = signatureBlockHtml(
+      signatureItems.find((item) => item.id === signatureDefaults.replyId)?.html ?? '',
+    )
+    if (!html) return
+    const block = document.createElement('div')
+    block.innerHTML = html
+    const node = block.firstElementChild
+    if (!node) return
+    const quote = element.querySelector('blockquote')
+    if (quote) {
+      quote.parentNode?.insertBefore(node, quote)
+    } else {
+      element.appendChild(node)
+    }
+    patch(composer.key, { html: element.innerHTML })
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [signatureItems, signatureDefaults, composer.mode, composer.key])
 
   useEffect(() => {
     const element = bodyRef.current
@@ -106,6 +248,106 @@ function ComposerWindow({ composer, stacked }: { composer: Composer; stacked: bo
     exec('createLink', url)
   }
 
+  /* ---------- B1：身份切换与模板插入 ---------- */
+
+  // 命名签名的正文块（与 store 的纯文本签名同款 data-signature 约定）。
+  const signatureBlockHtml = (html: string): string =>
+    html.trim()
+      ? `<div data-signature="1" style="color:#6e6e76">--<br>${sanitizeComposerHtml(html)}</div>`
+      : ''
+
+  // 保留用户已输入的地址，把身份的自动 Cc/Bcc 追加进去。
+  const mergeAddresses = (current: string, additions: { email: string }[]): [string, number] => {
+    const existing = current
+      .split(/[,;，；]/)
+      .map((item) => emailOf(item.trim()).toLowerCase())
+      .filter(Boolean)
+    const parts = current
+      .split(/[,;，；]/)
+      .map((item) => item.trim())
+      .filter(Boolean)
+    let added = 0
+    for (const entry of additions) {
+      if (!entry.email || existing.includes(entry.email.toLowerCase())) continue
+      parts.push(entry.email)
+      existing.push(entry.email.toLowerCase())
+      added += 1
+    }
+    return [parts.join(', '), added]
+  }
+
+  // 切换身份：带出该身份的自动 Cc/Bcc（用户已输入的地址保留）并刷新签名块。
+  const changeFrom = (key: string) => {
+    const separator = key.indexOf(':')
+    const accountId = Number(key.slice(0, separator))
+    const email = key.slice(separator + 1)
+    if (accountId !== composer.accountId) {
+      // 换账户：身份列表由 effect 重新加载，选中项回落主地址。
+      patch(composer.key, { accountId, fromEmail: '' })
+      setSelectedIdentity('')
+      return
+    }
+    setSelectedIdentity(email)
+    const identity = identities.find((item) => item.email.toLowerCase() === email.toLowerCase())
+    if (!identity) return
+    const [cc, ccAdded] = mergeAddresses(composer.cc, identity.cc ?? [])
+    const [bcc, bccAdded] = mergeAddresses(composer.bcc, identity.bcc ?? [])
+    if (ccAdded || bccAdded) {
+      patch(composer.key, { cc, bcc, showCc: true, fromEmail: email })
+    } else {
+      patch(composer.key, { fromEmail: email })
+    }
+    // 账户级默认签名（core 的签名默认是账户粒度）：正文里已有签名块就替换。
+    const element = bodyRef.current
+    const nextHtml = signatureItems.find((item) => item.id === signatureDefaults.newId)?.html ?? ''
+    if (element && nextHtml) {
+      const block = element.querySelector('[data-signature]')
+      if (block) {
+        block.innerHTML = `--<br>${sanitizeComposerHtml(nextHtml)}`
+        patch(composer.key, { html: element.innerHTML })
+      } else if (!element.textContent?.trim()) {
+        blockEndInsert(element, signatureBlockHtml(nextHtml))
+        patch(composer.key, { html: element.innerHTML })
+      }
+    }
+  }
+
+  const blockEndInsert = (element: HTMLElement, html: string) => {
+    const block = document.createElement('div')
+    block.innerHTML = html
+    const node = block.firstElementChild
+    if (node) element.appendChild(node)
+  }
+
+  const loadSnippets = () => {
+    if (snippets.length) {
+      setSnippetsOpen(!snippetsOpen)
+      return
+    }
+    snippetList()
+      .then((result) => {
+        setSnippets(result.items)
+        setSnippetsOpen(true)
+      })
+      .catch(() => {
+        setSnippets([])
+        setSnippetsOpen(true)
+      })
+  }
+
+  // 插入模板：正文写进光标处（保留换行），主题留空时带出，core 计一次使用。
+  const insertSnippet = (snippet: Snippet) => {
+    setSnippetsOpen(false)
+    const html = escapeHtml(snippet.bodyText).replace(/\n/g, '<br>')
+    bodyRef.current?.focus()
+    document.execCommand('insertHTML', false, html)
+    syncBody()
+    if (!composer.subject.trim() && snippet.subject) {
+      patch(composer.key, { subject: snippet.subject })
+    }
+    void snippetUse(snippet.id).catch(() => undefined)
+  }
+
   const doSend = async (mode: 'now' | 'delay' | 'schedule', seconds?: number) => {
     setMenuOpen(false)
     if (!composer.to.trim()) {
@@ -117,13 +359,135 @@ function ComposerWindow({ composer, stacked }: { composer: Composer; stacked: bo
       return
     }
     syncBody()
+    // B5 发送前检查（开关：localStorage `dbx-mail:beforeSendChecks`，默认开；
+    // 设置页接入点见本模块 beforeSendChecksEnabled）。收件人为空的校验在上面，
+    // 不受开关影响。
+    if (beforeSendChecksEnabled()) {
+      const bypassed = sendBypass.current
+      if (!composer.subject.trim() && !bypassed.subject) {
+        pendingSend.current = { mode, seconds }
+        setAskSendNoSubject(true)
+        return
+      }
+      if (!composer.attachments.length && !bypassed.attachment) {
+        const bodyText = htmlToText(composer.html)
+        if (ATTACHMENT_HINT_RE.test(composer.subject) || ATTACHMENT_HINT_RE.test(bodyText)) {
+          pendingSend.current = { mode, seconds }
+          setAskSendNoAttachment(true)
+          return
+        }
+      }
+    }
+    sendBypass.current = { subject: false, attachment: false }
+    setAskSendNoSubject(false)
+    setAskSendNoAttachment(false)
+    // W5-C：签名启用时每次发送前弹口令输入（内存内，不持久化）；纯加密
+    // （公钥）无需口令，直接发。
+    if (pgpAvailable && pgpSignOn) {
+      setPgpPassInput('')
+      setPgpPassDialog({ mode, seconds })
+      return
+    }
+    await performSend(mode, seconds, '')
+  }
+
+  /** 发送前检查的「仍要发送」：跳过当前检查并续跑原发送参数。 */
+  const confirmPendingSend = () => {
+    if (askSendNoSubject) sendBypass.current.subject = true
+    if (askSendNoAttachment) sendBypass.current.attachment = true
+    const pending = pendingSend.current
+    pendingSend.current = null
+    setAskSendNoSubject(false)
+    setAskSendNoAttachment(false)
+    if (pending) void doSend(pending.mode, pending.seconds)
+  }
+
+  /** 取消发送前检查（回去补主题/附件）。 */
+  const cancelPendingSend = () => {
+    pendingSend.current = null
+    sendBypass.current = { subject: false, attachment: false }
+    setAskSendNoSubject(false)
+    setAskSendNoAttachment(false)
+  }
+
+  /* ---------- W5-C：OpenPGP 发送前变换（inline PGP，主题不动） ---------- */
+
+  // 收件人 email → uid 含该邮箱的密钥（含私钥持有者自己，回复自身也能选）。
+  const pgpRecipientOptions = (() => {
+    const emails = [composer.to, composer.cc, composer.bcc]
+      .flatMap((value) => splitAddresses(value))
+      .map((value) => emailOf(value).toLowerCase())
+      .filter(Boolean)
+    if (!emails.length) return []
+    return pgpKeyList.filter((key) =>
+      key.uids.some((uid) => emails.some((email) => uid.toLowerCase().includes(email))),
+    )
+  })()
+  // 默认全选：未初始化（null）时选全部匹配项，之后以用户操作为准。
+  const pgpSelectedKeys = pgpRecipientKeys ?? new Set(pgpRecipientOptions.map((key) => key.fingerprint))
+  const pgpSecretKeys = pgpKeyList.filter((key) => key.hasSecret)
+
+  /** 正文 → 签名/加密产物（inline PGP 口径：正文整体替换为 armor 文本）。 */
+  const buildPgpBody = async (passphrase: string): Promise<string> => {
+    const text = htmlToText(composer.html).trim()
+    if (!text) throw new Error(t(locale, 'pgp.emptyBody'))
+    if (pgpEncryptOn) {
+      const toFingerprints = Array.from(pgpSelectedKeys)
+      if (!toFingerprints.length) throw new Error(t(locale, 'pgp.noRecipientKeys'))
+      const result = await pgpEncryptRpc({
+        text,
+        toFingerprints,
+        sign: pgpSignOn,
+        signFingerprint: pgpSignOn && pgpSignKey ? pgpSignKey : undefined,
+        passphrase: passphrase || undefined,
+      })
+      return result.encrypted
+    }
+    if (!pgpSignKey) throw new Error(t(locale, 'pgp.noSecretKeys'))
+    const result = await pgpSignRpc({
+      text,
+      keyFingerprint: pgpSignKey || undefined,
+      passphrase: passphrase || undefined,
+    })
+    return result.signed
+  }
+
+  const pgpArmorHtml = (body: string) =>
+    `<pre data-pgp="1" style="white-space:pre-wrap;font-family:inherit">${escapeHtml(body)}</pre>`
+
+  /** 实际发送（PGP 口令已就绪；B5 检查已在 doSend 里跑过）。 */
+  const performSend = async (mode: 'now' | 'delay' | 'schedule', seconds: number | undefined, passphrase: string) => {
+    const pgpActive = pgpAvailable && (pgpSignOn || pgpEncryptOn)
     try {
       const requestedAt = mode === 'schedule' ? tomorrowMorning() : undefined
-      const result = await send(composer.key, {
-        mode,
-        delaySeconds: seconds,
-        scheduledAt: requestedAt,
-      })
+      const originalHtml = composer.html
+      if (pgpActive) {
+        const pgpBody = await buildPgpBody(passphrase)
+        patch(composer.key, { html: pgpArmorHtml(pgpBody) })
+      }
+      let result: { outboxId: number; undoSeconds: number; scheduledAt: number }
+      try {
+        result = await send(composer.key, {
+          mode,
+          delaySeconds: seconds,
+          scheduledAt: requestedAt,
+        })
+      } catch (error) {
+        // 发送失败：还原明文正文，让用户可以直接改了再发。
+        if (pgpActive) patch(composer.key, { html: originalHtml })
+        throw error
+      }
+      // B5：发送撤销同时进通用撤销条（toast 上的撤销按钮保留，两条入口等价）
+      if (result.undoSeconds > 0) {
+        useUndo.getState().recordUndo(
+          t(locale, 'undo.sendLabel'),
+          Promise.resolve(result),
+          async () => {
+            await cancelOutbox(result.outboxId)
+            toast.success(t(locale, 'outbox.canceledToast'))
+          },
+        )
+      }
       toast.success(t(locale, 'composer.undoSend', { seconds: Math.max(1, result.undoSeconds) }), {
         action: {
           label: t(locale, 'action.undo'),
@@ -138,6 +502,21 @@ function ComposerWindow({ composer, stacked }: { composer: Composer; stacked: bo
     }
   }
 
+  /** PGP 口令弹窗：确认后把口令传入本次发送，随即从内存清掉（不持久化）。 */
+  const confirmPgpPass = () => {
+    const pending = pgpPassDialog
+    const passphrase = pgpPassInput
+    setPgpPassDialog(null)
+    setPgpPassInput('')
+    if (!pending) return
+    void performSend(pending.mode, pending.seconds, passphrase)
+  }
+
+  const cancelPgpPass = () => {
+    setPgpPassDialog(null)
+    setPgpPassInput('')
+  }
+
   const requestClose = () => {
     if (!composer.touched && !composer.attachments.length) {
       close(composer.key)
@@ -147,10 +526,12 @@ function ComposerWindow({ composer, stacked }: { composer: Composer; stacked: bo
   }
 
   const account = accounts.find((item) => item.id === composer.accountId)
+  const [toInputNode, setToInputNode] = useState<HTMLInputElement | null>(null)
+  const suggest = useContactSuggest(composer.to, composer.accountId)
   const toHint = recipientHint(composer.to)
 
   return (
-    <div className="overlay" style={stacked ? { zIndex: 41 } : undefined}>
+    <div className="composer-layer" style={stacked ? { zIndex: 41 } : undefined}>
       <div
         className="composer"
         onDragOver={(event) => {
@@ -173,19 +554,38 @@ function ComposerWindow({ composer, stacked }: { composer: Composer; stacked: bo
           </button>
         </div>
 
-        {accounts.length > 1 && (
+        {(accounts.length > 1 || identities.length > 0) && (
           <label className="cmp-field">
             <span className="cmp-field-label">{t(locale, 'composer.from')}</span>
             <select
               className="select"
+              data-role="composer-from"
               style={{ border: 0, background: 'transparent', height: 32, paddingLeft: 0 }}
-              value={composer.accountId}
-              onChange={(event) => patch(composer.key, { accountId: Number(event.target.value) })}
+              value={`${composer.accountId}:${selectedIdentity.toLowerCase()}`}
+              onChange={(event) => changeFrom(event.target.value)}
             >
               {accounts.map((item) => (
-                <option key={item.id} value={item.id}>
-                  {displayName(item.displayName, item.email)} &lt;{item.email}&gt;
-                </option>
+                <optgroup
+                  key={item.id}
+                  label={displayName(item.displayName, item.email)}
+                  style={{ display: accounts.length > 1 ? 'block' : 'none' }}
+                >
+                  <option value={`${item.id}:${item.email.toLowerCase()}`}>
+                    {displayName(item.displayName, item.email)} &lt;{item.email}&gt;
+                  </option>
+                  {item.id === composer.accountId &&
+                    identities
+                      .filter(
+                        (identity) =>
+                          identity.email.toLowerCase() !== item.email.toLowerCase(),
+                      )
+                      .map((identity) => (
+                        <option key={identity.email} value={`${item.id}:${identity.email.toLowerCase()}`}>
+                          {identity.displayName ? `${identity.displayName} ` : ''}
+                          &lt;{identity.email}&gt;
+                        </option>
+                      ))}
+                </optgroup>
               ))}
             </select>
           </label>
@@ -194,13 +594,30 @@ function ComposerWindow({ composer, stacked }: { composer: Composer; stacked: bo
         <div className="cmp-field">
           <span className="cmp-field-label">{t(locale, 'composer.to')}</span>
           <input
+            ref={setToInputNode}
             value={composer.to}
             placeholder={account?.email ?? ''}
             onChange={(event) => patch(composer.key, { to: event.target.value })}
+            onKeyDown={(event) => {
+              suggest.onKeyDown(event, (email) => patch(composer.key, { to: insertSuggestion(composer.to, email) }))
+            }}
             onBlur={() => {
               if (composer.to) patch(composer.key, { to: composer.to })
             }}
           />
+          {suggest.open && (
+            <ComposerContactMenu
+              locale={locale}
+              items={suggest.items}
+              activeIndex={suggest.activeIndex}
+              anchor={toInputNode}
+              onHover={suggest.setActiveIndex}
+              onSelect={(item) => {
+                suggest.close()
+                patch(composer.key, { to: insertSuggestion(composer.to, item.email) })
+              }}
+            />
+          )}
           <button
             className="btn btn-ghost btn-sm"
             onClick={() => patch(composer.key, { showCc: !composer.showCc })}
@@ -296,6 +713,152 @@ function ComposerWindow({ composer, stacked }: { composer: Composer; stacked: bo
           >
             <RemoveFormatting size={14} />
           </button>
+          <span className="cap-sep" />
+          <div style={{ position: 'relative' }}>
+            <button
+              className="tool-btn"
+              title={t(locale, 'snippet.insert')}
+              data-role="snippet-insert"
+              onClick={loadSnippets}
+            >
+              <ScrollText size={14} />
+            </button>
+            {snippetsOpen && (
+              <>
+                <div
+                  style={{ position: 'fixed', inset: 0, zIndex: 45 }}
+                  onClick={() => setSnippetsOpen(false)}
+                />
+                <div
+                  className="menu"
+                  data-role="snippet-menu"
+                  style={{ position: 'absolute', left: 0, top: 32, zIndex: 46, maxHeight: 280, overflow: 'auto', minWidth: 200 }}
+                >
+                  {snippets.map((snippet) => (
+                    <button
+                      key={snippet.id}
+                      data-role="snippet-menu-item"
+                      onClick={() => insertSnippet(snippet)}
+                      style={{ display: 'flex', alignItems: 'center', gap: 8, width: '100%', whiteSpace: 'nowrap' }}
+                    >
+                      <ScrollText size={13} />
+                      <span style={{ flex: 1, textAlign: 'left', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                        {snippet.name}
+                      </span>
+                      {snippet.shortcut && <span className="hint">{snippet.shortcut}</span>}
+                    </button>
+                  ))}
+                  {snippets.length === 0 && (
+                    <div className="hint" style={{ padding: '6px 10px' }}>
+                      {t(locale, 'snippet.empty')}
+                    </div>
+                  )}
+                </div>
+              </>
+            )}
+          </div>
+
+          {/* W5-C：OpenPGP 菜单（签名/加密开关、密钥选择）。GnuPG 未检测到时
+              菜单显示降级说明且开关禁用（optional 降级口径）。 */}
+          <div style={{ position: 'relative' }}>
+            <button
+              className="tool-btn"
+              title={pgpAvailable === false ? t(locale, 'pgp.unavailable') : t(locale, 'pgp.menu')}
+              data-role="pgp-menu-btn"
+              onClick={() => setPgpMenuOpen(!pgpMenuOpen)}
+            >
+              <KeyRound size={14} />
+            </button>
+            {pgpMenuOpen && (
+              <>
+                <div style={{ position: 'fixed', inset: 0, zIndex: 45 }} onClick={() => setPgpMenuOpen(false)} />
+                <div
+                  className="menu"
+                  data-role="pgp-menu"
+                  style={{ position: 'absolute', left: 0, top: 32, zIndex: 46, maxHeight: 320, overflow: 'auto', minWidth: 240, padding: '8px 12px', display: 'grid', gap: 8 }}
+                >
+                  {pgpAvailable === false && (
+                    <div data-role="pgp-unavailable" style={{ display: 'grid', gap: 4 }}>
+                      <div style={{ color: '#b45454' }}>{t(locale, 'pgp.unavailable')}</div>
+                      <div className="hint">{t(locale, 'pgp.unavailableHint')}</div>
+                    </div>
+                  )}
+                  {pgpAvailable && (
+                    <>
+                      <label style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                        <input
+                          type="checkbox"
+                          data-role="pgp-sign-toggle"
+                          checked={pgpSignOn}
+                          disabled={!pgpSecretKeys.length}
+                          onChange={(event) => setPgpSignOn(event.target.checked)}
+                        />
+                        <span>{t(locale, 'pgp.signToggle')}</span>
+                      </label>
+                      {pgpSignOn && (
+                        <label style={{ display: 'grid', gap: 4 }}>
+                          <span className="hint">{t(locale, 'pgp.signKey')}</span>
+                          {pgpSecretKeys.length ? (
+                            <select
+                              className="select"
+                              data-role="pgp-sign-key"
+                              value={pgpSignKey}
+                              onChange={(event) => setPgpSignKey(event.target.value)}
+                            >
+                              {pgpSecretKeys.map((key) => (
+                                <option key={key.fingerprint} value={key.fingerprint}>
+                                  {key.uids[0] ?? key.fingerprint.slice(-8)}
+                                </option>
+                              ))}
+                            </select>
+                          ) : (
+                            <span className="hint">{t(locale, 'pgp.noSecretKeys')}</span>
+                          )}
+                        </label>
+                      )}
+                      <label style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                        <input
+                          type="checkbox"
+                          data-role="pgp-encrypt-toggle"
+                          checked={pgpEncryptOn}
+                          disabled={pgpRecipientOptions.length === 0}
+                          onChange={(event) => setPgpEncryptOn(event.target.checked)}
+                        />
+                        <span>{t(locale, 'pgp.encryptToggle')}</span>
+                      </label>
+                      {pgpEncryptOn && (
+                        <div style={{ display: 'grid', gap: 4 }} data-role="pgp-recipient-keys">
+                          <span className="hint">{t(locale, 'pgp.recipients')}</span>
+                          {pgpRecipientOptions.length ? (
+                            pgpRecipientOptions.map((key) => (
+                              <label key={key.fingerprint} style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                                <input
+                                  type="checkbox"
+                                  data-role="pgp-recipient-key"
+                                  checked={pgpSelectedKeys.has(key.fingerprint)}
+                                  onChange={(event) => {
+                                    const next = new Set(pgpSelectedKeys)
+                                    if (event.target.checked) next.add(key.fingerprint)
+                                    else next.delete(key.fingerprint)
+                                    setPgpRecipientKeys(next)
+                                  }}
+                                />
+                                <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                                  {key.uids[0] ?? key.fingerprint.slice(-8)}
+                                </span>
+                              </label>
+                            ))
+                          ) : (
+                            <span className="hint">{t(locale, 'pgp.noRecipientKeys')}</span>
+                          )}
+                        </div>
+                      )}
+                    </>
+                  )}
+                </div>
+              </>
+            )}
+          </div>
         </div>
 
         <div
@@ -303,6 +866,7 @@ function ComposerWindow({ composer, stacked }: { composer: Composer; stacked: bo
           ref={bodyRef}
           contentEditable
           suppressContentEditableWarning
+          spellCheck={spellcheck}
           data-placeholder={t(locale, 'composer.body')}
           onInput={syncBody}
           onMouseUp={() => {
@@ -371,7 +935,57 @@ function ComposerWindow({ composer, stacked }: { composer: Composer; stacked: bo
             }}
           />
 
-          {askDiscard ? (
+          {pgpPassDialog ? (
+            <div
+              style={{ display: 'flex', alignItems: 'center', gap: 8, flex: 1 }}
+              data-role="pgp-pass-dialog"
+            >
+              <span style={{ fontSize: 12.5, color: 'var(--ink-dim)' }}>
+                {t(locale, 'pgp.passphrasePrompt')}
+              </span>
+              <input
+                type="password"
+                data-role="pgp-pass-input"
+                autoFocus
+                value={pgpPassInput}
+                onChange={(event) => setPgpPassInput(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === 'Enter') confirmPgpPass()
+                  if (event.key === 'Escape') cancelPgpPass()
+                }}
+                style={{ maxWidth: 180 }}
+              />
+              <button className="btn btn-sm btn-primary" data-role="pgp-pass-confirm" onClick={confirmPgpPass}>
+                {t(locale, 'action.confirm')}
+              </button>
+              <button className="btn btn-sm btn-ghost" data-role="pgp-pass-cancel" onClick={cancelPgpPass}>
+                {t(locale, 'action.cancel')}
+              </button>
+            </div>
+          ) : askSendNoSubject || askSendNoAttachment ? (
+            <div
+              style={{ display: 'flex', alignItems: 'center', gap: 8, flex: 1 }}
+              data-testid="before-send-check"
+            >
+              <span style={{ fontSize: 12.5, color: 'var(--ink-dim)' }}>
+                {askSendNoSubject ? t(locale, 'composer.noSubjectWarn') : t(locale, 'composer.noAttachmentWarn')}
+              </span>
+              <button
+                className="btn btn-sm btn-primary"
+                data-testid="before-send-proceed"
+                onClick={confirmPendingSend}
+              >
+                {t(locale, 'composer.sendAnyway')}
+              </button>
+              <button
+                className="btn btn-sm btn-ghost"
+                data-testid="before-send-cancel"
+                onClick={cancelPendingSend}
+              >
+                {askSendNoAttachment ? t(locale, 'composer.addAttachment') : t(locale, 'action.cancel')}
+              </button>
+            </div>
+          ) : askDiscard ? (
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, flex: 1 }}>
               <span style={{ fontSize: 12.5, color: 'var(--ink-dim)' }}>{t(locale, 'composer.discardDesc')}</span>
               <button
@@ -401,6 +1015,35 @@ function ComposerWindow({ composer, stacked }: { composer: Composer; stacked: bo
               <span className="grow">
                 {composer.savedAt ? t(locale, 'composer.saved') : toHint || t(locale, 'composer.attachHint')}
               </span>
+              <ComposerAi
+                locale={locale}
+                threadId={composer.inReplyTo ? undefined : undefined}
+                getSelection={() => {
+                  const sel = window.getSelection()
+                  return sel && bodyRef.current?.contains(sel.anchorNode) ? String(sel) : ''
+                }}
+                onInsert={(text) => {
+                  const element = bodyRef.current
+                  if (element) {
+                    element.insertAdjacentHTML('beforeend', `<p>${text.replaceAll('\n', '<br>')}</p>`)
+                    patch(composer.key, { html: element.innerHTML })
+                  }
+                }}
+                onReplaceSelection={(text) => {
+                  const element = bodyRef.current
+                  const selection = window.getSelection()
+                  if (element && selection && selection.rangeCount > 0 && element.contains(selection.anchorNode)) {
+                    const range = selection.getRangeAt(0)
+                    range.deleteContents()
+                    const node = document.createTextNode(text)
+                    range.insertNode(node)
+                    patch(composer.key, { html: element.innerHTML })
+                  } else if (element) {
+                    element.insertAdjacentHTML('beforeend', `<p>${text.replaceAll('\n', '<br>')}</p>`)
+                    patch(composer.key, { html: element.innerHTML })
+                  }
+                }}
+              />
               <div style={{ position: 'relative' }}>
                 <div className="split">
                   <button

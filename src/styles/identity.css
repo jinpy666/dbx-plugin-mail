@@ -1,0 +1,158 @@
+/**
+ * B1 身份/签名/模板域样式（仅本批次组件使用）。
+ *
+ * 折叠容器复用 settings.css 的 `.acct-sync` 系列；这里只补 `idn-*` 与
+ * 签名编辑器专属样式，不改全局样式文件。
+ */
+
+/* 账户卡内的「身份与签名」区块：与上方折叠面板留出间距 */
+.idn-section {
+  margin-top: 10px;
+}
+
+.idn-block-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted, var(--text-2, #6b7280));
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  margin-bottom: 6px;
+}
+
+/* 条目行：主信息 + 右侧操作按钮 */
+.idn-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.idn-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: var(--bg-soft, rgba(127, 127, 127, 0.06));
+}
+
+.idn-row.editing {
+  display: block;
+}
+
+.idn-main {
+  flex: 1;
+  min-width: 0;
+}
+
+.idn-addr {
+  font-size: 13px;
+  font-weight: 600;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.idn-sub {
+  font-size: 12px;
+  color: var(--muted, var(--text-2, #6b7280));
+  margin-top: 2px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.idn-badge {
+  flex: none;
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--accent-soft, rgba(53, 132, 228, 0.16));
+  color: var(--accent, #3584e4);
+}
+
+.idn-badge.muted {
+  background: var(--bg-soft, rgba(127, 127, 127, 0.14));
+  color: var(--muted, var(--text-2, #6b7280));
+}
+
+/* 新增/编辑表单 */
+.idn-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 10px;
+  padding: 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border, rgba(127, 127, 127, 0.25));
+}
+
+.idn-field {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 12px;
+  color: var(--muted, var(--text-2, #6b7280));
+}
+
+.idn-field .input {
+  width: 100%;
+  font-size: 13px;
+}
+
+textarea.input {
+  resize: vertical;
+  line-height: 1.5;
+}
+
+.idn-form-actions {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+/* 签名编辑器：迷你工具栏 + contentEditable 正文 */
+.sig-editor {
+  border: 1px solid var(--border, rgba(127, 127, 127, 0.25));
+  border-radius: 8px;
+  overflow: hidden;
+}
+
+.sig-toolbar {
+  display: flex;
+  gap: 2px;
+  padding: 3px 6px;
+  border-bottom: 1px solid var(--border, rgba(127, 127, 127, 0.18));
+  background: var(--bg-soft, rgba(127, 127, 127, 0.06));
+}
+
+.sig-body {
+  min-height: 84px;
+  max-height: 200px;
+  overflow: auto;
+  padding: 8px;
+  border: none !important;
+  border-radius: 0;
+  font-size: 13px;
+  line-height: 1.55;
+  outline: none;
+}
+
+/* 签名/模板的纯文本预览（非编辑态） */
+.sig-preview {
+  white-space: normal;
+  max-height: 48px;
+  overflow: hidden;
+}
+
+.sig-preview img {
+  max-width: 120px;
+  max-height: 48px;
+}
+
+.snippet-body {
+  white-space: pre-wrap;
+}

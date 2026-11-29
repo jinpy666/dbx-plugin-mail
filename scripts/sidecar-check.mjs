@@ -47,6 +47,9 @@ const child = spawn(binary, [], {
     ...process.env,
     DBX_PLUGIN_DATA_DIR: dataDir,
     RUST_BACKTRACE: '1',
+    // 本脚本是「旧实现 + mock Graph」的回归面；默认引擎（flectar）见
+    // scripts/engine-check.mjs。旧实现仍作为启动失败时的回退保留。
+    MAIL_ENGINE: 'legacy',
     DBX_MAIL_TEST_ENDPOINTS: '1',
     DBX_MAIL_AUTHORIZE_BASE: mock.authorizeBase,
     DBX_MAIL_GRAPH_BASE: mock.graphBase,
@@ -404,6 +407,92 @@ try {
       }
     }
 
+    /* ---------------- B12 追加：MCP 工具面扩展（agent 权限/dryRun/活动） ---------------- */
+    {
+      console.log('B12 MCP 工具面扩展')
+      const tools = await call('mcp/tools', {})
+      const names = (tools?.tools || []).map((item) => item.name)
+      const b12Read = ['mail_search', 'mail_thread', 'calendar_list', 'calendar_events', 'contacts_search']
+      const b12Write = ['mail_draft', 'mail_snooze', 'rules_create', 'calendar_event_create', 'contact_save']
+      check(
+        'B12 mcp/tools 注册全部新工具（只读组 + 写组）',
+        [...b12Read, ...b12Write].every((name) => names.includes(name)) && names.length >= 16,
+        JSON.stringify(names),
+      )
+      check(
+        'B12 新工具定义带 description 与 inputSchema',
+        [...b12Read, ...b12Write].every((name) => {
+          const tool = (tools?.tools || []).find((item) => item.name === name)
+          return typeof tool?.description === 'string' && tool?.inputSchema?.type === 'object'
+        }),
+      )
+      check(
+        'B12 只读组带 readOnlyHint 注记',
+        b12Read.every((name) => {
+          const tool = (tools?.tools || []).find((item) => item.name === name)
+          return tool?.annotations?.readOnlyHint === true
+        }),
+      )
+
+      // 只读组（legacy 可实现面）：mail_search / mail_thread
+      const search = parseMcpText(await call('mcp/call', { tool: 'mail_search', arguments: { query: '检查' } }))
+      check('mail_search 返回会话列表形状', Array.isArray(search?.items) && typeof search?.count === 'number', JSON.stringify(search?.count))
+      const searchBad = await call('mcp/call', { tool: 'mail_search', arguments: {} }).then(
+        () => null,
+        (error) => error,
+      )
+      check('mail_search 缺 query 报参数错误', searchBad instanceof Error && /query/.test(searchBad?.message || ''), String(searchBad?.message || searchBad))
+      const threadBad = await call('mcp/call', { tool: 'mail_thread', arguments: { threadId: 'no-such-thread' } }).then(
+        () => null,
+        (error) => error,
+      )
+      check('mail_thread 未知会话报错', threadBad instanceof Error && /会话不存在/.test(threadBad?.message || ''), String(threadBad?.message || threadBad))
+
+      // 引擎专属工具：legacy 下显式 -32004（可发现、调用被明确拒绝）
+      for (const tool of ['calendar_list', 'calendar_events', 'contacts_search', 'mail_snooze', 'rules_create', 'calendar_event_create', 'contact_save']) {
+        const error = await call('mcp/call', { tool, arguments: {} }).then(() => null, (error) => error)
+        check(
+          `${tool} legacy 显式 -32004`,
+          error instanceof Error && /需要默认引擎/.test(error?.message || ''),
+          String(error?.message || error),
+        )
+      }
+
+      // agent/* 在 legacy 下同样 -32004（默认引擎专属域）
+      for (const method of ['agent/access', 'agent/activity']) {
+        const error = await call(method, {}).then(() => null, (error) => error)
+        check(
+          `${method} legacy 显式 -32004`,
+          error instanceof Error && /legacy 引擎没有 Agent 访问面/.test(error?.message || ''),
+          String(error?.message || error),
+        )
+      }
+
+      // mail_draft 两阶段（需要账户；release 无数据时 SKIP）
+      const accountsForDraft = await call('account/list')
+      const draftAccount = accountsForDraft?.items?.[0]
+      if (!mockActive || !draftAccount?.id) {
+        console.log('  SKIP mail_draft 两阶段：release 构建或无账户（需要 debug 构建 + mock）')
+      } else {
+        const draftPreview = parseMcpText(await call('mcp/call', {
+          tool: 'mail_draft',
+          arguments: { accountId: draftAccount.id, to: ['peer@example.com'], subject: 'B12 草稿预览', body: 'hello' },
+        }))
+        check('mail_draft 默认 dryRun 预览', draftPreview?.dryRun === true, JSON.stringify(draftPreview))
+        const draft = parseMcpText(await call('mcp/call', {
+          tool: 'mail_draft',
+          arguments: { accountId: draftAccount.id, to: ['peer@example.com'], subject: 'B12 草稿', body: 'hello', execute: true },
+        }))
+        check('mail_draft execute 落草稿且不发送', draft?.ok === true && draft?.draftId > 0 && draft?.queued === undefined, JSON.stringify(draft))
+        const draftList = await call('draft/list', { accountId: draftAccount.id })
+        check(
+          'mail_draft 草稿出现在草稿箱而非发件箱',
+          (draftList?.items || []).some((item) => item.subject === 'B12 草稿'),
+          JSON.stringify(draftList?.items?.map((item) => item.subject)),
+        )
+      }
+    }
+
     /* ---------------- DBX 连接管理（connection-provider 生命周期） ---------------- */
     {
       console.log('DBX 连接管理')
@@ -412,23 +501,23 @@ try {
       check('connection/test 缺 connection 报告失败', missing?.success === false, JSON.stringify(missing))
 
       const noClient = await call('connection/test', {
-        provider: { id: 'com.mjj3610.mail.connection' },
+        provider: { id: 'io.dbx.mail.connection' },
         connection: { id: 'check-graph-0', external_config: { kind: 'graph', email: 'check@example.com' } },
       })
       check('Graph 连接缺 Client ID 报告失败', noClient?.success === false && /Client ID/.test(noClient?.message || ''), noClient?.message)
       const graphTest = await call('connection/test', {
-        provider: { id: 'com.mjj3610.mail.connection' },
+        provider: { id: 'io.dbx.mail.connection' },
         connection: { id: 'check-graph-0', external_config: { kind: 'graph', email: 'check@example.com', client_id: 'mock-client' } },
       })
       check('Graph 连接测试无需网络', graphTest?.success === true, graphTest?.message)
 
       const connect = await call('connection/connect', {
-        provider: { id: 'com.mjj3610.mail.connection' },
+        provider: { id: 'io.dbx.mail.connection' },
         connection: { id: 'check-graph-0', name: '检查账户', external_config: { kind: 'graph', email: 'check@example.com', client_id: 'mock-client' } },
       })
       check('Graph connect 成功并提示插件内授权', connect?.success === true && /授权/.test(connect?.message || ''), connect?.message)
       const connectAgain = await call('connection/connect', {
-        provider: { id: 'com.mjj3610.mail.connection' },
+        provider: { id: 'io.dbx.mail.connection' },
         connection: { id: 'check-graph-0', external_config: { kind: 'graph', email: 'check@example.com', client_id: 'mock-client' } },
       })
       check('connect 幂等（重复调用成功）', connectAgain?.success === true, connectAgain?.message)
@@ -449,7 +538,7 @@ try {
         console.log('  SKIP 纯后台连接生命周期：release 构建不含端点覆盖（需要 debug 构建：npm run backend:dev）')
       } else {
       const appParams = {
-        provider: { id: 'com.mjj3610.mail.connection' },
+        provider: { id: 'io.dbx.mail.connection' },
         connection: {
           id: 'check-graph-app-0',
           name: '纯后台连接',
@@ -499,7 +588,7 @@ try {
 
       // IMAP 失败路径：不可路由端点快速失败，不打外网
       const imapFail = await call('connection/test', {
-        provider: { id: 'com.mjj3610.mail.connection' },
+        provider: { id: 'io.dbx.mail.connection' },
         connection: {
           id: 'check-imap-0',
           host: '127.0.0.1',

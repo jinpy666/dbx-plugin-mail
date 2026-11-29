@@ -20,7 +20,7 @@ use serde_json::{json, Map, Value};
 
 use crate::db;
 use crate::sync;
-use crate::{compose, App, RpcError, RpcResult};
+use crate::{compose, engine, App, RpcError, RpcResult};
 
 /// 发现：工具定义。纯静态数据，可安全地在任何时机调用。
 pub fn tool_definitions() -> Value {
@@ -118,11 +118,231 @@ pub fn tool_definitions() -> Value {
                     "required": ["accountId", "to"],
                 },
             },
+            /* ---------------- B12 新增：只读组（受 agent 可读权限门卫） ---------------- */
+            {
+                "name": "mail_search",
+                "description": "Structured search over cached mail across accounts. Returns the same conversation shape as mail_list (threadId, subject, snippet, sender, date, unread/flag, latest messageId), ranked newest first. Read-only; searches the local cache, not the server.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string", "description": "Search text; matches subject, snippet, sender, recipients and cached bodies. Required." },
+                        "accountId": { "type": "integer", "description": "Plugin account id; omit for all accounts" },
+                        "cursor": { "type": "string", "description": "Opaque page cursor from a previous nextCursor; omit for the first page" },
+                        "limit": { "type": "integer", "description": "Page size, 1-50 (default 20)" },
+                    },
+                    "required": ["query"],
+                },
+                "annotations": { "readOnlyHint": true },
+            },
+            {
+                "name": "mail_thread",
+                "description": "Read one conversation as structured JSON: every message with id, sender, recipients, date, unread/flag state, folder and body text. Does NOT mark anything as read. Bodies not cached locally are fetched on demand (set network:false to stay offline).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "threadId": { "type": "string", "description": "Conversation id from mail_list/mail_search. Required." },
+                        "accountId": { "type": "integer", "description": "Plugin account id; required only when the same threadId exists in several accounts" },
+                        "network": { "type": "boolean", "description": "true (default) allows fetching missing bodies from the server" },
+                    },
+                    "required": ["threadId"],
+                },
+                "annotations": { "readOnlyHint": true },
+            },
+            {
+                "name": "calendar_list",
+                "description": "List connected calendar collections with id, name, color, account and enabled state. Read-only. Requires the default engine (flectar); legacy returns -32004.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "accountId": { "type": "integer", "description": "Plugin account id; omit for all accounts" },
+                    },
+                    "required": [],
+                },
+                "annotations": { "readOnlyHint": true },
+            },
+            {
+                "name": "calendar_events",
+                "description": "List calendar events in a time range (default: now-7d .. now+8w). Returns id, calendarId, title, startsAt/endsAt (UTC ms), location and attendees. Read-only. Requires the default engine; legacy returns -32004.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "from": { "type": "integer", "description": "Range start, UTC ms (default now-7d)" },
+                        "to": { "type": "integer", "description": "Range end, UTC ms (default now+8w); must be after from" },
+                        "calendarIds": { "type": "array", "items": { "type": "integer" }, "description": "Restrict to these calendar ids" },
+                    },
+                    "required": [],
+                },
+                "annotations": { "readOnlyHint": true },
+            },
+            {
+                "name": "contacts_search",
+                "description": "Search saved contacts and learned suggestions by name or email. Returns id, name, email and kind. Read-only. Requires the default engine; legacy returns -32004.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string", "description": "Name or email text to match" },
+                        "limit": { "type": "integer", "description": "Max results, 1-50 (default 20)" },
+                    },
+                    "required": [],
+                },
+                "annotations": { "readOnlyHint": true },
+            },
+            /* ---------------- B12 新增：写组（默认 dryRun；execute:true 才落库；
+               受 agent 写权限门卫；动作记入 agent 活动日志） ---------------- */
+            {
+                "name": "mail_draft",
+                "description": "Create an email draft in the account's drafts folder (never sends). Two-phase: call without execute:true to preview; call with execute:true to actually save the draft. The user reviews and sends drafts themselves. Attachments are not supported over MCP.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "accountId": { "type": "integer", "description": "Plugin account id to draft in" },
+                        "to": { "type": "array", "items": { "type": "string" }, "description": "Recipient addresses" },
+                        "cc": { "type": "array", "items": { "type": "string" }, "description": "Cc addresses" },
+                        "bcc": { "type": "array", "items": { "type": "string" }, "description": "Bcc addresses" },
+                        "subject": { "type": "string", "description": "Subject line" },
+                        "body": { "type": "string", "description": "Body; HTML is used as-is, plain text is wrapped into paragraphs" },
+                        "execute": { "type": "boolean", "description": "true = actually save the draft; omit or false = preview only (default)" },
+                    },
+                    "required": ["accountId"],
+                },
+            },
+            {
+                "name": "mail_snooze",
+                "description": "Snooze a message or conversation until wakeAt (UTC ms): it leaves the inbox and returns then. Two-phase: call without execute:true to preview; call with execute:true to actually snooze. The snooze is undoable from the agent activity log.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "messageId": { "type": "integer", "description": "Message id; wins over threadId when both are given" },
+                        "threadId": { "type": "string", "description": "Snooze every message in the conversation" },
+                        "accountId": { "type": "integer", "description": "Plugin account id; required only when the same threadId exists in several accounts" },
+                        "wakeAt": { "type": "integer", "description": "Wake time, UTC milliseconds since epoch. Required." },
+                        "execute": { "type": "boolean", "description": "true = actually snooze; omit or false = preview only (default)" },
+                    },
+                    "required": ["wakeAt"],
+                },
+            },
+            {
+                "name": "rules_create",
+                "description": "Draft a mail rule from a message or conversation (match by sender or list, action chosen by the caller) and optionally save it. Two-phase: call without execute:true to preview the proposed rule; call with execute:true to actually create it. The rule applies to future incoming mail.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "messageId": { "type": "integer", "description": "Propose the rule from this message" },
+                        "threadId": { "type": "string", "description": "Propose the rule from this conversation (used when messageId is absent)" },
+                        "name": { "type": "string", "description": "Rule name override (default derived from the sender)" },
+                        "action": { "type": "string", "enum": ["move", "archive", "trash", "junk", "markRead", "star", "addLabel"], "description": "Action kind to set on the proposed rule (default keeps the proposal)" },
+                        "folderId": { "type": "integer", "description": "Target folder id when action is move" },
+                        "labelId": { "type": "integer", "description": "Label id when action is addLabel" },
+                        "accountId": { "type": "integer", "description": "Restrict the rule to one plugin account; omit for all accounts" },
+                        "execute": { "type": "boolean", "description": "true = actually save the rule; omit or false = preview only (default)" },
+                    },
+                    "required": [],
+                },
+            },
+            {
+                "name": "calendar_event_create",
+                "description": "Create a calendar event. Two-phase: call without execute:true to preview; call with execute:true to actually create it. Times are UTC milliseconds; the organizer is the account that owns the target calendar.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "calendarId": { "type": "integer", "description": "Target calendar id from calendar_list; omit for the default calendar" },
+                        "accountId": { "type": "integer", "description": "Plugin account id when no calendarId is given" },
+                        "title": { "type": "string", "description": "Event title. Required." },
+                        "startsAt": { "type": "integer", "description": "Start time, UTC milliseconds since epoch. Required." },
+                        "endsAt": { "type": "integer", "description": "End time, UTC ms; defaults to all-day on the start day" },
+                        "location": { "type": "string", "description": "Location text" },
+                        "description": { "type": "string", "description": "Notes text" },
+                        "attendees": { "type": "array", "items": { "type": "string" }, "description": "Attendee email addresses" },
+                        "execute": { "type": "boolean", "description": "true = actually create; omit or false = preview only (default)" },
+                    },
+                    "required": ["title", "startsAt"],
+                },
+            },
+            {
+                "name": "contact_save",
+                "description": "Create or update a saved contact (merge-safe: pass id+revision to update, omit id to create). Two-phase: call without execute:true to preview; call with execute:true to actually save.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "contact": {
+                            "type": "object",
+                            "description": "Contact record: {id?, revision?, name, email, kind?}. Required.",
+                            "properties": {
+                                "id": { "type": "integer", "description": "Existing contact id to update; omit to create" },
+                                "revision": { "type": "integer", "description": "Revision of the existing contact (optimistic lock)" },
+                                "name": { "type": "string" },
+                                "email": { "type": "string" },
+                            },
+                        },
+                        "execute": { "type": "boolean", "description": "true = actually save; omit or false = preview only (default)" },
+                    },
+                    "required": ["contact"],
+                },
+            },
+            {
+                "name": "mailbox_folders",
+                "description": "List mailboxes grouped per account: each item carries the account and its folders with role, unread and total counts. Read-only; requires the agent readable permission.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "accountId": { "type": "integer", "description": "Only list folders of this plugin account id; omit for all accounts" },
+                    },
+                    "required": [],
+                },
+                "annotations": { "readOnlyHint": true },
+            },
+            {
+                "name": "contact_lookup",
+                "description": "Look up saved contacts by name or email (whole-word match, top matches first). Read-only; requires the agent readable permission.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string", "description": "Name or email prefix to look up (required)" },
+                        "accountId": { "type": "integer", "description": "Restrict to this plugin account id; omit for all accounts" },
+                        "limit": { "type": "integer", "description": "Max matches, 1-50 (default 8)" },
+                    },
+                    "required": ["query"],
+                },
+                "annotations": { "readOnlyHint": true },
+            },
+            {
+                "name": "draft_send",
+                "description": "Send an existing draft (the draftId returned by mail_draft's execute step) as-is, through the plugin outbox with an undo window. Takes effect immediately (no preview phase) and requires user approval by default: pass approve:true once confirmed. Also requires the agent write permission with drafts-only mode off.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "draftId": { "type": "integer", "description": "Draft id from mail_draft; required" },
+                        "approve": { "type": "boolean", "description": "Set true to confirm the approval-required call" },
+                    },
+                    "required": ["draftId"],
+                },
+            },
+            {
+                "name": "calendar_delete",
+                "description": "Delete one calendar event by id. Takes effect immediately (no preview phase) and requires user approval by default: pass approve:true once confirmed. Attendees are NOT notified unless notify:true.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "integer", "description": "Event id from calendar_events; required" },
+                        "notify": { "type": "boolean", "description": "Send cancellation notices to attendees (default false)" },
+                        "approve": { "type": "boolean", "description": "Set true to confirm the approval-required call" },
+                    },
+                    "required": ["id"],
+                },
+            },
         ],
     })
 }
 
 /* ---------------- 调用入口 ---------------- */
+
+/// 已启动的引擎句柄（先克隆再放锁，调用期间不阻塞其它请求）。
+fn engine_handle(app: &Arc<App>) -> Option<engine::EngineHandle> {
+    app.engine
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone()
+}
 
 /// 执行：`mcp/call` 的 `{ tool, arguments, lifecycle? }`。
 /// 返回 MCP `CallToolResult`；错误以 RpcError 冒泡（-32602 参数类 / -32000 业务类）。
@@ -145,14 +365,38 @@ pub fn call(app: &Arc<App>, params: &Value) -> RpcResult {
         }
     }
 
-    let payload = match tool {
-        "folder_list" => folder_list(app, map)?,
-        "mail_list" => mail_list(app, map)?,
-        "mail_read" => mail_read(app, map)?,
-        "mail_flag" => mail_flag(app, map)?,
-        "mail_move" => mail_move(app, map)?,
-        "mail_send" => mail_send(app, map)?,
-        other => return Err(RpcError::invalid(format!("未知工具：{other}"))),
+    // 引擎就绪时（默认引擎启动成功）整条工具面切到 core；
+    // 否则保持 legacy 原路径。两条路径的工具名、参数、返回形状一致。
+    let payload = if let Some(handle) = engine_handle(app) {
+        engine::mcp::dispatch(app, &handle, tool, map)?
+    } else {
+        // W4-E：legacy 无引擎，按配置文件做同语义过滤（不记活动——agent
+        // 活动日志是默认引擎专属）；配置从未写过时全默认，行为不变。
+        engine::agent::gate_tool_legacy(&app.data_dir, tool, map)?;
+        match tool {
+            "folder_list" => folder_list(app, map)?,
+            "mail_list" => mail_list(app, map)?,
+            "mail_read" => mail_read(app, map)?,
+            "mail_flag" => mail_flag(app, map)?,
+            "mail_move" => mail_move(app, map)?,
+            "mail_send" => mail_send(app, map)?,
+            // B12 新增只读组：legacy 可实现的走本实现，其余显式 -32004
+            "mail_search" => mail_search(app, map)?,
+            "mail_thread" => mail_thread(app, map)?,
+            "calendar_list" | "calendar_events" | "contacts_search" => {
+                return Err(unsupported_by_legacy(tool));
+            }
+            // B12 新增写组：mail_draft 复用 legacy 草稿面；其余引擎专属
+            "mail_draft" => mail_draft(app, map)?,
+            "mail_snooze" | "rules_create" | "calendar_event_create" | "contact_save" => {
+                return Err(unsupported_by_legacy(tool));
+            }
+            // W4-E 新增组：全部需要默认引擎（draft_send 走引擎发送封装）
+            "mailbox_folders" | "contact_lookup" | "draft_send" | "calendar_delete" => {
+                return Err(unsupported_by_legacy(tool));
+            }
+            other => return Err(RpcError::invalid(format!("未知工具：{other}"))),
+        }
     };
 
     // mail_read 的 payload 已经是 { text: 会话纯文本 }，模型直接读正文；
@@ -171,10 +415,11 @@ pub fn call(app: &Arc<App>, params: &Value) -> RpcResult {
 
 /* ---------------- 严格参数工具 ---------------- */
 
-/// 拒绝未声明的参数键。宿主注入的 `connectionId` 只接受、不透传。
-fn check_keys(map: &Map<String, Value>, allowed: &[&str]) -> Result<(), RpcError> {
+/// 拒绝未声明的参数键。宿主注入的 `connectionId` 与 W4-E 审批确认
+/// `approve` 只接受、不透传（approve 由工具门卫消费）。
+pub(crate) fn check_keys(map: &Map<String, Value>, allowed: &[&str]) -> Result<(), RpcError> {
     for key in map.keys() {
-        if key == "connectionId" {
+        if key == "connectionId" || key == "approve" {
             continue;
         }
         if !allowed.contains(&key.as_str()) {
@@ -184,7 +429,7 @@ fn check_keys(map: &Map<String, Value>, allowed: &[&str]) -> Result<(), RpcError
     Ok(())
 }
 
-fn opt_str(map: &Map<String, Value>, key: &str) -> Result<Option<String>, RpcError> {
+pub(crate) fn opt_str(map: &Map<String, Value>, key: &str) -> Result<Option<String>, RpcError> {
     match map.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(value)) => Ok(Some(value.trim().to_string())),
@@ -192,7 +437,7 @@ fn opt_str(map: &Map<String, Value>, key: &str) -> Result<Option<String>, RpcErr
     }
 }
 
-fn opt_i64(map: &Map<String, Value>, key: &str) -> Result<Option<i64>, RpcError> {
+pub(crate) fn opt_i64(map: &Map<String, Value>, key: &str) -> Result<Option<i64>, RpcError> {
     match map.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(value) => value.as_i64().map(Some).ok_or_else(|| {
@@ -201,7 +446,7 @@ fn opt_i64(map: &Map<String, Value>, key: &str) -> Result<Option<i64>, RpcError>
     }
 }
 
-fn opt_bool(map: &Map<String, Value>, key: &str) -> Result<Option<bool>, RpcError> {
+pub(crate) fn opt_bool(map: &Map<String, Value>, key: &str) -> Result<Option<bool>, RpcError> {
     match map.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(value) => value.as_bool().map(Some).ok_or_else(|| {
@@ -211,7 +456,7 @@ fn opt_bool(map: &Map<String, Value>, key: &str) -> Result<Option<bool>, RpcErro
 }
 
 /// 字符串数组：元素须为字符串；trim 后为空的元素直接丢弃，全部为空时报错。
-fn opt_str_array(map: &Map<String, Value>, key: &str) -> Result<Vec<String>, RpcError> {
+pub(crate) fn opt_str_array(map: &Map<String, Value>, key: &str) -> Result<Vec<String>, RpcError> {
     match map.get(key) {
         None | Some(Value::Null) => Ok(Vec::new()),
         Some(Value::Array(items)) => {
@@ -231,7 +476,7 @@ fn opt_str_array(map: &Map<String, Value>, key: &str) -> Result<Vec<String>, Rpc
 }
 
 /// mail_list 的不透明游标：`o<offset>`；非法值一律参数错误。
-fn parse_cursor(map: &Map<String, Value>) -> Result<i64, RpcError> {
+pub(crate) fn parse_cursor(map: &Map<String, Value>) -> Result<i64, RpcError> {
     let raw = match opt_str(map, "cursor")? {
         None => return Ok(0),
         Some(value) => value,
@@ -551,6 +796,156 @@ fn mail_send(app: &Arc<App>, map: &Map<String, Value>) -> RpcResult {
     }))
 }
 
+/* ---------------- B12 新增工具（legacy 实现） ---------------- */
+
+/// 引擎专属工具在 legacy 下的显式拒绝（与 label/*、snooze/* 的 -32004 一致，
+/// 不静默吞掉）。工具已在 `tool_definitions` 注册，Agent 能发现但调用会被
+/// 明确告知原因。
+fn unsupported_by_legacy(tool: &str) -> RpcError {
+    RpcError::new(
+        -32004,
+        format!("unsupported：工具 {tool} 需要默认引擎（flectar）；legacy 引擎没有对应的领域数据"),
+    )
+}
+
+/// `mail_search`：结构化检索。legacy 直接复用 `mail_list` 的查询机制
+///（query 必填），返回同一会话形状。
+fn mail_search(app: &Arc<App>, map: &Map<String, Value>) -> RpcResult {
+    check_keys(map, &["query", "accountId", "cursor", "limit"])?;
+    let query = opt_str(map, "query")?.unwrap_or_default();
+    if query.trim().is_empty() {
+        return Err(RpcError::invalid("参数 query 必须是非空文本"));
+    }
+    let mut patched = map.clone();
+    patched.insert("query".into(), json!(query));
+    mail_list(app, &patched)
+}
+
+/// `mail_thread`：结构化会话读取（每封消息一个 JSON 对象，正文为纯文本）。
+/// 不标已读；正文未缓存时按 network 拉取，失败降级为摘要。
+fn mail_thread(app: &Arc<App>, map: &Map<String, Value>) -> RpcResult {
+    check_keys(map, &["threadId", "accountId", "network"])?;
+    let thread = opt_str(map, "threadId")?
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| RpcError::invalid("需要 threadId"))?;
+    let network = opt_bool(map, "network")?.unwrap_or(true);
+    let (account_id, subject, summaries) = {
+        let conn = app.db();
+        let account_id = resolve_thread_account(&conn, &thread, opt_i64(map, "accountId")?)?;
+        let summaries = db::message_thread(&conn, account_id, &thread)?;
+        if summaries.is_empty() {
+            return Err(RpcError::invalid(format!("会话不存在：{thread}")));
+        }
+        let subject = summaries[0].subject.clone();
+        (account_id, subject, summaries)
+    };
+    let mut messages = Vec::with_capacity(summaries.len());
+    let mut missing_bodies = 0usize;
+    for summary in &summaries {
+        let body = app.rt.block_on(sync::ensure_body(Arc::clone(app), summary.id, network));
+        let (body_text, body_state) = match body {
+            Ok(detail) => {
+                let text = if detail.text_body.trim().is_empty() {
+                    html_to_text(&detail.html_body)
+                } else {
+                    detail.text_body.clone()
+                };
+                (text, "cached")
+            }
+            Err(_) => {
+                missing_bodies += 1;
+                (summary.snippet.clone(), "pending")
+            }
+        };
+        messages.push(json!({
+            "id": summary.id,
+            "messageId": summary.message_id,
+            "from": { "name": summary.from_name, "email": summary.from_addr },
+            "to": summary.to_addrs,
+            "cc": summary.cc_addrs,
+            "date": summary.date,
+            "unread": !summary.seen,
+            "flagged": summary.flagged,
+            "hasAttachments": summary.has_attachments,
+            "folderRole": summary.mailbox_role,
+            "bodyState": body_state,
+            "bodyText": body_text,
+        }));
+    }
+    Ok(json!({
+        "threadId": thread,
+        "accountId": account_id,
+        "subject": subject,
+        "count": messages.len(),
+        "messages": messages,
+        "missingBodies": missing_bodies,
+        "note": "未标已读；bodyState=pending 表示正文未缓存且本次未能获取，返回的是摘要",
+    }))
+}
+
+/// `mail_draft`：创建草稿（永不发送）。默认 dryRun 预览；`execute:true` 才落
+/// 草稿。legacy 无 agent 活动日志（引擎专属），活动记录只在默认引擎。
+fn mail_draft(app: &Arc<App>, map: &Map<String, Value>) -> RpcResult {
+    check_keys(map, &["accountId", "to", "cc", "bcc", "subject", "body", "execute"])?;
+    let account_id = opt_i64(map, "accountId")?
+        .filter(|value| *value > 0)
+        .ok_or_else(|| RpcError::invalid("需要 accountId"))?;
+    let to = opt_str_array(map, "to")?;
+    let cc = map.get("cc").map(|_| opt_str_array(map, "cc")).transpose()?.unwrap_or_default();
+    let bcc = map.get("bcc").map(|_| opt_str_array(map, "bcc")).transpose()?.unwrap_or_default();
+    if to.is_empty() && cc.is_empty() && bcc.is_empty() {
+        return Err(RpcError::invalid("to/cc/bcc 至少需要一个收件人"));
+    }
+    let subject = opt_str(map, "subject")?.unwrap_or_default();
+    let body = opt_str(map, "body")?.unwrap_or_default();
+    let execute = opt_bool(map, "execute")?.unwrap_or(false);
+    let display = {
+        let conn = app.db();
+        db::account_get(&conn, account_id)?
+            .ok_or_else(|| RpcError::invalid(format!("账户不存在：{account_id}")))?
+    };
+    if !execute {
+        return Ok(json!({
+            "dryRun": true,
+            "accountId": account_id,
+            "from": format!("{} <{}>", display.display_name, display.email),
+            "to": to,
+            "cc": cc,
+            "bcc": bcc,
+            "subject": if subject.trim().is_empty() { "(无主题)" } else { subject.as_str() },
+            "bodyPreview": preview_text(&body),
+            "note": "预览模式：未写草稿箱。加 execute:true 再次调用才会真正保存草稿",
+        }));
+    }
+    let now = crate::now_ms();
+    let subject = if subject.trim().is_empty() {
+        "(无主题)".to_string()
+    } else {
+        subject
+    };
+    let params = json!({
+        "id": 0,
+        "accountId": account_id,
+        "toAddrs": to,
+        "ccAddrs": cc,
+        "bccAddrs": bcc,
+        "subject": subject,
+        "bodyHtml": body_to_html(&body),
+        "attachments": [],
+        "inReplyTo": "",
+        "references": [],
+        "updatedAt": now,
+        "createdAt": now,
+    });
+    let result = compose::draft_save(app, &params).map_err(RpcError::internal)?;
+    Ok(json!({
+        "ok": true,
+        "draftId": result.get("id"),
+        "updatedAt": result.get("updatedAt"),
+        "note": "草稿已保存到草稿箱；由用户审阅后自行发送",
+    }))
+}
+
 /* ---------------- 复用辅助 ---------------- */
 
 /// threadId 的账户归属：优先显式 accountId；否则查消息表，
@@ -597,7 +992,7 @@ fn resolve_targets(app: &Arc<App>, map: &Map<String, Value>) -> Result<Vec<i64>,
 }
 
 /// 毫秒时间戳 → 本地时间文本
-fn format_time(ms: i64) -> String {
+pub(crate) fn format_time(ms: i64) -> String {
     use chrono::TimeZone;
     chrono::Local
         .timestamp_millis_opt(ms)
@@ -607,7 +1002,7 @@ fn format_time(ms: i64) -> String {
 }
 
 /// 极简 HTML → 纯文本（正文只有 HTML 时的降级展示）
-fn html_to_text(html: &str) -> String {
+pub(crate) fn html_to_text(html: &str) -> String {
     if html.trim().is_empty() {
         return String::new();
     }
@@ -669,7 +1064,7 @@ fn html_to_text(html: &str) -> String {
 }
 
 /// 纯文本正文 → 简单 HTML（无任何标签时）；已有标签则原样交由 MIME 组装
-fn body_to_html(body: &str) -> String {
+pub(crate) fn body_to_html(body: &str) -> String {
     if body.contains('<') {
         return body.to_string();
     }
@@ -685,7 +1080,7 @@ fn body_to_html(body: &str) -> String {
 }
 
 /// dry_run 预览用的正文摘录（首 600 字符）
-fn preview_text(body: &str) -> String {
+pub(crate) fn preview_text(body: &str) -> String {
     let plain = if body.contains('<') {
         html_to_text(body)
     } else {
@@ -739,6 +1134,11 @@ mod tests {
             token_cache: Mutex::new(HashMap::new()),
             oauth_pending: Mutex::new(HashMap::new()),
             host_sessions: Mutex::new(HashMap::new()),
+            engine_links: Mutex::new(crate::engine::hostconn::load_links(&dir)),
+            engine_oauth: Mutex::new(HashMap::new()),
+            engine_migration: Mutex::new(None),
+            engine: Mutex::new(None),
+            engine_error: Mutex::new(None),
         });
         (app, dir)
     }
@@ -780,14 +1180,40 @@ mod tests {
     fn tools_have_expected_shape() {
         let defs = tool_definitions();
         let tools = defs.get("tools").and_then(Value::as_array).unwrap();
-        assert_eq!(tools.len(), 6);
+        assert_eq!(tools.len(), 20);
         let names: Vec<&str> = tools
             .iter()
             .filter_map(|tool| tool.get("name").and_then(Value::as_str))
             .collect();
         assert_eq!(
             names,
-            ["folder_list", "mail_list", "mail_read", "mail_flag", "mail_move", "mail_send"]
+            [
+                // 既有六工具
+                "folder_list",
+                "mail_list",
+                "mail_read",
+                "mail_flag",
+                "mail_move",
+                "mail_send",
+                // B12 只读组
+                "mail_search",
+                "mail_thread",
+                "calendar_list",
+                "calendar_events",
+                "contacts_search",
+                // B12 写组
+                "mail_draft",
+                "mail_snooze",
+                "rules_create",
+                "calendar_event_create",
+                "contact_save",
+                // W4-E 只读组
+                "mailbox_folders",
+                "contact_lookup",
+                // W4-E 写组（一次性生效，默认 requiresApproval）
+                "draft_send",
+                "calendar_delete",
+            ]
         );
         for tool in tools {
             // 形状：name / description / inputSchema(object)
@@ -819,6 +1245,22 @@ mod tests {
         assert!(!read_only("mail_flag"));
         assert!(!read_only("mail_move"));
         assert!(!read_only("mail_send"));
+        // B12 只读组全部带 readOnlyHint；写组没有
+        assert!(read_only("mail_search"));
+        assert!(read_only("mail_thread"));
+        assert!(read_only("calendar_list"));
+        assert!(read_only("calendar_events"));
+        assert!(read_only("contacts_search"));
+        assert!(!read_only("mail_draft"));
+        assert!(!read_only("mail_snooze"));
+        assert!(!read_only("rules_create"));
+        assert!(!read_only("calendar_event_create"));
+        assert!(!read_only("contact_save"));
+        // W4-E：只读组带 readOnlyHint；写组没有
+        assert!(read_only("mailbox_folders"));
+        assert!(read_only("contact_lookup"));
+        assert!(!read_only("draft_send"));
+        assert!(!read_only("calendar_delete"));
         // 凭据红线：定义里不得出现密码/token/secret 字样
         let dump = defs.to_string().to_lowercase();
         for word in ["password", "token", "secret", "credential"] {
@@ -986,5 +1428,114 @@ mod tests {
         assert!(preview_text("短文本").contains("短文本"));
         let long = "x".repeat(1000);
         assert!(preview_text(&long).chars().count() <= 605);
+    }
+
+    /* ---------------- B12 新增工具（legacy 面） ---------------- */
+
+    #[test]
+    fn b12_mail_search_and_thread_on_legacy() {
+        let (app, dir) = test_app("b12-search");
+        {
+            let conn = app.db();
+            insert_account(&conn);
+        }
+        // query 必填
+        let error = call_args(&app, "mail_search", json!({})).unwrap_err();
+        assert_eq!(error.code, -32602);
+        assert!(error.message.contains("query"));
+        // 未知参数键
+        let error = call_args(&app, "mail_search", json!({ "query": "x", "evil": 1 })).unwrap_err();
+        assert!(error.message.contains("未知参数"));
+        // 空缓存返回空列表（与 mail_list 同形状）
+        let result = call_args(&app, "mail_search", json!({ "query": "发票" })).unwrap();
+        assert_eq!(result["isError"], json!(false));
+        let payload: Value =
+            serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(payload["items"], json!([]));
+        assert_eq!(payload["count"], json!(0));
+        // 会话不存在
+        let error = call_args(&app, "mail_thread", json!({ "threadId": "nope" })).unwrap_err();
+        assert!(error.message.contains("会话不存在"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn b12_mail_draft_two_phase_on_legacy() {
+        let (app, dir) = test_app("b12-draft");
+        let account_id = {
+            let conn = app.db();
+            insert_account(&conn)
+        };
+        let drafts_count = |app: &App| -> i64 {
+            let conn = app.db();
+            conn.query_row("SELECT COUNT(*) FROM drafts", [], |row| row.get(0))
+                .unwrap()
+        };
+        assert_eq!(drafts_count(&app), 0);
+
+        // 默认 dryRun：只预览，不写草稿箱
+        let result = call_args(
+            &app,
+            "mail_draft",
+            json!({
+                "accountId": account_id,
+                "to": ["b@x.com"],
+                "subject": "B12 草稿",
+                "body": "hello"
+            }),
+        )
+        .unwrap();
+        let payload: Value =
+            serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(payload["dryRun"], true);
+        assert_eq!(drafts_count(&app), 0, "dryRun 不得写草稿箱");
+
+        // execute:true 才落草稿；结果不是发送（无发件箱条目）
+        let result = call_args(
+            &app,
+            "mail_draft",
+            json!({
+                "accountId": account_id,
+                "to": ["b@x.com"],
+                "subject": "B12 草稿",
+                "body": "hello",
+                "execute": true
+            }),
+        )
+        .unwrap();
+        let payload: Value =
+            serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(payload["ok"], true);
+        assert!(payload["draftId"].as_i64().unwrap() > 0);
+        assert_eq!(drafts_count(&app), 1);
+        let conn = app.db();
+        let outbox: i64 = conn
+            .query_row("SELECT COUNT(*) FROM outbox", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(outbox, 0, "mail_draft 永不发送");
+
+        // 缺账户
+        let error = call_args(&app, "mail_draft", json!({ "to": ["b@x.com"] })).unwrap_err();
+        assert_eq!(error.code, -32602);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn b12_engine_only_tools_refused_on_legacy() {
+        let (app, dir) = test_app("b12-unsupported");
+        for tool in [
+            "calendar_list",
+            "calendar_events",
+            "contacts_search",
+            "mail_snooze",
+            "rules_create",
+            "calendar_event_create",
+            "contact_save",
+        ] {
+            let error = call_args(&app, tool, json!({})).unwrap_err();
+            assert_eq!(error.code, -32004, "{tool} 在 legacy 下应显式 -32004");
+            assert!(error.message.contains("需要默认引擎"), "{}", error.message);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

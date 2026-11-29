@@ -19,6 +19,10 @@ const KEY_FILE: &str = "secrets.key";
 const STORE_FILE: &str = "secrets.bin";
 
 /// 密码保管器
+///
+/// 无内部可变状态（每次读写都落到凭据库或加密文件），克隆出的实例与原件
+/// 等价；引擎适配器持有一份克隆，legacy 路径继续用 App 里的原件。
+#[derive(Clone)]
 pub struct SecretStore {
     dir: PathBuf,
     /// 凭据库是否可用；不可用时全部走本地加密文件

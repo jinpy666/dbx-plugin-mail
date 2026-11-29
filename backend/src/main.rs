@@ -11,6 +11,8 @@
 mod accounts;
 mod compose;
 mod db;
+mod dispatch;
+mod engine;
 mod files;
 mod graph;
 mod hostconn;
@@ -41,9 +43,9 @@ use crate::mime::ParseContext;
 use crate::model::Settings;
 
 /// 插件标识与版本，必须与 manifest.json 保持一致
-const PLUGIN_ID: &str = "com.mjj3610.mail";
+const PLUGIN_ID: &str = "io.dbx.mail";
 /// 版本号直接取 Cargo 包版本，避免与 package.json / manifest.json 漂移
-const PLUGIN_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub(crate) const PLUGIN_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// 协议版本
 const PROTOCOL_VERSION: i64 = 1;
 
@@ -65,6 +67,18 @@ pub struct App {
     pub oauth_pending: oauth::PendingMap,
     /// DBX 宿主连接（connection-provider）的活跃会话；密码只在内存，不落盘
     pub host_sessions: Mutex<HashMap<String, hostconn::HostSession>>,
+    /// 宿主 connectionId ↔ flectar 账户 id 的绑定（不含凭据，持久化在
+    /// `engine/host-links.json`；legacy 路径不写这张表）
+    pub engine_links: Mutex<HashMap<String, i64>>,
+    /// flectar 引擎的 OAuth 授权任务（state → 后台结果），只在内存
+    pub engine_oauth: Mutex<HashMap<String, engine::oauth::OAuthJob>>,
+    /// 旧库账户/授权迁移报告；后台线程写入，未跑完为 None
+    pub engine_migration: Mutex<Option<Value>>,
+    /// flectar 引擎句柄：默认引擎启动成功时为 Some；`MAIL_ENGINE=legacy`
+    /// 或启动失败时为 None
+    pub engine: Mutex<Option<engine::EngineHandle>>,
+    /// 引擎启动失败原因；legacy 路径照常服务，状态见 `engine/status`
+    pub engine_error: Mutex<Option<String>>,
 }
 
 impl App {
@@ -233,6 +247,47 @@ fn main() {
     };
 
     let secrets = secrets::SecretStore::new(&data_dir);
+
+    // 默认启动 flectar 引擎；`MAIL_ENGINE=legacy` 只是排障开关。引擎启动失败
+    // 只写 stderr 并退回 legacy，避免整个插件不可用；原因见 engine/status。
+    let (engine_handle, engine_error) = if engine::selected() == engine::EngineKind::Flectar {
+        // 引擎凭据复用同一个保管器（克隆无状态，读写都落到凭据库/加密文件）。
+        let engine_secrets = Arc::new(secrets.clone());
+        match runtime.block_on(engine::start(&data_dir, engine_secrets)) {
+            Ok(handle) => {
+                eprintln!(
+                    "[dbx-mail] flectar 引擎已启动：{}",
+                    engine::db_path(&data_dir).display()
+                );
+                // 旧库里可能还有 Graph 账户（旧实现建的行）。它们不在 core
+                // 的账户表里，提示用户通过向导重新授权一次即可迁移。
+                let graph = db::account_list(&conn)
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter(|account| account.provider == "graph")
+                            .count()
+                    })
+                    .unwrap_or(0);
+                if graph > 0 {
+                    eprintln!(
+                        "[dbx-mail] 提示：旧库里有 {graph} 个 Graph 账户，后台迁移会尝试接管；机密客户端/纯后台账户需重新授权（见 engine/status.migration）"
+                    );
+                }
+                (Some(handle), None)
+            }
+            Err(error) => {
+                eprintln!("[dbx-mail] flectar 引擎启动失败，legacy 继续可用：{error}");
+                (None, Some(error))
+            }
+        }
+    } else {
+        (None, None)
+    };
+
+    // 宿主连接绑定表与引擎同目录；legacy 模式读到空表也无副作用。
+    let engine_links = engine::hostconn::load_links(&data_dir);
+
     let app = Arc::new(App {
         data_dir,
         db: Mutex::new(conn),
@@ -242,9 +297,16 @@ fn main() {
         token_cache: Mutex::new(HashMap::new()),
         oauth_pending: Mutex::new(HashMap::new()),
         host_sessions: Mutex::new(HashMap::new()),
+        engine_links: Mutex::new(engine_links),
+        engine_oauth: Mutex::new(HashMap::new()),
+        engine_migration: Mutex::new(None),
+        engine: Mutex::new(engine_handle),
+        engine_error: Mutex::new(engine_error),
     });
 
     start_workers(app.clone());
+    // 默认引擎启动后把旧库账户与授权迁进 core（后台，不阻塞首包）。
+    engine::migrate::spawn(Arc::clone(&app));
     serve(app);
 }
 
@@ -412,8 +474,9 @@ fn initialize(params: &Value) -> Value {
     })
 }
 
-/// 写一行协议消息（stdout 串行化）
-fn write_message(value: &Value) {
+/// 写一行协议消息（stdout 串行化）。响应与引擎事件共用这一把锁，避免行内
+/// 字节交错。
+pub(crate) fn write_message(value: &Value) {
     let stdout = std::io::stdout();
     let mut lock = stdout.lock();
     if serde_json::to_writer(&mut lock, value).is_ok() {
@@ -424,249 +487,117 @@ fn write_message(value: &Value) {
 
 /* ---------------- 方法分发 ---------------- */
 
+/// 方法分发：按域转交给 `dispatch::route`（各域子模块链式尝试），全部
+/// 未命中时保持原有的「未知方法」错误。方法体见 `src/dispatch/`。
 fn dispatch(app: &Arc<App>, method: &str, params: &Value) -> RpcResult {
-    match method {
-        "ping" => Ok(json!({ "ok": true, "version": PLUGIN_VERSION })),
+    dispatch::route(app, method, params)
+        .unwrap_or_else(|| Err(RpcError::new(-32601, format!("未实现的方法：{method}"))))
+}
 
-        // 初始化数据
-        "app/bootstrap" => bootstrap(app, params),
-        "app/info" => Ok(json!({
-            "version": PLUGIN_VERSION,
-            "dataDir": app.data_dir.to_string_lossy(),
-            "vault": app.secrets.backend(),
-            "platform": std::env::consts::OS,
-        })),
+/// 引擎可用时执行路由调用并返回 `Some(result)`；未启动（legacy 档或启动
+/// 失败）返回 `None`，调用方回退到原 legacy 实现。
+///
+/// 句柄先克隆再放锁：`mail/open` 最长要等 30 秒正文抓取，不能堵住其它请求。
+pub(crate) fn routed(
+    app: &Arc<App>,
+    call: impl FnOnce(&engine::EngineHandle) -> RpcResult,
+) -> Option<RpcResult> {
+    let handle = {
+        let guard = app
+            .engine
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        guard.clone()
+    };
+    handle.as_ref().map(call)
+}
 
-        // 账户
-        "account/presets" => Ok(json!({ "items": accounts::presets() })),
-        "account/list" => {
-            let conn = app.db();
-            Ok(json!({ "items": db::account_list(&conn)? }))
+/// 引擎是否已启动（legacy 专属方法在 flectar 模式下要显式拒绝而不是写错库）。
+pub(crate) fn engine_started(app: &Arc<App>) -> bool {
+    app.engine
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .is_some()
+}
+
+/// 引擎状态：选中项、是否已启动、事件订阅与账户数、数据库路径；启动失败
+/// 时带结构化 `error`。
+pub(crate) fn engine_status(app: &Arc<App>) -> Value {
+    let (started, events, accounts) = {
+        let guard = app
+            .engine
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        match guard.as_ref() {
+            Some(handle) => (
+                true,
+                handle.events_enabled(),
+                app.rt
+                    .block_on(handle.core().list_accounts())
+                    .map(|items| items.len())
+                    .unwrap_or(0),
+            ),
+            None => (false, false, 0),
         }
-        "account/add" => Ok(accounts::add(Arc::clone(app), params)?),
-        "account/update" => Ok(accounts::update(Arc::clone(app), params)?),
-        "account/remove" => Ok(accounts::remove(Arc::clone(app), params)?),
-        "account/test" => Ok(accounts::test(Arc::clone(app), params)?),
-        "account/discover" => {
-            let id = param_int(params, "id", 0);
-            Ok(accounts::discover(Arc::clone(app), id)?)
-        }
-        // 宿主连接作用域：connectionId → 绑定的账户（宿主工作台按连接独立邮箱）
-        "account/byConnection" => {
-            let connection_id = param_str(params, "connectionId");
-            if connection_id.trim().is_empty() {
-                return Err(RpcError::invalid("缺少 connectionId"));
+    };
+    // legacy 库里还有多少账户、其中多少是 Graph。flectar 模式下 Graph 账户
+    // 不会出现在 core 的账户表里，灰度前必须让人一眼看到，避免「邮箱凭空消失」。
+    let (legacy_accounts, legacy_graph) = {
+        let conn = app.db();
+        let items = db::account_list(&conn).unwrap_or_default();
+        let graph = items.iter().filter(|account| account.provider == "graph").count();
+        (items.len(), graph)
+    };
+    let mut status = json!({
+        "selected": engine::selected().as_str(),
+        "started": started,
+        // 事件订阅任务是否已挂上（flectar 启动成功即 true）。
+        "events": events,
+        // 引擎库里的账户数，便于灰度时确认路由生效。
+        "accounts": accounts,
+        // legacy 库的账户统计：Graph 账户在 flectar 模式下仍留在 legacy。
+        "legacyAccounts": legacy_accounts,
+        "legacyGraphAccounts": legacy_graph,
+        "dbPath": engine::db_path(&app.data_dir).to_string_lossy(),
+    });
+    // 迁移报告：后台线程写；未完成时只标记 pending，不用「Graph 账户数量」
+    // 判断（迁移成功后旧行仍保留，数量不会归零）。
+    let migration = app
+        .engine_migration
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone();
+    match migration {
+        Some(report) => {
+            let failed = report["failed"].as_array().map(Vec::len).unwrap_or(0);
+            if started && failed > 0 {
+                status["warning"] = json!(format!(
+                    "{failed} 个旧账户迁移失败；详见 engine/migration，可在旧库修复后重启重试"
+                ));
             }
-            let conn = app.db();
-            let account = db::account_by_host(&conn, connection_id.trim())
-                .map_err(|error| RpcError::invalid(&format!("读取账户失败：{error}")))?;
-            Ok(json!({ "account": account }))
+            status["migration"] = report;
         }
-
-        // OAuth 授权（Microsoft 365 / Outlook.com）
-        "account/oauthBegin" => {
-            let tenant = param_str(params, "tenantId");
-            let client = param_str(params, "clientId");
-            // 机密客户端：回调时的 code 交换需要 client_secret（仅驻内存）
-            let mut secret = param_str(params, "clientSecret");
-            if secret.trim().is_empty() {
-                // 重新授权场景：前端拿不到（也不该拿到）存量 secret，按账户从
-                // SecretStore 取回注入 pending，否则机密客户端的 code 交换必被拒
-                let account_id = param_int(params, "accountId", 0);
-                if account_id > 0 {
-                    let conn = app.db();
-                    if let Ok(Some(row)) = db::account_get(&conn, account_id) {
-                        if row.provider == "graph" {
-                            if let Ok(stored) = app.secrets.load(&format!("graphsecret:{}", row.email)) {
-                                secret = stored;
-                            }
-                        }
-                    }
-                }
+        None => {
+            if started && legacy_accounts > 0 {
+                status["migrationPending"] = json!(true);
             }
-            if client.trim().is_empty() {
-                return Err(RpcError::invalid("请填写 Azure 应用的 Client ID"));
-            }
-            let app = Arc::clone(app);
-            let (url, state) = app
-                .rt
-                .block_on(oauth::begin(&app, &tenant, &client, &secret))
-                .map_err(RpcError::internal)?;
-            Ok(json!({ "authorizeUrl": url, "state": state, "expiresIn": 300 }))
         }
-        "account/oauthStatus" => {
-            let state = param_str(params, "state");
-            oauth::status(app, &state).map_err(RpcError::internal)
-        }
-        "account/oauthCancel" => {
-            let state = param_str(params, "state");
-            oauth::cancel(app, &state);
-            Ok(json!({ "ok": true }))
-        }
-
-        // 文件夹
-        "mailbox/list" => {
-            let conn = app.db();
-            let accounts = db::account_list(&conn)?;
-            let mut items = Vec::new();
-            for account in accounts {
-                for mailbox in db::mailbox_list(&conn, account.id)? {
-                    items.push(mailbox);
-                }
-            }
-            Ok(json!({ "items": items }))
-        }
-
-        // 同步
-        "sync/now" => sync_now(app, params),
-        "sync/status" => {
-            let progress = app.syncing.snapshot();
-            let running: Vec<i64> = progress.iter().map(|item| item.account_id).collect();
-            let conn = app.db();
-            Ok(json!({
-                "running": running,
-                "progress": progress,
-                "log": db::sync_log_list(&conn, 40)?,
-            }))
-        }
-        "mailbox/sync" => sync_now(app, params),
-
-        // 邮件列表与阅读
-        "mail/list" => mail_list(app, params),
-        "mail/thread" => mail_thread(app, params),
-        "mail/open" => {
-            let id = param_int(params, "id", 0);
-            let network = param_bool(params, "network", true);
-            let detail = app
-                .rt
-                .block_on(sync::ensure_body(Arc::clone(app), id, network))?;
-            Ok(serde_json::to_value(detail).unwrap_or(Value::Null))
-        }
-        "mail/flags" => {
-            let ids = param_i64_array(params, "ids");
-            let seen = params.get("seen").and_then(Value::as_bool);
-            let flagged = params.get("flagged").and_then(Value::as_bool);
-            let answered = params.get("answered").and_then(Value::as_bool);
-            app.rt
-                .block_on(sync::set_flags(Arc::clone(app), &ids, seen, flagged, answered))?;
-            Ok(json!({ "ok": true }))
-        }
-        "mail/move" => {
-            let ids = param_i64_array(params, "ids");
-            let destination = params.get("destination").cloned().unwrap_or(Value::Null);
-            let kind = destination
-                .get("kind")
-                .and_then(Value::as_str)
-                .unwrap_or("archive");
-            let target = match kind {
-                "trash" => sync::Destination::Trash,
-                "junk" => sync::Destination::Junk,
-                "mailbox" => sync::Destination::Mailbox(
-                    destination.get("mailboxId").and_then(Value::as_i64).unwrap_or(0),
-                ),
-                _ => sync::Destination::Archive,
-            };
-            app.rt.block_on(sync::move_messages(Arc::clone(app), &ids, target))?;
-            Ok(json!({ "ok": true }))
-        }
-        "mail/part" => mail_part(app, params),
-        "mail/export" => mail_export(app, params),
-        "mail/import" => mail_import(app, params),
-        "mail/fetchImage" => mail_fetch_image(app, params),
-
-        // 撰写
-        "compose/send" => Ok(compose::send(Arc::clone(app), params)?),
-        "draft/list" => Ok(compose::draft_list(app)?),
-        "draft/save" => Ok(compose::draft_save(app, params)?),
-        "draft/delete" => Ok(compose::draft_delete(app, params)?),
-        "outbox/list" => Ok(compose::list(app)?),
-        "outbox/cancel" => Ok(compose::cancel(app, params)?),
-        "outbox/retry" => Ok(compose::retry(app, params)?),
-        "outbox/delete" => Ok(compose::delete(app, params)?),
-
-        // 联系人
-        "contacts/list" => {
-            let conn = app.db();
-            Ok(json!({ "items": db::contacts_list(&conn, 400)? }))
-        }
-
-        // 设置
-        "settings/get" => {
-            let conn = app.db();
-            Ok(json!({ "settings": db::load_settings(&conn)? }))
-        }
-        "settings/set" => settings_set(app, params),
-
-        // 文件系统
-        "fs/dirs" => {
-            let path = param_str(params, "path");
-            Ok(serde_json::to_value(files::list_dirs(&path)?).unwrap_or(Value::Null))
-        }
-        "fs/files" => {
-            let path = param_str(params, "path");
-            Ok(json!({ "items": files::list_files(&path)? }))
-        }
-        "fs/readFile" => {
-            let path = param_str(params, "path");
-            let file = files::read_local_file(&path)?;
-            Ok(json!({
-                "name": file.name,
-                "path": file.path,
-                "mime": file.mime,
-                "size": file.size,
-                "dataBase64": file.data_base64,
-            }))
-        }
-        "fs/saveUpload" => {
-            let name = param_str(params, "name");
-            let data = param_str(params, "dataBase64");
-            let file = files::save_upload(&app.data_dir, &name, &data)?;
-            Ok(json!({
-                "name": file.name,
-                "path": file.path,
-                "mime": file.mime,
-                "size": file.size,
-            }))
-        }
-        "fs/defaultDir" => Ok(json!({ "path": files::default_output_dir(&app.data_dir) })),
-        "fs/saveAttachment" => {
-            let message_id = param_int(params, "messageId", 0);
-            let index = param_int(params, "index", 0);
-            let dir = param_str(params, "dir");
-            let fallback = param_str(params, "filename");
-            let detail = app
-                .rt
-                .block_on(sync::ensure_body(Arc::clone(app), message_id, true))?;
-            let raw_path = {
-                let conn = app.db();
-                db::message_raw_path(&conn, message_id)?.unwrap_or_default()
-            };
-            if raw_path.is_empty() {
-                return Err(RpcError::internal("本机没有这封邮件的副本"));
-            }
-            let raw = std::fs::read(&raw_path)?;
-            let path = files::save_attachment(&raw, index, &dir, &fallback)?;
-            let _ = detail;
-            Ok(json!({ "path": path }))
-        }
-
-        // MCP 工具面（内置 AI / 外部 dbx MCP；sidecar-protocol §9）
-        "mcp/tools" => Ok(mcp::tool_definitions()),
-        "mcp/call" => mcp::call(app, params),
-
-        // DBX 宿主连接管理（connection-provider；生命周期 Secret 不落盘）
-        "connection/test" => Ok(hostconn::test(Arc::clone(app), params)),
-        "connection/connect" => Ok(hostconn::connect(Arc::clone(app), params)?),
-        "connection/disconnect" => Ok(hostconn::disconnect(Arc::clone(app), params)?),
-
-        other => Err(RpcError::new(-32601, format!("未实现的方法：{other}"))),
     }
+    if let Some(error) = app
+        .engine_error
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone()
+    {
+        status["error"] = Value::String(error);
+    }
+    status
 }
 
 /* ---------------- 具体处理 ---------------- */
 
 /// 首屏数据：账户、文件夹、设置、计数
-fn bootstrap(app: &Arc<App>, params: &Value) -> RpcResult {
+pub(crate) fn bootstrap(app: &Arc<App>, params: &Value) -> RpcResult {
     let conn = app.db();
     // 宿主连接作用域：accountId > 0 时只返回该账户的元数据与计数（独立邮箱 tab）
     let scope_account = param_int(params, "accountId", 0);
@@ -727,7 +658,7 @@ fn bootstrap(app: &Arc<App>, params: &Value) -> RpcResult {
     }))
 }
 
-fn mail_list(app: &Arc<App>, params: &Value) -> RpcResult {
+pub(crate) fn mail_list(app: &Arc<App>, params: &Value) -> RpcResult {
     let settings = {
         let conn = app.db();
         db::load_settings(&conn).unwrap_or_default()
@@ -760,7 +691,7 @@ fn mail_list(app: &Arc<App>, params: &Value) -> RpcResult {
     }))
 }
 
-fn mail_thread(app: &Arc<App>, params: &Value) -> RpcResult {
+pub(crate) fn mail_thread(app: &Arc<App>, params: &Value) -> RpcResult {
     let account_id = param_int(params, "accountId", 0);
     let thread_id = param_str(params, "threadId");
     if thread_id.is_empty() {
@@ -771,7 +702,31 @@ fn mail_thread(app: &Arc<App>, params: &Value) -> RpcResult {
     Ok(json!({ "items": items }))
 }
 
-fn mail_part(app: &Arc<App>, params: &Value) -> RpcResult {
+/// W4-A：`mail/markAllRead` legacy 实现（flectar 路径在 engine::mail_extra）。
+/// 直写 messages 表把该范围内 unread 清零，返回 updated 数。未知 view 在
+/// 这里拦截（db::mark_all_read 不再判断，防止整库误清零）。
+pub(crate) fn mail_mark_all_read(app: &Arc<App>, params: &Value) -> RpcResult {
+    let raw = param_str(params, "view");
+    let view = if raw.trim().is_empty() {
+        "inbox".to_string()
+    } else {
+        raw
+    };
+    if !matches!(
+        view.as_str(),
+        "all" | "starred" | "inbox" | "sent" | "drafts" | "archive" | "junk" | "trash"
+    ) {
+        return Err(RpcError::invalid(format!("view 无效：{view}")));
+    }
+    let account_id = params.get("accountId").and_then(Value::as_i64);
+    // 协议里是 folderId，对应 legacy 的 mailbox
+    let mailbox_id = params.get("folderId").and_then(Value::as_i64);
+    let conn = app.db();
+    let updated = db::mark_all_read(&conn, &view, account_id, mailbox_id)?;
+    Ok(json!({ "updated": updated as i64 }))
+}
+
+pub(crate) fn mail_part(app: &Arc<App>, params: &Value) -> RpcResult {
     let message_id = param_int(params, "id", 0);
     let index = param_int(params, "index", 0);
     let raw_path = {
@@ -803,7 +758,7 @@ fn mail_part(app: &Arc<App>, params: &Value) -> RpcResult {
     }))
 }
 
-fn mail_export(app: &Arc<App>, params: &Value) -> RpcResult {
+pub(crate) fn mail_export(app: &Arc<App>, params: &Value) -> RpcResult {
     let ids = param_i64_array(params, "ids");
     let dir = {
         let value = param_str(params, "dir");
@@ -838,7 +793,7 @@ fn mail_export(app: &Arc<App>, params: &Value) -> RpcResult {
     Ok(json!({ "paths": paths, "dir": dir }))
 }
 
-fn mail_import(app: &Arc<App>, params: &Value) -> RpcResult {
+pub(crate) fn mail_import(app: &Arc<App>, params: &Value) -> RpcResult {
     let account_id = param_int(params, "accountId", 0);
     let mailbox_id = param_int(params, "mailboxId", 0);
     let path = param_str(params, "path");
@@ -870,7 +825,7 @@ fn mail_import(app: &Arc<App>, params: &Value) -> RpcResult {
     Ok(json!({ "id": id }))
 }
 
-fn sync_now(app: &Arc<App>, params: &Value) -> RpcResult {
+pub(crate) fn sync_now(app: &Arc<App>, params: &Value) -> RpcResult {
     let mailbox_id = params.get("mailboxId").and_then(Value::as_i64);
     let mut account_id = params.get("accountId").and_then(Value::as_i64);
     // 指定了文件夹就只同步它所属的账户：否则每个账户都会跑一遍 list + status，白等一轮
@@ -918,7 +873,7 @@ fn sync_now(app: &Arc<App>, params: &Value) -> RpcResult {
     Ok(json!({ "reports": reports, "errors": errors }))
 }
 
-fn settings_set(app: &Arc<App>, params: &Value) -> RpcResult {
+pub(crate) fn settings_set(app: &Arc<App>, params: &Value) -> RpcResult {
     let conn = app.db();
     let mut settings: Settings = db::load_settings(&conn)?;
     let patch = params.get("settings").cloned().unwrap_or_else(|| params.clone());
@@ -958,12 +913,21 @@ fn settings_set(app: &Arc<App>, params: &Value) -> RpcResult {
     if let Some(value) = patch.get("pageSize").and_then(Value::as_i64) {
         settings.page_size = value.clamp(10, 300);
     }
+    if let Some(value) = patch.get("previewLines").and_then(Value::as_i64) {
+        settings.preview_lines = value.clamp(0, 3);
+    }
+    if let Some(value) = patch.get("showAvatars").and_then(Value::as_bool) {
+        settings.show_avatars = value;
+    }
+    if let Some(value) = patch.get("groupMailByDate").and_then(Value::as_bool) {
+        settings.group_mail_by_date = value;
+    }
     db::save_settings(&conn, &settings)?;
     Ok(json!({ "settings": settings }))
 }
 
 /// 远程图片代理：沙箱里无法直接请求，且要防止打内网
-fn mail_fetch_image(app: &Arc<App>, params: &Value) -> RpcResult {
+pub(crate) fn mail_fetch_image(app: &Arc<App>, params: &Value) -> RpcResult {
     let url = param_str(params, "url");
     if !(url.starts_with("http://") || url.starts_with("https://")) {
         return Err(RpcError::invalid("图片地址非法"));
@@ -1061,7 +1025,7 @@ pub fn param_str_array(params: &Value, key: &str) -> Vec<String> {
 }
 
 /// 取 i64 数组
-fn param_i64_array(params: &Value, key: &str) -> Vec<i64> {
+pub(crate) fn param_i64_array(params: &Value, key: &str) -> Vec<i64> {
     params
         .get(key)
         .and_then(Value::as_array)
@@ -1101,5 +1065,281 @@ mod sync_registry_tests {
         assert_eq!(snapshot[0].total, 50);
         registry.finish(7);
         assert!(registry.snapshot().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod engine_routing_tests {
+    use super::*;
+    use std::path::Path;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "dbx-mail-engine-routing-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// 只建 legacy 状态、不启动 flectar 的 App，用于验证回退路径不变。
+    fn legacy_app(data_dir: &Path) -> Arc<App> {
+        let conn = db::open(&data_dir.join("dbx-mail.db")).unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        Arc::new(App {
+            data_dir: data_dir.to_path_buf(),
+            db: Mutex::new(conn),
+            secrets: secrets::SecretStore::new(data_dir),
+            rt: runtime,
+            syncing: SyncRegistry::new(),
+            token_cache: Mutex::new(HashMap::new()),
+            oauth_pending: Mutex::new(HashMap::new()),
+            host_sessions: Mutex::new(HashMap::new()),
+            engine_links: Mutex::new(HashMap::new()),
+            engine_oauth: Mutex::new(HashMap::new()),
+            engine_migration: Mutex::new(None),
+            engine: Mutex::new(None),
+            engine_error: Mutex::new(None),
+        })
+    }
+
+    /// 启动 flectar 引擎（临时目录、无账户、不上网）。
+    fn flectar_app(data_dir: &Path) -> Arc<App> {
+        std::env::set_var("MAIL_ENGINE", "flectar");
+        std::env::set_var("DBX_MAIL_SECRET_FILE", "1");
+        let conn = db::open(&data_dir.join("dbx-mail.db")).unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let secrets = secrets::SecretStore::new(data_dir);
+        let handle = runtime
+            .block_on(engine::start(data_dir, Arc::new(secrets.clone())))
+            .expect("flectar 引擎应能在临时目录启动");
+        Arc::new(App {
+            data_dir: data_dir.to_path_buf(),
+            db: Mutex::new(conn),
+            secrets,
+            rt: runtime,
+            syncing: SyncRegistry::new(),
+            token_cache: Mutex::new(HashMap::new()),
+            oauth_pending: Mutex::new(HashMap::new()),
+            host_sessions: Mutex::new(HashMap::new()),
+            engine_links: Mutex::new(engine::hostconn::load_links(data_dir)),
+            engine_oauth: Mutex::new(HashMap::new()),
+            engine_migration: Mutex::new(None),
+            engine: Mutex::new(Some(handle)),
+            engine_error: Mutex::new(None),
+        })
+    }
+
+    #[test]
+    fn engine_status_reports_started_events_and_accounts() {
+        let dir = temp_dir("status");
+        let app = flectar_app(&dir);
+        let status = dispatch(&app, "engine/status", &json!({})).unwrap();
+        assert_eq!(status["selected"], "flectar");
+        assert_eq!(status["started"], true);
+        assert_eq!(status["events"], true);
+        assert_eq!(status["accounts"], 0);
+        assert_eq!(status["legacyAccounts"], 0);
+        assert_eq!(status["legacyGraphAccounts"], 0);
+        assert!(status.get("warning").is_none());
+        assert!(status.get("error").is_none());
+    }
+
+    #[test]
+    fn routed_bootstrap_returns_complete_v1_shape_without_legacy_data() {
+        let dir = temp_dir("bootstrap");
+        let app = flectar_app(&dir);
+
+        let boot = dispatch(&app, "app/bootstrap", &json!({})).unwrap();
+        assert_eq!(boot["accounts"], json!([]));
+        assert_eq!(boot["mailboxes"], json!([]));
+        assert!(boot["version"].is_string());
+        assert!(boot["dataDir"].is_string());
+        assert!(boot["vault"].is_string());
+        assert!(boot["platform"].is_string());
+
+        // Settings 的键必须一个不少（未知键用 v1 默认值，不能是 undefined）。
+        for key in [
+            "theme",
+            "locale",
+            "density",
+            "remoteImages",
+            "markReadOnOpen",
+            "undoDelay",
+            "syncInterval",
+            "syncScope",
+            "initialLimit",
+            "layout",
+            "conversations",
+            "pageSize",
+        ] {
+            assert!(
+                boot["settings"].get(key).is_some(),
+                "settings 缺字段 {key}"
+            );
+        }
+        for key in ["inboxUnread", "starred", "drafts", "outbox"] {
+            assert!(boot["counts"].get(key).is_some(), "counts 缺字段 {key}");
+        }
+
+        // 作用域账户不存在时同样返回完整空结构（不回落 legacy 数据）。
+        let scoped = dispatch(&app, "app/bootstrap", &json!({ "accountId": 999 })).unwrap();
+        assert_eq!(scoped["accounts"], json!([]));
+        assert_eq!(scoped["mailboxes"], json!([]));
+        assert!(scoped["settings"].get("pageSize").is_some());
+    }
+
+    #[test]
+    fn engine_oauth_begins_polls_and_cancels_without_a_browser() {
+        let dir = temp_dir("oauth");
+        let app = flectar_app(&dir);
+
+        // 缺 client id：参数错误，不启动任务。
+        let missing = dispatch(&app, "account/oauthBegin", &json!({})).unwrap_err();
+        assert_eq!(missing.code, -32602);
+
+        // 合法 GUID：core 建好回环监听并给出 common 授权 URL。
+        let begin = dispatch(
+            &app,
+            "account/oauthBegin",
+            &json!({ "tenantId": "common", "clientId": "11111111-2222-3333-4444-555555555555" }),
+        )
+        .unwrap();
+        let url = begin["authorizeUrl"].as_str().unwrap_or_default();
+        let state = begin["state"].as_str().unwrap_or_default();
+        assert!(url.contains("login.microsoftonline.com/common/oauth2/v2.0/authorize"), "{url}");
+        assert!(url.contains("code_challenge_method=S256"), "{url}");
+        assert!(!state.is_empty());
+
+        // 还在等浏览器回调 → pending；此时 account/add 不得重复建号。
+        let pending = dispatch(&app, "account/oauthStatus", &json!({ "state": state })).unwrap();
+        assert_eq!(pending["status"], "pending");
+        let early = dispatch(
+            &app,
+            "account/add",
+            &json!({ "provider": "graph", "oauthState": state, "email": "x@example.com" }),
+        )
+        .unwrap_err();
+        assert!(early.message.contains("授权尚未完成"), "{}", early.message);
+
+        // 取消后任务消失，轮询按过期处理。
+        let cancelled = dispatch(&app, "account/oauthCancel", &json!({ "state": state })).unwrap();
+        assert_eq!(cancelled["ok"], true);
+        let expired = dispatch(&app, "account/oauthStatus", &json!({ "state": state })).unwrap();
+        assert_eq!(expired["status"], "expired");
+
+        // 未知 state 也是 expired（与 v1 一致）。
+        let unknown = dispatch(&app, "account/oauthStatus", &json!({ "state": "nope" })).unwrap();
+        assert_eq!(unknown["status"], "expired");
+    }
+
+    #[test]
+    fn routed_account_ops_reject_unknown_ids() {
+        let dir = temp_dir("account-ops");
+        let app = flectar_app(&dir);
+
+        let removed = dispatch(&app, "account/remove", &json!({ "id": 4242 })).unwrap_err();
+        assert_eq!(removed.code, -32000);
+        assert!(removed.message.contains("账户不存在"));
+
+        let updated = dispatch(&app, "account/update", &json!({ "id": 4242 })).unwrap_err();
+        assert_eq!(updated.code, -32000);
+        assert!(updated.message.contains("账户不存在"));
+
+        // 参数缺失是参数错误，而不是业务错误。
+        let missing = dispatch(&app, "account/remove", &json!({})).unwrap_err();
+        assert_eq!(missing.code, -32602);
+    }
+
+    #[test]
+    fn routed_readonly_methods_return_empty_v1_shapes() {
+        let dir = temp_dir("readonly");
+        let app = flectar_app(&dir);
+
+        let accounts = dispatch(&app, "account/list", &json!({})).unwrap();
+        assert_eq!(accounts["items"], json!([]));
+
+        let mailboxes = dispatch(&app, "mailbox/list", &json!({})).unwrap();
+        assert_eq!(mailboxes["items"], json!([]));
+
+        let list = dispatch(&app, "mail/list", &json!({ "role": "inbox" })).unwrap();
+        assert_eq!(list["items"], json!([]));
+        assert_eq!(list["offset"], 0);
+        assert!(list["limit"].as_i64().unwrap() >= 1);
+
+        // sync/status 由 core 事件快照提供（空引擎时为空）。
+        let status = dispatch(&app, "sync/status", &json!({})).unwrap();
+        assert_eq!(status["running"], json!([]));
+        assert_eq!(status["progress"], json!([]));
+        assert_eq!(status["log"], json!([]));
+
+        // 不存在的会话：core 返回 NotFound → JSON-RPC 错误，而不是崩溃。
+        let error = dispatch(&app, "mail/thread", &json!({ "threadId": "999" })).unwrap_err();
+        assert_eq!(error.code, -32000);
+        // 非数字会话 ID 是参数错误。
+        let invalid = dispatch(&app, "mail/thread", &json!({ "threadId": "abc" })).unwrap_err();
+        assert_eq!(invalid.code, -32602);
+    }
+
+    #[test]
+    fn routed_settings_by_connection_and_legacy_only_methods() {
+        let dir = temp_dir("settings-host");
+        let app = flectar_app(&dir);
+
+        // settings/get|set 都落 core，重启前即可读回。
+        let saved = dispatch(
+            &app,
+            "settings/set",
+            &json!({ "settings": { "theme": "dark", "locale": "pt", "syncInterval": 15 } }),
+        )
+        .unwrap();
+        assert_eq!(saved["settings"]["theme"], "dark");
+        assert_eq!(saved["settings"]["locale"], "pt");
+        assert_eq!(saved["settings"]["syncInterval"], 15);
+        let read = dispatch(&app, "settings/get", &json!({})).unwrap();
+        assert_eq!(read["settings"]["theme"], "dark");
+
+        // 未建立的连接返回 null，而不是报错。
+        let by_connection =
+            dispatch(&app, "account/byConnection", &json!({ "connectionId": "nope" })).unwrap();
+        assert_eq!(by_connection["account"], Value::Null);
+        let missing = dispatch(&app, "account/byConnection", &json!({})).unwrap_err();
+        assert_eq!(missing.code, -32602);
+
+        // legacy 专属的导入/导出在 flectar 模式下显式 unsupported。
+        for method in ["mail/import", "mail/export"] {
+            let error = dispatch(&app, method, &json!({ "ids": [1] })).unwrap_err();
+            assert_eq!(error.code, -32004, "{method}");
+            assert!(error.message.contains("unsupported"), "{method}");
+        }
+
+        // 不存在的账户：discover 报业务错误（与 legacy 一致）。
+        let discover = dispatch(&app, "account/discover", &json!({ "id": 99 })).unwrap_err();
+        assert_eq!(discover.code, -32000);
+    }
+
+    #[test]
+    fn without_engine_every_method_stays_on_legacy() {
+        let dir = temp_dir("legacy");
+        let app = legacy_app(&dir);
+        assert!(routed(&app, |_| Ok(Value::Null)).is_none());
+        let list = dispatch(&app, "mail/list", &json!({})).unwrap();
+        assert_eq!(list["items"], json!([]));
+        let status = dispatch(&app, "engine/status", &json!({})).unwrap();
+        assert_eq!(status["started"], false);
+        assert_eq!(status["events"], false);
+        assert_eq!(status["accounts"], 0);
     }
 }

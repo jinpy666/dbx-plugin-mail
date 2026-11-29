@@ -1,10 +1,10 @@
 {
-  "name": "dbx-mail",
+  "name": "mail",
   "private": true,
-  "version": "0.1.5",
+  "version": "0.1.8",
   "type": "module",
-  "description": "DBX 邮件：本地优先的多账户邮件工作台",
-  "license": "GPL-3.0-or-later",
+  "description": "邮箱（io.dbx.mail）：本地优先的多账户邮件工作台，DBX 插件",
+  "license": "AGPL-3.0-only",
   "scripts": {
     "dev": "vite",
     "build": "vite build",
@@ -13,6 +13,7 @@
     "backend:dev": "cargo build --manifest-path backend/Cargo.toml",
     "backend": "cargo build --release --manifest-path backend/Cargo.toml",
     "sidecar-check": "node scripts/sidecar-check.mjs",
+    "engine-check": "node scripts/engine-check.mjs",
     "sanitize-check": "node scripts/sanitize-check.mjs",
     "pack": "node scripts/package.mjs",
     "pack:cli": "dbx-plugin package . --output-dir release"
@@ -36,5 +37,6 @@
     "tailwindcss": "^4.0.9",
     "typescript": "^5.7.3",
     "vite": "^6.2.0"
-  }
+  },
+  "author": "jinpy.he"
 }

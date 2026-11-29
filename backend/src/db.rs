@@ -273,6 +273,11 @@ pub fn load_settings(conn: &Connection) -> rusqlite::Result<Settings> {
             "layout" => settings.layout = value,
             "conversations" => settings.conversations = value == "1",
             "pageSize" => settings.page_size = value.parse().unwrap_or(settings.page_size),
+            "previewLines" => {
+                settings.preview_lines = value.parse().unwrap_or(settings.preview_lines)
+            }
+            "showAvatars" => settings.show_avatars = value == "1",
+            "groupMailByDate" => settings.group_mail_by_date = value == "1",
             _ => {}
         }
     }
@@ -293,6 +298,9 @@ pub fn save_settings(conn: &Connection, settings: &Settings) -> rusqlite::Result
         ("layout", settings.layout.clone()),
         ("conversations", if settings.conversations { "1" } else { "0" }.into()),
         ("pageSize", settings.page_size.to_string()),
+        ("previewLines", settings.preview_lines.to_string()),
+        ("showAvatars", if settings.show_avatars { "1" } else { "0" }.into()),
+        ("groupMailByDate", if settings.group_mail_by_date { "1" } else { "0" }.into()),
     ];
     for (key, value) in entries {
         conn.execute(
@@ -543,6 +551,11 @@ fn row_to_mailbox(row: &Row<'_>) -> rusqlite::Result<Mailbox> {
         uid_validity: row.get("uid_validity")?,
         last_uid: row.get("last_uid")?,
         selectable: int_bool(row.get("selectable")?),
+        can_create_children: false,
+        can_rename: false,
+        can_delete: false,
+        hidden: false,
+        synced: true,
         sort_order: row.get("sort_order")?,
     })
 }
@@ -690,6 +703,8 @@ fn row_to_summary(row: &Row<'_>) -> rusqlite::Result<MessageSummary> {
         answered: int_bool(row.get("answered")?),
         draft: int_bool(row.get("draft")?),
         has_attachments: int_bool(row.get("has_attachments")?),
+        // legacy messages 表没有重要度列，恒 false；flectar 由 core 提供
+        high_importance: false,
         body_loaded: int_bool(row.get("body_loaded")?),
     })
 }
@@ -980,6 +995,44 @@ pub fn message_thread(conn: &Connection, account_id: i64, thread_id: &str) -> ru
     rows.collect()
 }
 
+/// W4-A：标记全部已读（legacy 路径直写 messages 表，口径 = 被清零 unread
+/// 的邮件数）。`view` 是 v1 role 字符串：空/"all"=全部、"starred"=星标、
+/// inbox/sent/drafts/archive/junk/trash 按文件夹角色；未知 role 由调用方
+/// 拦截（这里不再判断，防止把整库清零）。`account_id`/`mailbox_id` 可选收窄。
+pub fn mark_all_read(
+    conn: &Connection,
+    view: &str,
+    account_id: Option<i64>,
+    mailbox_id: Option<i64>,
+) -> rusqlite::Result<usize> {
+    let mut conditions: Vec<String> = vec!["m.seen = 0".into()];
+    let mut args: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
+    match view {
+        "" | "all" => {}
+        "starred" => conditions.push("m.flagged = 1".into()),
+        "inbox" | "sent" | "drafts" | "archive" | "junk" | "trash" => {
+            args.push(Box::new(view.to_string()));
+            conditions.push(format!("mb.role = ?{}", args.len()));
+        }
+        _ => unreachable!("未知 view 由 main.rs 的 mail_mark_all_read 拦截"),
+    }
+    if let Some(id) = account_id {
+        args.push(Box::new(id));
+        conditions.push(format!("m.account_id = ?{}", args.len()));
+    }
+    if let Some(id) = mailbox_id {
+        args.push(Box::new(id));
+        conditions.push(format!("m.mailbox_id = ?{}", args.len()));
+    }
+    let sql = format!(
+        "UPDATE messages SET seen = 1 WHERE id IN (
+            SELECT m.id FROM messages m JOIN mailboxes mb ON mb.id = m.mailbox_id
+            WHERE {})",
+        conditions.join(" AND ")
+    );
+    conn.execute(&sql, params_from_iter(args.iter()))
+}
+
 pub fn message_raw_path(conn: &Connection, id: i64) -> rusqlite::Result<Option<String>> {
     conn.query_row(
         "SELECT raw_path FROM messages WHERE id = ?1",
@@ -1219,7 +1272,10 @@ pub fn thread_list(conn: &Connection, filter: &ThreadFilter) -> rusqlite::Result
                 (b.text_body LIKE ? ESCAPE '\\' OR b.html_body LIKE ? ESCAPE '\\')))"
                 .into(),
         );
-        for _ in 0..6 {
+        // B12 发现的存量缺陷：LIKE 占位符共 7 个（subject/snippet/from_addr/
+        // from_name/to_addrs/bodies.text/bodies.html），此前只绑 6 个，任何
+        // 带 query 的检索都会在运行期报参数个数不匹配。补齐到 7。
+        for _ in 0..7 {
             args.push(Box::new(like.clone()));
         }
     }
@@ -1284,10 +1340,12 @@ pub fn thread_list(conn: &Connection, filter: &ThreadFilter) -> rusqlite::Result
             flagged: message.flagged,
             has_attachments: message.has_attachments,
             answered: message.answered,
+            high_importance: false,
             participants: vec![Participant {
                 name: message.from_name.clone(),
                 email: message.from_addr.clone(),
             }],
+            label_ids: Vec::new(),
         });
     }
 

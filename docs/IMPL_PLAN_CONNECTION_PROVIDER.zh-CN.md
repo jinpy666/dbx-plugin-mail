@@ -16,7 +16,7 @@
 
   ```json
   {
-    "provider":   { "id": "com.mjj3610.mail.connection", "databaseType": "mail" },
+    "provider":   { "id": "io.dbx.mail.connection", "databaseType": "mail" },
     "connection": { "id": "…", "name": "…", "db_type": "plugin",
                     "host": "…", "port": 993, "username": "…", "password": "",
                     "external_config":    { "<field.key>": "…" },

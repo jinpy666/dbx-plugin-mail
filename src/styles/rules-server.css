@@ -1,0 +1,145 @@
+/*
+ * B4 服务器规则（Sieve）区：设置 → 规则页顶部的按账户状态与操作。
+ * 仅 RulesPanel 引入；沿用 settings.css 的令牌与观感（卡片、行、徽标）。
+ */
+
+.server-rules {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.server-rules-hint {
+  font-size: 12px;
+  color: var(--secondary);
+}
+
+.server-rules-list {
+  border: 1px solid var(--border);
+  border-radius: var(--r-card);
+  overflow: hidden;
+}
+
+.server-rules-item + .server-rules-item {
+  border-top: 1px solid var(--hairline);
+}
+
+.server-rules-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 9px 12px;
+  background: var(--view);
+}
+
+.server-rules-main {
+  flex: 1;
+  min-width: 0;
+}
+
+.server-rules-account {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.server-rules-meta {
+  margin-top: 2px;
+  font-size: 11.5px;
+  color: var(--secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.server-rules-side {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+/* 状态徽标：runs=绿、unavailable=灰、runBefore/others/edited=黄、failed=红 */
+.server-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: var(--r-pill);
+  font-size: 11px;
+  font-weight: 700;
+  white-space: nowrap;
+  background: var(--pill);
+  color: var(--ink-dim);
+}
+
+.server-badge.ok {
+  color: var(--green);
+  background: color-mix(in srgb, var(--green) 12%, transparent);
+}
+
+.server-badge.warn {
+  color: var(--yellow);
+  background: color-mix(in srgb, var(--yellow) 14%, transparent);
+}
+
+.server-badge.bad {
+  color: var(--red);
+  background: color-mix(in srgb, var(--red) 12%, transparent);
+}
+
+/* 规则只能在应用内跑的原因 chips */
+.server-herelist {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.server-here-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: var(--r-pill);
+  border: 1px solid var(--hairline);
+  font-size: 10.5px;
+  color: var(--ink-dim);
+  background: var(--surface-raised);
+}
+
+/* 规则行的「仅应用内」标记：core 无该字段，由 serverStatus.here 推断 */
+.rule-here-badge {
+  display: inline-flex;
+  align-items: center;
+  margin-left: 6px;
+  padding: 1px 7px;
+  border-radius: var(--r-pill);
+  font-size: 10.5px;
+  font-weight: 700;
+  color: var(--yellow);
+  background: color-mix(in srgb, var(--yellow) 14%, transparent);
+}
+
+/* 确认对话框（放到服务器） */
+.server-rules-confirm {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-card);
+  background: var(--surface-raised);
+}
+
+.server-rules-confirm-text {
+  font-size: 12.5px;
+  color: var(--body-text, var(--ink));
+}
+
+.server-rules-confirm-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}

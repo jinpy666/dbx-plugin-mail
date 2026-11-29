@@ -41,8 +41,11 @@ export function clockTime(ts: number): string {
 
 export function shortDate(ts: number, locale: string): string {
   const date = new Date(ts)
-  if (locale === 'en') {
-    return date.toLocaleDateString('en-US', { month: 'short', day: 'numeric' })
+  if (locale !== 'zh-CN' && locale !== 'zh-TW') {
+    return date.toLocaleDateString(locale === 'en' ? 'en-US' : locale, {
+      month: 'short',
+      day: 'numeric',
+    })
   }
   const sameYear = date.getFullYear() === new Date().getFullYear()
   return sameYear
@@ -54,8 +57,8 @@ export function shortDate(ts: number, locale: string): string {
 export function formatFullTime(ts: number, locale: string): string {
   if (!ts) return ''
   const date = new Date(ts)
-  if (locale === 'en') {
-    return date.toLocaleString('en-US', {
+  if (locale !== 'zh-CN' && locale !== 'zh-TW') {
+    return date.toLocaleString(locale === 'en' ? 'en-US' : locale, {
       month: 'short',
       day: 'numeric',
       year: 'numeric',

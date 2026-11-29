@@ -59,6 +59,13 @@ fi
 # to the warm backend/target — verified the CLI reuses and keeps it.
 export CARGO_TARGET_DIR="$PWD/backend/target"
 
+# 引擎源码 vendoring：vendor/flectar/ 正常随仓库提交；干净检出或 CI 缓存
+# 丢失时在 cargo 解析依赖前补齐（脚本自身幂等）。
+if [ ! -d vendor/flectar/crates/flectar-mail-core ]; then
+  echo "==> vendor: vendor/flectar/ 缺失，运行 scripts/vendor-flectar.sh"
+  ./scripts/vendor-flectar.sh
+fi
+
 echo "==> sidecar release build"
 cargo build --release --manifest-path backend/Cargo.toml
 

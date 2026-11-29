@@ -1,0 +1,124 @@
+/* appearance-settings：设置 → 外观 tab（W4-C）
+ * 主题预设分段控件复用 base 的 seg；这里只放自定义色板与消息颜色的样式。
+ * 注意：styles/appearance.css 是 B7 阅读器外观域，与本文件无关。
+ * 全局外观覆盖（CSS 变量/根字号）由 lib/appearance.ts 运行时注入
+ * <style id="dbx-mail-appearance">，不落在本文件。 */
+
+.appearance-section {
+  display: flex;
+  flex-direction: column;
+}
+
+/* 自定义色板（themePreset=custom 时展开） */
+.appearance-palette {
+  padding: 12px 0;
+  border-bottom: 1px solid var(--hairline);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.appearance-palette-scheme {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+
+.appearance-palette-title {
+  flex: none;
+  width: 44px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-dim);
+}
+
+.appearance-palette-slots {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  flex: 1;
+}
+
+.appearance-slot {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--r-pill);
+  background: var(--pill);
+  cursor: pointer;
+}
+
+.appearance-slot:hover {
+  background: var(--pill-hover);
+}
+
+.appearance-slot-label {
+  font-size: 11.5px;
+  color: var(--ink-dim);
+}
+
+/* color input：缩成圆形色块，去掉原生边框感 */
+.appearance-color {
+  inline-size: 22px;
+  block-size: 22px;
+  padding: 0;
+  border: 1px solid var(--hairline);
+  border-radius: 50%;
+  background: none;
+  cursor: pointer;
+}
+
+.appearance-color::-webkit-color-swatch-wrapper {
+  padding: 2px;
+}
+
+.appearance-color::-webkit-color-swatch {
+  border: none;
+  border-radius: 50%;
+}
+
+/* 消息颜色（发件人邮箱 → 颜色规则列表） */
+.appearance-message-colors {
+  padding: 11px 0;
+  border-bottom: 1px solid var(--hairline);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.appearance-message-colors .setting-main {
+  flex: none;
+}
+
+.mc-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.mc-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.mc-row .mc-email {
+  flex: 1;
+  min-width: 0;
+  font-size: 12.5px;
+}
+
+.mc-empty {
+  font-size: 11.5px;
+  color: var(--ink-faint);
+  padding: 2px 0;
+}
+
+.mc-list .btn {
+  align-self: flex-start;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}

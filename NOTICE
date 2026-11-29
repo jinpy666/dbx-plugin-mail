@@ -1,17 +1,27 @@
-DBX 邮件（DBX Mail）—— DBX 插件 com.mjj3610.mail
-Copyright (C) 2026 mjj3610
+邮箱（Mail，io.dbx.mail）—— DBX 插件
+Copyright (C) 2026 jinpy.he
 
-本程序是自由软件：你可以依据自由软件基金会发布的 GNU 通用公共许可证第 3 版
-（或你选择的任何更高版本）的条款再分发和/或修改它。
+本程序是自由软件：你可以依据自由软件基金会发布的 GNU Affero 通用公共
+许可证第 3 版（GNU AGPL-3.0）的条款再分发和/或修改它。
 
 本程序按「希望它有用」的目的分发，但不提供任何担保，也不提供可销售性或
-适用于特定用途的默示担保。详见 GNU 通用公共许可证。
+适用于特定用途的默示担保。详见 GNU Affero 通用公共许可证。
 
-许可证全文见本目录下的 LICENSE（逐字副本另见 licenses/GPL-3.0.txt）。
+许可证全文见本目录下的 LICENSE（逐字副本另见 licenses/AGPL-3.0.txt）。
 许可证正文不得修改；版权归属与联系信息以本文件为准。
 
-第三方组件、其许可证与全文副本见 THIRD-PARTY-NOTICES.md 与 licenses/。
-界面与信息架构的参考项目（Penguin Mail 1.0.11）说明见 THIRD-PARTY-NOTICES.md
-的「设计与产品参考」一节；本插件未复制其源代码，也不包含其二进制产物。
+邮件引擎部分 vendored 自 flectar/mail（https://github.com/flectar/mail，
+AGPL-3.0-only），固定 commit 与本地补丁见 vendor/flectar/UPSTREAM.md。
+其版权归 Flectar Mail 贡献者所有；「Flectar」「Flectar Mail」是其商标，
+本插件与该项目不存在隶属或背书关系，也未使用其名称与标识作为产品名。
 
-源代码：https://github.com/mjj3610/dbx-mail
+第三方组件、其许可证与全文副本见 THIRD-PARTY-NOTICES.md 与 licenses/。
+界面与信息架构的参考项目（Penguin Mail 1.0.11、flectar/mail）说明见
+THIRD-PARTY-NOTICES.md 的「设计与产品参考」一节；本插件的界面代码为独立
+编写，未复制其源代码。
+
+AGPL-3.0 第 13 条（远程网络交互）：通过计算机网络使用本插件的用户，有权
+获得本插件对应的完整源代码。分发方必须在其发布页提供该源代码的获取方式；
+插件内「关于」页也应保留同一入口。
+
+源代码：https://github.com/jinpy666/dbx-mail

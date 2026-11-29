@@ -1,18 +1,23 @@
 {
   "$schema": "https://raw.githubusercontent.com/t8y2/dbx/plugin-sdk-v1/plugins/manifest.schema.json",
   "manifest_version": 1,
-  "id": "com.mjj3610.mail",
-  "name": "DBX Mail",
-  "version": "0.1.5",
-  "publisher": "mjj3610",
-  "description": "Local-first mail workbench: multiple IMAP accounts, cached conversations, a rich composer, offline outbox and attachments kept on disk.",
+  "id": "io.dbx.mail",
+  "name": "邮箱",
+  "version": "0.1.8",
+  "publisher": "jinpy",
+  "description": "Local-first mail workbench for DBX: multi-account IMAP/SMTP and Microsoft 365 (Graph), threaded conversations with split inbox tabs and full select / mark-all-read, snooze, reply reminders and scheduled send with undo, mail rules and server-side Sieve, sender identities and signatures, calendar (CalDAV/Google/Microsoft) with invitations, contacts (CardDAV/Google), AI summary and translate behind a privacy gate, files view with link services, OpenPGP via a GnuPG bridge, and 20 MCP tools for AI automation.",
   "icon": "assets/plugin.svg",
-  "homepage": "https://github.com/mjj3610/dbx-mail",
+  "homepage": "https://github.com/jinpy666/dbx-mail",
   "engines": {
-    "dbx": ">=0.5.68",
-    "host_api": "1"
+    "dbx": ">=0.6.59",
+    "host_api": ">=1.0.0"
   },
-  "permissions": [],
+  "permissions": [
+    "host.events",
+    "host.storage",
+    "host.workbench",
+    "host.clipboard:read"
+  ],
   "entrypoints": {
     "backend": {
       "executable": "bin/backend"
@@ -25,15 +30,15 @@
   "contributions": [
     {
       "type": "workbench",
-      "id": "com.mjj3610.mail.workbench",
+      "id": "io.dbx.mail.workbench",
       "label": "邮件",
       "description": "本地优先的多账户邮件工作台：会话列表、阅读器、富文本撰写与离线发件箱。",
       "icon": "assets/plugin.svg"
     },
     {
       "type": "mcp",
-      "id": "com.mjj3610.mail.mcp",
-      "description": "Mail tools over the plugin's own accounts: list, read, flag, move and send messages.",
+      "id": "io.dbx.mail.mcp",
+      "description": "Mail, calendar, contacts, rules and files tools over the plugin’s own accounts: read, draft-first actions, snooze and more.",
       "external_tools": true,
       "toolsets": [
         {
@@ -43,6 +48,10 @@
         {
           "id": "mailbox-write",
           "title": "Mail actions"
+        },
+        {
+          "id": "assistant",
+          "title": "Calendar & contacts"
         }
       ],
       "tools": {
@@ -69,12 +78,68 @@
         "mail_send": {
           "toolset": "mailbox-write",
           "access": "write"
+        },
+        "mail_search": {
+          "toolset": "mailbox-read",
+          "access": "read"
+        },
+        "mail_thread": {
+          "toolset": "mailbox-read",
+          "access": "read"
+        },
+        "calendar_list": {
+          "toolset": "assistant",
+          "access": "read"
+        },
+        "calendar_events": {
+          "toolset": "assistant",
+          "access": "read"
+        },
+        "contacts_search": {
+          "toolset": "assistant",
+          "access": "read"
+        },
+        "mail_draft": {
+          "toolset": "mailbox-write",
+          "access": "write"
+        },
+        "mail_snooze": {
+          "toolset": "mailbox-write",
+          "access": "write"
+        },
+        "rules_create": {
+          "toolset": "mailbox-write",
+          "access": "write"
+        },
+        "calendar_event_create": {
+          "toolset": "assistant",
+          "access": "write"
+        },
+        "contact_save": {
+          "toolset": "assistant",
+          "access": "write"
+        },
+        "mailbox_folders": {
+          "toolset": "mailbox-read",
+          "access": "read"
+        },
+        "contact_lookup": {
+          "toolset": "assistant",
+          "access": "read"
+        },
+        "draft_send": {
+          "toolset": "mailbox-write",
+          "access": "write"
+        },
+        "calendar_delete": {
+          "toolset": "assistant",
+          "access": "write"
         }
       }
     },
     {
       "type": "connection-provider",
-      "id": "com.mjj3610.mail.connection",
+      "id": "io.dbx.mail.connection",
       "label": "Mail account",
       "icon": "assets/plugin.svg",
       "database_type": "mail",
@@ -84,61 +149,316 @@
         "connect",
         "disconnect"
       ],
-      "workbench": "com.mjj3610.mail.workbench",
+      "workbench": "io.dbx.mail.workbench",
       "fields": [
-        { "key": "kind", "label": "Account type", "type": "select", "binding": "config", "default": "imap", "options": [ { "label": "IMAP / SMTP", "value": "imap" }, { "label": "Microsoft 365 / Outlook.com (Graph)", "value": "graph" } ] },
-        { "key": "display_name", "label": "Connection name", "type": "text", "binding": "name", "default": "Mail account" },
-        { "key": "email", "label": "Email address", "type": "text", "binding": "config", "required": true, "description": "Unique identifier of this account inside the plugin." },
-        { "key": "client_id", "label": "Azure client ID", "type": "text", "binding": "config", "required": true, "visible_when": { "field": "kind", "one_of": ["graph"] }, "description": "Application (client) ID from the Azure Portal app registration. The browser authorization happens inside the plugin after connecting." },
-        { "key": "tenant_id", "label": "Azure tenant", "type": "text", "binding": "config", "default": "common", "visible_when": { "field": "kind", "one_of": ["graph"] }, "description": "\"common\" for personal or multi-tenant apps, or your organization tenant ID / domain." },
-        { "key": "auth_mode", "label": "Authorization", "type": "select", "binding": "config", "default": "browser", "visible_when": { "field": "kind", "one_of": ["graph"] }, "options": [ { "label": "Browser sign-in (inside the plugin)", "value": "browser" }, { "label": "App-only (client credentials, background)", "value": "app" } ], "description": "Browser sign-in authorizes interactively inside the plugin workbench. App-only uses client credentials to access the mailbox in the background without any browser interaction." },
-        { "key": "client_secret", "label": "Azure client secret", "type": "password", "binding": "secret", "visible_when": { "all_of": [ { "field": "kind", "one_of": ["graph"] }, { "field": "auth_mode", "one_of": ["app"] } ] }, "description": "Client secret from the Azure Portal app registration (app-only mode). Kept in the host secret store; the plugin holds it in memory only while connected." },
-        { "key": "user_id", "label": "Mailbox user ID", "type": "text", "binding": "config", "visible_when": { "all_of": [ { "field": "kind", "one_of": ["graph"] }, { "field": "auth_mode", "one_of": ["app"] } ] }, "description": "Object ID or UPN of the mailbox this app permission grants access to (app-only mode). Leave empty to use the email address above." },
-        { "key": "host", "label": "IMAP server", "type": "text", "binding": "host", "required": true, "visible_when": { "field": "kind", "one_of": ["imap"] } },
-        { "key": "port", "label": "IMAP port", "type": "number", "binding": "port", "default": 993, "visible_when": { "field": "kind", "one_of": ["imap"] } },
-        { "key": "security", "label": "IMAP encryption", "type": "select", "binding": "config", "default": "tls", "visible_when": { "field": "kind", "one_of": ["imap"] }, "options": [ { "label": "TLS", "value": "tls" }, { "label": "STARTTLS", "value": "starttls" }, { "label": "None", "value": "none" } ] },
-        { "key": "username", "label": "Username", "type": "text", "binding": "username", "required": true, "visible_when": { "field": "kind", "one_of": ["imap"] } },
-        { "key": "password", "label": "Password", "type": "password", "binding": "secret", "required": true, "visible_when": { "field": "kind", "one_of": ["imap"] }, "description": "Kept in the host secret store; the plugin holds it in memory only while connected." },
-        { "key": "smtp_host", "label": "SMTP server", "type": "text", "binding": "config", "required": true, "visible_when": { "field": "kind", "one_of": ["imap"] } },
-        { "key": "smtp_port", "label": "SMTP port", "type": "number", "binding": "config", "default": 465, "visible_when": { "field": "kind", "one_of": ["imap"] } },
-        { "key": "smtp_security", "label": "SMTP encryption", "type": "select", "binding": "config", "default": "tls", "visible_when": { "field": "kind", "one_of": ["imap"] }, "options": [ { "label": "TLS", "value": "tls" }, { "label": "STARTTLS", "value": "starttls" }, { "label": "None", "value": "none" } ] }
+        {
+          "key": "kind",
+          "label": "Account type",
+          "type": "select",
+          "binding": "config",
+          "default": "imap",
+          "options": [
+            {
+              "label": "IMAP / SMTP",
+              "value": "imap"
+            },
+            {
+              "label": "Microsoft 365 / Outlook.com (Graph)",
+              "value": "graph"
+            }
+          ]
+        },
+        {
+          "key": "display_name",
+          "label": "Connection name",
+          "type": "text",
+          "binding": "name",
+          "default": "Mail account"
+        },
+        {
+          "key": "email",
+          "label": "Email address",
+          "type": "text",
+          "binding": "config",
+          "required": true,
+          "description": "Unique identifier of this account inside the plugin."
+        },
+        {
+          "key": "client_id",
+          "label": "Azure client ID",
+          "type": "text",
+          "binding": "config",
+          "required": true,
+          "visible_when": {
+            "field": "kind",
+            "one_of": [
+              "graph"
+            ]
+          },
+          "description": "Application (client) ID from the Azure Portal app registration. The browser authorization happens inside the plugin after connecting."
+        },
+        {
+          "key": "tenant_id",
+          "label": "Azure tenant",
+          "type": "text",
+          "binding": "config",
+          "default": "common",
+          "visible_when": {
+            "field": "kind",
+            "one_of": [
+              "graph"
+            ]
+          },
+          "description": "\"common\" for personal or multi-tenant apps, or your organization tenant ID / domain."
+        },
+        {
+          "key": "auth_mode",
+          "label": "Authorization",
+          "type": "select",
+          "binding": "config",
+          "default": "browser",
+          "visible_when": {
+            "field": "kind",
+            "one_of": [
+              "graph"
+            ]
+          },
+          "options": [
+            {
+              "label": "Browser sign-in (inside the plugin)",
+              "value": "browser"
+            },
+            {
+              "label": "App-only (client credentials, background)",
+              "value": "app"
+            }
+          ],
+          "description": "Browser sign-in authorizes interactively inside the plugin workbench. App-only uses client credentials to access the mailbox in the background without any browser interaction."
+        },
+        {
+          "key": "client_secret",
+          "label": "Azure client secret",
+          "type": "password",
+          "binding": "secret",
+          "visible_when": {
+            "all_of": [
+              {
+                "field": "kind",
+                "one_of": [
+                  "graph"
+                ]
+              },
+              {
+                "field": "auth_mode",
+                "one_of": [
+                  "app"
+                ]
+              }
+            ]
+          },
+          "description": "Client secret from the Azure Portal app registration (app-only mode). Kept in the host secret store; the plugin holds it in memory only while connected."
+        },
+        {
+          "key": "user_id",
+          "label": "Mailbox user ID",
+          "type": "text",
+          "binding": "config",
+          "visible_when": {
+            "all_of": [
+              {
+                "field": "kind",
+                "one_of": [
+                  "graph"
+                ]
+              },
+              {
+                "field": "auth_mode",
+                "one_of": [
+                  "app"
+                ]
+              }
+            ]
+          },
+          "description": "Object ID or UPN of the mailbox this app permission grants access to (app-only mode). Leave empty to use the email address above."
+        },
+        {
+          "key": "host",
+          "label": "IMAP server",
+          "type": "text",
+          "binding": "host",
+          "required": true,
+          "visible_when": {
+            "field": "kind",
+            "one_of": [
+              "imap"
+            ]
+          }
+        },
+        {
+          "key": "port",
+          "label": "IMAP port",
+          "type": "number",
+          "binding": "port",
+          "default": 993,
+          "visible_when": {
+            "field": "kind",
+            "one_of": [
+              "imap"
+            ]
+          }
+        },
+        {
+          "key": "security",
+          "label": "IMAP encryption",
+          "type": "select",
+          "binding": "config",
+          "default": "tls",
+          "visible_when": {
+            "field": "kind",
+            "one_of": [
+              "imap"
+            ]
+          },
+          "options": [
+            {
+              "label": "TLS",
+              "value": "tls"
+            },
+            {
+              "label": "STARTTLS",
+              "value": "starttls"
+            },
+            {
+              "label": "None",
+              "value": "none"
+            }
+          ]
+        },
+        {
+          "key": "username",
+          "label": "Username",
+          "type": "text",
+          "binding": "username",
+          "required": true,
+          "visible_when": {
+            "field": "kind",
+            "one_of": [
+              "imap"
+            ]
+          }
+        },
+        {
+          "key": "password",
+          "label": "Password",
+          "type": "password",
+          "binding": "secret",
+          "required": true,
+          "visible_when": {
+            "field": "kind",
+            "one_of": [
+              "imap"
+            ]
+          },
+          "description": "Kept in the host secret store; the plugin holds it in memory only while connected."
+        },
+        {
+          "key": "smtp_host",
+          "label": "SMTP server",
+          "type": "text",
+          "binding": "config",
+          "required": true,
+          "visible_when": {
+            "field": "kind",
+            "one_of": [
+              "imap"
+            ]
+          }
+        },
+        {
+          "key": "smtp_port",
+          "label": "SMTP port",
+          "type": "number",
+          "binding": "config",
+          "default": 465,
+          "visible_when": {
+            "field": "kind",
+            "one_of": [
+              "imap"
+            ]
+          }
+        },
+        {
+          "key": "smtp_security",
+          "label": "SMTP encryption",
+          "type": "select",
+          "binding": "config",
+          "default": "tls",
+          "visible_when": {
+            "field": "kind",
+            "one_of": [
+              "imap"
+            ]
+          },
+          "options": [
+            {
+              "label": "TLS",
+              "value": "tls"
+            },
+            {
+              "label": "STARTTLS",
+              "value": "starttls"
+            },
+            {
+              "label": "None",
+              "value": "none"
+            }
+          ]
+        }
       ]
     }
   ],
   "localizations": {
     "zh-CN": {
-      "name": "DBX 邮件",
-      "description": "本地优先的多账户邮件工作台：IMAP 同步、会话归档、富文本撰写、附件与离线发件箱，邮件副本保存在本机。",
+      "name": "邮箱",
+      "description": "本地优先的多账户邮箱：IMAP/SMTP 与 Microsoft 365（Graph）、会话与分栏收件箱、稍后/提醒/定时发送与撤销、规则与服务端 Sieve、身份与签名、日历与联系人、AI 摘要/翻译（隐私默认关）、文件视图与 OpenPGP，附 20 个 MCP 工具。",
       "contributions": {
-        "com.mjj3610.mail.workbench": {
+        "io.dbx.mail.workbench": {
           "label": "邮件",
           "description": "本地优先的多账户邮件工作台：会话列表、阅读器、富文本撰写与离线发件箱。"
         },
-        "com.mjj3610.mail.mcp": {
+        "io.dbx.mail.mcp": {
           "description": "面向 AI 的邮件工具：在已保存账户上列出、阅读、标记、移动与发送邮件。"
         },
-        "com.mjj3610.mail.connection": {
+        "io.dbx.mail.workbench": {
+          "label": "邮箱",
+          "description": "本地优先的多账户邮箱：会话列表、阅读器、富文本撰写与离线发件箱。"
+        },
+        "io.dbx.mail.mcp": {
+          "description": "面向 AI 的邮件工具：在已保存账户上列出、阅读、标记、移动与发送邮件。"
+        },
+        "io.dbx.mail.connection": {
           "label": "邮件账户",
           "description": "在 DBX 连接管理器中创建 IMAP/SMTP 或 Microsoft 365（Graph）邮件账户；Graph 支持插件内浏览器授权，或纯后台接入（client_credentials + Client Secret + 用户 ID）。"
         }
       }
     },
     "en": {
-      "name": "DBX Mail",
+      "name": "Mail",
       "description": "A local-first mail workbench with IMAP sync, conversation view, rich composer, attachments and an offline outbox.",
       "contributions": {
-        "com.mjj3610.mail.workbench": {
+        "io.dbx.mail.workbench": {
           "label": "Mail",
           "description": "A local-first multi-account mailbox with conversation view, reader, rich composer and offline outbox."
         },
-        "com.mjj3610.mail.mcp": {
+        "io.dbx.mail.mcp": {
           "description": "AI-facing mail tools: list, read, flag, move and send messages over the plugin's own accounts."
         },
-        "com.mjj3610.mail.connection": {
+        "io.dbx.mail.connection": {
           "label": "Mail account",
           "description": "Create IMAP/SMTP or Microsoft 365 (Graph) mail accounts from the DBX connection manager; Graph supports in-plugin browser sign-in or app-only access (client credentials with client secret and mailbox user ID)."
         }
       }
     }
-  }
+  },
+  "source": "https://github.com/jinpy666/dbx-mail"
 }

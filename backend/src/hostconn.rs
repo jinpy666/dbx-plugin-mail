@@ -592,7 +592,7 @@ mod tests {
     /// 构造一份与宿主 `plugin_connection_params` 同形的生命周期参数
     fn lifecycle(connection_id: &str, overrides: Value) -> Value {
         let mut params = json!({
-            "provider": { "id": "com.mjj3610.mail.connection", "databaseType": "mail" },
+            "provider": { "id": "io.dbx.mail.connection", "databaseType": "mail" },
             "connection": {
                 "id": connection_id,
                 "name": "工作邮箱",

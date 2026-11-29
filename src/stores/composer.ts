@@ -17,6 +17,8 @@ export interface Composer {
   key: string
   mode: ComposeMode
   accountId: number
+  /** 撰写窗内选择的 From 身份地址；空串 = 账户默认 */
+  fromEmail: string
   to: string
   cc: string
   bcc: string
@@ -76,6 +78,7 @@ export const useComposer = create<ComposerStore>((set, get) => ({
       error: '',
       ...rest,
       mode,
+    fromEmail: rest.fromEmail ?? '',
     }
     set((state) => ({ items: [...state.items, composer] }))
     return key
@@ -156,6 +159,7 @@ export const useComposer = create<ComposerStore>((set, get) => ({
     }))
     try {
       const result = await api.sendMail({
+        fromEmail: composer.fromEmail || undefined,
         accountId: composer.accountId,
         to: splitAddresses(composer.to),
         cc: splitAddresses(composer.cc),
