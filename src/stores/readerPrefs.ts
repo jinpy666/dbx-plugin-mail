@@ -5,7 +5,7 @@
  * 不走后端 settings：这是设备级显示偏好，换设备不必同步。
  */
 import { create } from 'zustand'
-import { createPluginKvStore } from '../../../shared/frontend/pluginStorage'
+import { createPluginKvStore } from '../../shared/frontend/pluginStorage'
 
 const STORAGE_KEY = 'dbx-mail:reader'
 

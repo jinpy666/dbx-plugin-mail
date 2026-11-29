@@ -3,7 +3,7 @@
   "manifest_version": 1,
   "id": "io.dbx.mail",
   "name": "邮箱",
-  "version": "0.1.8",
+  "version": "0.1.9",
   "publisher": "jinpy",
   "description": "Local-first mail workbench for DBX: multi-account IMAP/SMTP and Microsoft 365 (Graph), threaded conversations with split inbox tabs and full select / mark-all-read, snooze, reply reminders and scheduled send with undo, mail rules and server-side Sieve, sender identities and signatures, calendar (CalDAV/Google/Microsoft) with invitations, contacts (CardDAV/Google), AI summary and translate behind a privacy gate, files view with link services, OpenPGP via a GnuPG bridge, and 20 MCP tools for AI automation.",
   "icon": "assets/plugin.svg",

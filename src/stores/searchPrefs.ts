@@ -6,7 +6,7 @@
  * 只存 UI 状态，不进后端 settings。
  */
 import { create } from 'zustand'
-import { createPluginKvStore } from '../../../shared/frontend/pluginStorage'
+import { createPluginKvStore } from '../../shared/frontend/pluginStorage'
 import type { Scope } from './mail'
 
 export type ListSortOrder = 'newest' | 'oldest'

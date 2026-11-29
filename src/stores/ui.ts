@@ -14,7 +14,7 @@ import {
   normalizeTextSize,
 } from '../lib/appearance'
 import type { CustomThemeSetting, InterfaceTextSize, ThemePreset } from '../lib/rpc'
-import { createPluginKvStore } from '../../../shared/frontend/pluginStorage'
+import { createPluginKvStore } from '../../shared/frontend/pluginStorage'
 
 export type DialogName = 'settings' | 'wizard' | 'shortcuts' | null
 export type SettingsTab = 'general' | 'appearance' | 'accounts' | 'rules' | 'sync' | 'calendar' | 'ai' | 'agent' | 'about'
