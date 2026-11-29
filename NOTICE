@@ -24,4 +24,4 @@ AGPL-3.0 第 13 条（远程网络交互）：通过计算机网络使用本插�
 获得本插件对应的完整源代码。分发方必须在其发布页提供该源代码的获取方式；
 插件内「关于」页也应保留同一入口。
 
-源代码：https://github.com/jinpy666/dbx-mail
+源代码：https://github.com/jinpy666/dbx-plugin-mail

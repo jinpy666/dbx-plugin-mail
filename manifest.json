@@ -7,7 +7,7 @@
   "publisher": "jinpy",
   "description": "Local-first mail workbench for DBX: multi-account IMAP/SMTP and Microsoft 365 (Graph), threaded conversations with split inbox tabs and full select / mark-all-read, snooze, reply reminders and scheduled send with undo, mail rules and server-side Sieve, sender identities and signatures, calendar (CalDAV/Google/Microsoft) with invitations, contacts (CardDAV/Google), AI summary and translate behind a privacy gate, files view with link services, OpenPGP via a GnuPG bridge, and 20 MCP tools for AI automation.",
   "icon": "assets/plugin.svg",
-  "homepage": "https://github.com/jinpy666/dbx-mail",
+  "homepage": "https://github.com/jinpy666/dbx-plugin-mail",
   "engines": {
     "dbx": ">=0.6.59",
     "host_api": ">=1.0.0"
@@ -460,5 +460,5 @@
       }
     }
   },
-  "source": "https://github.com/jinpy666/dbx-mail"
+  "source": "https://github.com/jinpy666/dbx-plugin-mail"
 }

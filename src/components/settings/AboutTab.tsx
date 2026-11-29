@@ -54,7 +54,7 @@ export function AboutTab() {
           <span className="license-tag">{t(locale, 'settings.licenseName')}</span>
           <a
             className="btn btn-sm"
-            href="https://github.com/jinpy666/dbx-mail"
+            href="https://github.com/jinpy666/dbx-plugin-mail"
             target="_blank"
             rel="noreferrer noopener"
           >

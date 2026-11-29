@@ -12,7 +12,7 @@
 
 ## 0. 安装
 
-从 [Releases](https://github.com/jinpy666/dbx-mail/releases) 下载对应平台的
+从 [Releases](https://github.com/jinpy666/dbx-plugin-mail/releases) 下载对应平台的
 `io.dbx.mail-<版本>-<平台>.dbxp`（`windows-x64` / `linux-x64` / `linux-arm64` / `darwin-x64` / `darwin-arm64`，
 由 CI 在各自原生 runner 上构建），或在 DBX 的插件商店里搜索「邮件 / DBX Mail」。
 当前版本 **0.1.5**（五平台未签名包）。
@@ -337,3 +337,11 @@ node scripts/davmail-login.mjs --stop
   固定 commit 与补丁清单见 `vendor/flectar/UPSTREAM.md`；商标与背书声明见 `NOTICE`。
 - 版权归属：Copyright (C) 2026 jinpy.he，见 `NOTICE`。
 - 第三方组件、许可证全文与传递依赖中的非 MIT/Apache 组件见 `THIRD-PARTY-NOTICES.md` 与 `licenses/`。
+
+## 8. 致谢
+
+- 感谢 [Flectar Mail](https://github.com/flectar/mail)（AGPL-3.0-only）：本插件的邮件引擎
+  `flectar-mail-core` 与 `jmap-client` vendored 自其上游（固定 commit 与补丁见
+  `vendor/flectar/UPSTREAM.md`），协议设计、交互与能力对标均以其为参照——没有这个
+  优秀的开源项目就没有本插件。
+- 感谢 [DBX](https://github.com/t8y2/dbx) 宿主与插件 SDK。
