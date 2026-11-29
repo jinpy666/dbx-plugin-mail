@@ -109,7 +109,10 @@ mkdir -p "$VENDOR_DIR/crates"
 cp -R "$src/crates/flectar-mail-core" "$VENDOR_DIR/crates/"
 cp -R "$src/crates/jmap-client" "$VENDOR_DIR/crates/"
 cp "$src/LICENSE" "$VENDOR_DIR/LICENSE"
+cp "$src/LICENSING.md" "$VENDOR_DIR/LICENSING.md"
 cp "$src/THIRD_PARTY_NOTICES.md" "$VENDOR_DIR/THIRD_PARTY_NOTICES.md"
+# 许可证保留（AGPL 通知完整性）：jmap-client 为 Apache-2.0 OR MIT 双许可，
+# crate 级 LICENSE-APACHE/LICENSE-MIT 随 cp -R 一并保留；本项目按 Apache-2.0 使用。
 
 # 迁移补丁（唯一一处源码改动）：把 `resume_account` 从 pub(crate) 提升为
 # public。旧库账户导入后需要「凭据已恢复」入口清 needs_reauth 并启动同步，

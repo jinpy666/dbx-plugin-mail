@@ -1,6 +1,13 @@
-# DBX 邮件（dbx-mail）
+# 邮箱（Mail · io.dbx.mail）
 
 本地优先的多账户邮件工作台，作为 **DBX 插件**运行。
+
+> **许可与来源**：本项目以 **AGPL-3.0-only** 发布；邮件引擎 `flectar-mail-core`
+> 与 `jmap-client` vendored 自 [flectar/mail](https://github.com/flectar/mail)
+> （AGPL-3.0；jmap-client 为 Apache-2.0 OR MIT 双许可，按 Apache-2.0 使用），
+> 固定 commit 与补丁见 [`vendor/flectar/UPSTREAM.md`](vendor/flectar/UPSTREAM.md)。
+> 本项目与 Flectar 无隶属或背书关系；详见 [NOTICE](NOTICE) 与
+> [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)。
 邮件副本、正文、附件与草稿都缓存在本机 SQLite 与数据目录里，**离线也能读、能写、能排队发送**；
 所有文件系统操作（附件落盘、`.eml` 导入导出、目录浏览、原始邮件缓存）都由 Rust Sidecar 完成，
 插件页面本身没有文件系统与网络权限。
