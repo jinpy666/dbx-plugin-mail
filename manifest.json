@@ -5,7 +5,7 @@
   "name": "邮箱",
   "version": "0.1.10",
   "publisher": "jinpy",
-  "description": "Local-first mail workbench for DBX: multi-account IMAP/SMTP and Microsoft 365 (Graph), threaded conversations with split inbox tabs and full select / mark-all-read, snooze, reply reminders and scheduled send with undo, mail rules and server-side Sieve, sender identities and signatures, calendar (CalDAV/Google/Microsoft) with invitations, contacts (CardDAV/Google), AI summary and translate behind a privacy gate, files view with link services, OpenPGP via a GnuPG bridge, and 20 MCP tools for AI automation.",
+  "description": "One local-first mail workbench for DBX: IMAP/SMTP, Microsoft 365 (Graph), JMAP, POP3 and local mail; a split inbox with bulk actions and importance badges; snooze, reminders and scheduled send with undo; rules and server-side Sieve; identities, signatures and OpenPGP; calendar and contacts with invitations and sync; AI summary and translate behind a privacy gate; a files view; and 20 permission-gated MCP tools for AI automation. Mail copies stay on your machine — offline reading and sending included.",
   "icon": "assets/plugin.svg",
   "homepage": "https://github.com/jinpy666/dbx-plugin-mail",
   "engines": {
@@ -420,15 +420,8 @@
   "localizations": {
     "zh-CN": {
       "name": "邮箱",
-      "description": "本地优先的多账户邮箱：IMAP/SMTP 与 Microsoft 365（Graph）、会话与分栏收件箱、稍后/提醒/定时发送与撤销、规则与服务端 Sieve、身份与签名、日历与联系人、AI 摘要/翻译（隐私默认关）、文件视图与 OpenPGP，附 20 个 MCP 工具。",
+      "description": "本地优先的多账户邮箱：IMAP/SMTP、Microsoft 365（Graph）、JMAP、POP3 与本地邮件一站式收发；分栏收件箱（重点/其他）、重要度徽标、批量标记与移动；稍后/提醒/定时发送与一键撤销；规则与服务端 Sieve；身份、签名与 OpenPGP；日历与联系人同步、邀请卡直答；AI 摘要/翻译（隐私默认关）；20 个 MCP 工具逐工具授权。邮件副本全部保存在本机，离线可读可写。",
       "contributions": {
-        "io.dbx.mail.workbench": {
-          "label": "邮件",
-          "description": "本地优先的多账户邮件工作台：会话列表、阅读器、富文本撰写与离线发件箱。"
-        },
-        "io.dbx.mail.mcp": {
-          "description": "面向 AI 的邮件工具：在已保存账户上列出、阅读、标记、移动与发送邮件。"
-        },
         "io.dbx.mail.workbench": {
           "label": "邮箱",
           "description": "本地优先的多账户邮箱：会话列表、阅读器、富文本撰写与离线发件箱。"

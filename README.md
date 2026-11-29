@@ -12,6 +12,10 @@
 所有文件系统操作（附件落盘、`.eml` 导入导出、目录浏览、原始邮件缓存）都由 Rust Sidecar 完成，
 插件页面本身没有文件系统与网络权限。
 
+![邮箱总览](docs/media/01-inbox-overview.png)
+
+**更多截图与功能说明**见[产品宣传页](docs/MEDIA.zh-CN.md)。
+
 界面与信息架构对齐开源邮件客户端 [flectar/mail](https://github.com/flectar/mail)：
 语义色板、字体层级、布局度量（侧栏 230 / 列表 390 / 工具栏 64）、顶栏标签、
 列表行与阅读器卡片都按其 `ui/design-system.slint` 的契约实现；邮件引擎直接使用

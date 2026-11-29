@@ -3,6 +3,8 @@
 [![Latest release](https://img.shields.io/github/v/release/jinpy666/dbx-plugin-mail?display_name=tag)](https://github.com/jinpy666/dbx-plugin-mail/releases)
 [![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0--only-blue.svg)](LICENSE)
 
+![Mail overview](docs/media/01-inbox-overview.png)
+
 A local-first, multi-account mail workbench for **DBX**, published as the plugin **邮箱 (io.dbx.mail)**:
 IMAP/SMTP, Microsoft 365 (Graph), JMAP, POP3 and local-mail accounts; threaded conversations with a split
 inbox (Important/Other), importance badges, bulk select and mark-all-read; snooze, reply reminders and
