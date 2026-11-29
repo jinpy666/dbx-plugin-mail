@@ -1,20 +1,9 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
-  <defs>
-    <linearGradient id="paper" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#ffffff"/>
-      <stop offset="1" stop-color="#ececef"/>
-    </linearGradient>
-  </defs>
-  <rect x="4" y="4" width="120" height="120" rx="27" fill="#242428"/>
-  <!-- 信封 -->
-  <rect x="20" y="38" width="88" height="58" rx="9" fill="url(#paper)"/>
-  <!-- 信封折角：企鹅头巾的 V 形 -->
-  <path d="M20 47.5 64 79l44-31.5V56L64 88 20 56Z" fill="#e8660c"/>
-  <!-- 企鹅脸 -->
-  <ellipse cx="64" cy="58" rx="17" ry="15" fill="#242428"/>
-  <ellipse cx="57" cy="59" rx="6.5" ry="8" fill="#f7f7f8"/>
-  <ellipse cx="71" cy="59" rx="6.5" ry="8" fill="#f7f7f8"/>
-  <circle cx="58" cy="57" r="2.4" fill="#242428"/>
-  <circle cx="70" cy="57" r="2.4" fill="#242428"/>
-  <path d="M64 62.5 70.5 67 64 71.5 57.5 67Z" fill="#e8660c"/>
+<!-- Original DBX Mail (邮箱) workbench icon. Licensed under the repository AGPL-3.0 license. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Mail">
+  <!-- 信封盖：浅蓝，V 形折线留缝 -->
+  <path d="M4 21a5 5 0 0 1 5-5h46a5 5 0 0 1 5 5v4.6L32 43.5 4 25.6z" fill="#60a5fa"/>
+  <!-- 信封主体：深蓝 -->
+  <path d="M4 30.2 32 48l28-17.8V47a5 5 0 0 1-5 5H9a5 5 0 0 1-5-5z" fill="#2563eb"/>
+  <!-- 折线高光：与家族图标同一扁平双色语言 -->
+  <path d="M9.5 20.5 32 35.8 54.5 20.5" fill="none" stroke="#ffffff" stroke-width="4.6" stroke-linecap="round" stroke-linejoin="round"/>
 </svg>
