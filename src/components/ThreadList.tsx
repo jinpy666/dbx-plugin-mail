@@ -453,16 +453,24 @@ export function ThreadList() {
         )}
         <div className="list-title-wrap">
           <h1 className="list-title">{title}</h1>
-          <div className="list-meta">
+          <div
+            className="list-meta"
+            title={
+              isDrafts || isOutbox
+                ? undefined
+                : `${t(locale, 'list.threadCount', { count: orderedThreads.length })}${unreadBadge > 0 && mail.scope.kind !== 'starred' ? ` · ${t(locale, 'list.unreadCount', { count: unreadBadge })}` : ''}`
+            }
+          >
             {isDrafts ? (
               <span>{t(locale, 'misc.of', { count: mail.drafts.length })}</span>
             ) : isOutbox ? (
               <span>{t(locale, 'misc.of', { count: mail.outboxItems.length })}</span>
             ) : (
               <>
-                <span>{t(locale, 'misc.of', { count: orderedThreads.length })}</span>
+                {/* UX-9：主数字是会话数、未读是消息数——口径分开说清 */}
+                <span>{t(locale, 'list.threadCount', { count: orderedThreads.length })}</span>
                 {unreadBadge > 0 && mail.scope.kind !== 'starred' && (
-                  <span>· {t(locale, 'list.unreadCount', { count: unreadBadge })}</span>
+                  <span className="list-meta-unread">· {t(locale, 'list.unreadCount', { count: unreadBadge })}</span>
                 )}
               </>
             )}
@@ -1160,6 +1168,11 @@ function OutboxList() {
         return t(locale, 'outbox.failed')
       case 'canceled':
         return t(locale, 'outbox.canceled')
+      // W9-K7：引擎透传的等待/重试状态（上游 paused/retrying）
+      case 'paused':
+        return t(locale, 'outbox.paused')
+      case 'retrying':
+        return t(locale, 'outbox.retrying')
       default:
         return t(locale, 'outbox.queued')
     }

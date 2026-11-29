@@ -1,11 +1,15 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { CheckCircle2, ChevronDown, ExternalLink, Loader2, Mailbox as MailboxIcon, Plus, Search, Server, X } from 'lucide-react'
+import { CheckCircle2, ChevronDown, ExternalLink, Info, Loader2, Mailbox as MailboxIcon, Plus, Search, Server, X } from 'lucide-react'
 import { toast } from 'sonner'
 import { t } from '../lib/i18n'
+import { openExternalLink } from '../lib/workbench'
+import { errorHint } from '../lib/errorHint'
+import { zhAcct, type AcctKey } from '../lib/i18n/acct'
 import * as api from '../lib/rpc'
 import type { ProviderPreset } from '../lib/rpc'
 import { useMail } from '../stores/mail'
 import { useUI } from '../stores/ui'
+import { InlineResultBar } from './settings/shared'
 
 interface FormState {
   email: string
@@ -20,6 +24,14 @@ interface FormState {
   smtpHost: string
   smtpPort: number
   smtpSecurity: string
+  /** 收信登录：automatic / plain / login */
+  incomingLogin: string
+  /** 发信登录：automatic / plain / login / none */
+  smtpLogin: string
+  smtpUsername: string
+  smtpPassword: string
+  trustedCertPem: string
+  receiveOnly: boolean
   jmapUrl: string
   jmapUsername: string
   signature: string
@@ -40,6 +52,12 @@ const EMPTY: FormState = {
   smtpHost: '',
   smtpPort: 465,
   smtpSecurity: 'tls',
+  incomingLogin: 'automatic',
+  smtpLogin: 'automatic',
+  smtpUsername: '',
+  smtpPassword: '',
+  trustedCertPem: '',
+  receiveOnly: false,
   jmapUrl: '',
   jmapUsername: '',
   signature: '',
@@ -50,14 +68,23 @@ const EMPTY: FormState = {
 /**
  * W5-B：按邮箱域名猜的 JMAP 会话地址形状。命中说明当前值是自动预填的
  * （而非用户手改），换域名时允许覆盖；用户自定义值永不覆盖。
+ * F9：预设官方端点同样算「自动预填」，否则从 Fastmail 换域名后
+ * api.fastmail.com/jmap 会被当成手改值残留。
  */
 const JMAP_URL_GUESS_RE = /^https:\/\/jmap\.[^/]+\/\.well-known\/jmap$/
+
+const isJmapGuessUrl = (url: string, presets: ProviderPreset[]): boolean =>
+  JMAP_URL_GUESS_RE.test(url) ||
+  presets.some((preset) => preset.jmapUrl !== undefined && preset.jmapUrl === url)
 
 /** W4-D：账户类型五选（IMAP/JMAP/Graph/POP3/本地邮件）。 */
 type ProviderChoice = 'imap' | 'jmap' | 'graph' | 'pop3' | 'local'
 type AuthPhase = 'idle' | 'auth' | 'done' | 'failed'
 
 const TYPE_CHOICES: ProviderChoice[] = ['imap', 'jmap', 'graph', 'pop3', 'local']
+
+/** W6+：常用服务商快捷条（chips）展示的预设 key（msgraph 展示为 Outlook / M365）。 */
+const CHIP_KEYS = ['gmail', 'msgraph', 'qq', '163', 'icloud', 'yahoo'] as const
 
 export function AccountWizard() {
   const locale = useUI((state) => state.locale)
@@ -75,6 +102,9 @@ export function AccountWizard() {
   const [error, setError] = useState('')
   const [authPhase, setAuthPhase] = useState<AuthPhase>('idle')
   const [authUrl, setAuthUrl] = useState('')
+  const emailRef = useRef<HTMLInputElement>(null)
+  /** 用户手改过服务器字段（host/port/security）：预设不再静默覆盖；换域名 / 快捷条 / 一键填入时重置 */
+  const [serversDirty, setServersDirty] = useState(false)
   const authStateRef = useRef('')
   const cancelledRef = useRef(false)
 
@@ -102,33 +132,158 @@ export function AccountWizard() {
   const isLocal = providerChoice === 'local'
   const isPop3 = providerChoice === 'pop3'
   const isJmap = providerChoice === 'jmap'
+  /** F13：POP3 模式且命中预设没有 POP3 服务器 → 识别卡「一键填入」禁用并改标签 */
+  const presetNoPop3 = isPop3 && matched != null && matched.provider !== 'graph' && !matched.pop3Host
 
+  /** W6+：快捷条预设（按 CHIP_KEYS 顺序，缺失的忽略）。 */
+  const chipPresets = useMemo(
+    () =>
+      CHIP_KEYS.map((key) => presets.find((preset) => preset.key === key)).filter(
+        (preset): preset is ProviderPreset => Boolean(preset),
+      ),
+    [presets],
+  )
+
+  /** UX-9：当前选中的快捷条 chip——收信服务器与某预设一致（或处于 Graph 模式）即高亮。 */
+  const activeChipKey = useMemo(() => {
+    if (isGraph) return 'msgraph'
+    const incoming = isPop3 ? form.pop3Host : form.imapHost
+    if (!incoming) return ''
+    return chipPresets.find((preset) => preset.provider !== 'graph' && preset.imapHost === incoming)?.key ?? ''
+  }, [chipPresets, isGraph, isPop3, form.imapHost, form.pop3Host])
+
+  /** W6+：IMAP/POP3 + 有邮箱 + 无匹配预设 + 服务器字段全空 → 引导自动发现。 */
+  const showNoMatchHint =
+    (providerChoice === 'imap' || providerChoice === 'pop3') &&
+    form.email.trim() !== '' &&
+    !matched &&
+    !form.imapHost &&
+    !form.pop3Host &&
+    !form.smtpHost
+
+  /** 换邮箱域名即视为重新识别：重置手改标记，允许预设再次静默回填。 */
   useEffect(() => {
-    if (!matched || providerChoice !== 'imap' || matched.provider === 'graph') return
-    setForm((state) => ({
-      ...state,
-      imapHost: matched.imapHost,
-      imapPort: matched.imapPort,
-      imapSecurity: matched.imapSecurity,
+    setServersDirty(false)
+  }, [domain])
+
+  /** 域名识别静默回填：按当前类型填入预设服务器；用户手改过（serversDirty）不覆盖。 */
+  useEffect(() => {
+    if (!matched || isLocal || isGraph || isJmap || serversDirty) return
+    if (matched.provider === 'graph') return
+    const smtp = {
       smtpHost: matched.smtpHost,
       smtpPort: matched.smtpPort,
       smtpSecurity: matched.smtpSecurity,
-    }))
-  }, [matched, providerChoice])
+    }
+    if (isPop3) {
+      setForm((state) => ({
+        ...state,
+        ...(matched.pop3Host
+          ? {
+              pop3Host: matched.pop3Host,
+              pop3Port: matched.pop3Port || 995,
+              pop3Security: matched.pop3Security || 'tls',
+              ...smtp,
+            }
+          : smtp),
+      }))
+    } else {
+      setForm((state) => ({
+        ...state,
+        imapHost: matched.imapHost,
+        imapPort: matched.imapPort,
+        imapSecurity: matched.imapSecurity,
+        ...smtp,
+      }))
+    }
+  }, [matched, isPop3, isGraph, isJmap, isLocal, serversDirty])
 
-  /** W5-B：JMAP 建号。按邮箱域名预填 well-known 会话地址与用户名（手改值不覆盖）。 */
+  /** W5-B：JMAP 建号。按邮箱域名预填会话地址与用户名（手改值不覆盖）。
+   *  F9：预设带官方端点时优先用之（如 Fastmail 用 api.fastmail.com/jmap，
+   *  而不是拼一个不存在的 jmap.<域名> well-known 地址）。 */
   useEffect(() => {
     if (providerChoice !== 'jmap' || !domain.includes('.')) return
-    const guess = `https://jmap.${domain}/.well-known/jmap`
+    const guess = matched?.jmapUrl ?? `https://jmap.${domain}/.well-known/jmap`
     setForm((state) => ({
       ...state,
-      jmapUrl: !state.jmapUrl || JMAP_URL_GUESS_RE.test(state.jmapUrl) ? guess : state.jmapUrl,
+      jmapUrl: !state.jmapUrl || isJmapGuessUrl(state.jmapUrl, presets) ? guess : state.jmapUrl,
       jmapUsername:
         !state.jmapUsername || state.jmapUsername === state.email ? state.email : state.jmapUsername,
     }))
-  }, [providerChoice, domain])
+  }, [providerChoice, domain, matched, presets])
 
   const update = (patch: Partial<FormState>) => setForm((state) => ({ ...state, ...patch }))
+
+  /** 预设指引文案：i18n 有该预设译文时用译文，否则回退后端提示（zh）。 */
+  const presetHintText = (preset: ProviderPreset): string => {
+    const hintKey = `acct.presetHint.${preset.key}`
+    return hintKey in zhAcct ? t(locale, hintKey as AcctKey) : preset.hint
+  }
+
+  /** F8：预设名称文案。后端 label 是硬编码中文，i18n 有 acct.presetLabel.<key> 时用译文。 */
+  const presetLabelText = (preset: ProviderPreset): string => {
+    const labelKey = `acct.presetLabel.${preset.key}`
+    return labelKey in zhAcct ? t(locale, labelKey as AcctKey) : preset.label
+  }
+
+  /** 按当前类型生成预设服务器组补丁（POP3 预设缺 pop3 时只回填 SMTP）。 */
+  const presetServerPatch = (preset: ProviderPreset): Partial<FormState> => {
+    const smtp = { smtpHost: preset.smtpHost, smtpPort: preset.smtpPort, smtpSecurity: preset.smtpSecurity }
+    if (providerChoice === 'pop3') {
+      return preset.pop3Host
+        ? {
+            pop3Host: preset.pop3Host,
+            pop3Port: preset.pop3Port || 995,
+            pop3Security: preset.pop3Security || 'tls',
+            ...smtp,
+          }
+        : smtp
+    }
+    return {
+      imapHost: preset.imapHost,
+      imapPort: preset.imapPort,
+      imapSecurity: preset.imapSecurity,
+      ...smtp,
+    }
+  }
+
+  /** W6+ 快捷条点击：Graph 预设切 Graph；其余切 IMAP（POP3 保持），回填服务器并聚焦邮箱。 */
+  const pickChip = (preset: ProviderPreset) => {
+    setAuthPhase('idle')
+    setError('')
+    if (preset.provider === 'graph') {
+      setProviderChoice('graph')
+      // F4：芯片点击是显式填充——标记手改，避免自动回填 effect 再用域名匹配
+      // 的旧预设覆盖芯片值（如 gmail 域名点 163 芯片会被 gmail 预设改回去）。
+      setServersDirty(true)
+      emailRef.current?.focus()
+      return
+    }
+    setProviderChoice(providerChoice === 'pop3' ? 'pop3' : 'imap')
+    update(presetServerPatch(preset))
+    setServersDirty(true)
+    emailRef.current?.focus()
+  }
+
+  /** W6+ 识别卡「一键填入」：按当前类型回填；Graph 预设改为切换授权；JMAP 回填预置端点。
+   *  F4：显式填充后标记手改，自动回填 effect 让位（域名匹配预设不得覆盖刚填入的值）。 */
+  const applyPreset = (preset: ProviderPreset) => {
+    setAuthPhase('idle')
+    setError('')
+    if (preset.provider === 'graph') {
+      setProviderChoice('graph')
+      setServersDirty(true)
+      return
+    }
+    if (providerChoice === 'jmap') {
+      if (!preset.jmapUrl) return
+      update({ jmapUrl: preset.jmapUrl })
+      setServersDirty(true)
+      return
+    }
+    update(presetServerPatch(preset))
+    setServersDirty(true)
+  }
 
   const basePayload = () => ({
     email: form.email.trim(),
@@ -138,15 +293,27 @@ export function AccountWizard() {
     verify: false,
   })
 
+  /** 对齐上游的连接高级项：登录方式/专用 SMTP 凭据/自签证书/仅收信。
+   *  密码与证书只在填写时发送，避免空串误清后端已存值。 */
+  const connectionFields = () => ({
+    incomingLogin: form.incomingLogin,
+    smtpLogin: form.smtpLogin,
+    smtpUsername: form.smtpUsername.trim(),
+    receiveOnly: form.receiveOnly,
+    ...(form.smtpPassword ? { smtpPassword: form.smtpPassword } : {}),
+    ...(form.trustedCertPem.trim() ? { trustedCertificatePem: form.trustedCertPem.trim() } : {}),
+  })
+
   const imapPayload = () => ({
     ...basePayload(),
     password: form.password,
     imapHost: form.imapHost.trim(),
     imapPort: form.imapPort,
     imapSecurity: form.imapSecurity,
-    smtpHost: form.smtpHost.trim(),
-    smtpPort: form.smtpPort,
+    smtpHost: form.receiveOnly ? '' : form.smtpHost.trim(),
+    smtpPort: form.receiveOnly ? 0 : form.smtpPort,
     smtpSecurity: form.smtpSecurity,
+    ...connectionFields(),
   })
 
   const pop3Payload = () => ({
@@ -155,9 +322,10 @@ export function AccountWizard() {
     pop3Host: form.pop3Host.trim(),
     pop3Port: form.pop3Port,
     pop3Security: form.pop3Security,
-    smtpHost: form.smtpHost.trim(),
-    smtpPort: form.smtpPort,
+    smtpHost: form.receiveOnly ? '' : form.smtpHost.trim(),
+    smtpPort: form.receiveOnly ? 0 : form.smtpPort,
     smtpSecurity: form.smtpSecurity,
+    ...connectionFields(),
   })
 
   /** W5-B：JMAP 建号载荷。用户名留空时回退邮箱地址（与后端语义一致）。 */
@@ -211,9 +379,13 @@ export function AccountWizard() {
           smtpSecurity: outgoing.security,
         })
       }
+      // F4：发现结果也是显式填充——标记手改，IMAP↔POP3 类型切换时不得用
+      // 域名匹配预设把发现结果覆盖回去（换域名时 [domain] effect 会重新武装）。
+      setServersDirty(true)
       toast.success(t(locale, 'acct.autodiscoverOk'))
     } catch (cause) {
-      toast.error(cause instanceof Error ? cause.message : String(cause))
+      // UX-2：自动发现失败走内联结果条（toast 会被滚动区吞掉）
+      setError(cause instanceof Error ? cause.message : String(cause))
     } finally {
       setDiscovering(false)
     }
@@ -270,7 +442,8 @@ export function AccountWizard() {
       const begin = await api.oauthBegin(form.tenantId.trim() || 'common', form.clientId.trim())
       authStateRef.current = begin.state
       setAuthUrl(begin.authorizeUrl)
-      window.open(begin.authorizeUrl, '_blank', 'noopener')
+      // W7：宿主 openUrl（白名单放行 OAuth 域）→ 弹窗 → 复制，逐级降级
+      void openExternalLink(begin.authorizeUrl)
       // 轮询授权结果（最长 5 分钟，与 sidecar 回调超时一致）
       const deadline = Date.now() + 5 * 60 * 1000
       let status = await api.oauthStatus(begin.state)
@@ -408,6 +581,11 @@ export function AccountWizard() {
     return t(locale, 'acct.localMail')
   }
 
+  // UX-3：连接类错误映射成可行动文案；原始细节（含重复 URL）进「详情」折叠
+  const hint = useMemo(() => (error ? errorHint(error) : null), [error])
+  const errorText = hint?.key ? t(locale, hint.key) : (error ?? '')
+  const errorDetail = hint?.key ? (hint.detail ?? undefined) : undefined
+
   return (
     <div className="overlay" style={{ zIndex: 45 }}>
       <div className="dialog md">
@@ -451,12 +629,30 @@ export function AccountWizard() {
             </span>
           </div>
 
+          {chipPresets.length > 0 && (
+            <div className="field-row" data-test="wizard-chips" style={{ flexWrap: 'wrap', gap: 6, marginBottom: 12 }}>
+              {chipPresets.map((preset) => (
+                <button
+                  key={preset.key}
+                  type="button"
+                  className={`btn btn-sm ${activeChipKey === preset.key ? 'btn-primary' : ''}`}
+                  data-test={`wizard-chip-${preset.key}`}
+                  aria-pressed={activeChipKey === preset.key}
+                  onClick={() => pickChip(preset)}
+                >
+                  {preset.key === 'msgraph' ? t(locale, 'acct.chipMsgraph') : presetLabelText(preset)}
+                </button>
+              ))}
+            </div>
+          )}
+
           {!isLocal && (
             <div className="field">
               <span className="field-label">{t(locale, 'wizard.email')}</span>
               <div className="field-row">
                 <input
                   className="input"
+                  ref={emailRef}
                   autoFocus
                   value={form.email}
                   placeholder="name@example.com"
@@ -468,7 +664,7 @@ export function AccountWizard() {
                 {(providerChoice === 'imap' || providerChoice === 'pop3') && (
                   <button
                     type="button"
-                    className="btn btn-sm"
+                    className={showNoMatchHint ? 'btn btn-sm btn-primary' : 'btn btn-sm'}
                     data-test="wizard-autodiscover"
                     disabled={discovering || !form.email.includes('@')}
                     title={t(locale, 'acct.autodiscover')}
@@ -479,6 +675,16 @@ export function AccountWizard() {
                   </button>
                 )}
               </div>
+              {showNoMatchHint && (
+                <span
+                  className="hint"
+                  data-test="wizard-nomatch-hint"
+                  style={{ display: 'flex', gap: 6, alignItems: 'flex-start' }}
+                >
+                  <Info size={13} style={{ marginTop: 1, flex: 'none' }} />
+                  <span>{t(locale, 'acct.noMatchHint')}</span>
+                </span>
+              )}
             </div>
           )}
 
@@ -562,7 +768,7 @@ export function AccountWizard() {
                     <button className="btn btn-ghost btn-sm" onClick={() => void copyAuthUrl()}>
                       {t(locale, 'action.copyLink')}
                     </button>
-                    <button className="btn btn-ghost btn-sm" onClick={() => window.open(authUrl, '_blank', 'noopener')}>
+                    <button className="btn btn-ghost btn-sm" onClick={() => void openExternalLink(authUrl)}>
                       <ExternalLink size={13} />
                       {t(locale, 'action.openLink')}
                     </button>
@@ -590,19 +796,68 @@ export function AccountWizard() {
               <span>{t(locale, 'acct.localMailDesc')}</span>
             </div>
           ) : (
-            <div className="field">
-              <span className="field-label">{t(locale, 'wizard.password')}</span>
-              <input
-                className="input"
-                type="password"
-                value={form.password}
-                onChange={(event) => update({ password: event.target.value })}
-                onKeyDown={(event) => {
-                  if (event.key === 'Enter') void submit()
-                }}
-              />
-              <span className="hint">{t(locale, 'wizard.passwordHint')}</span>
-            </div>
+            <>
+              {matched && (
+                <div
+                  data-test="wizard-preset-card"
+                  style={{
+                    display: 'flex',
+                    gap: 8,
+                    padding: '9px 11px',
+                    borderRadius: 10,
+                    background: 'var(--accent-tint)',
+                    color: 'var(--accent)',
+                    fontSize: 12.5,
+                    marginBottom: 12,
+                    lineHeight: 1.55,
+                  }}
+                >
+                  <CheckCircle2 size={14} style={{ marginTop: 1, flex: 'none' }} />
+                  <div style={{ flex: 1, minWidth: 0 }}>
+                    <b data-test="wizard-preset-label">「{presetLabelText(matched)}」</b>
+                    <div>{presetHintText(matched)}</div>
+                    {(matched.provider === 'graph' || !isJmap || matched.jmapUrl) && (
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-primary"
+                        data-test="wizard-preset-fill"
+                        style={{ marginTop: 6 }}
+                        /* F13：POP3 模式且该服务商无 POP3 时禁用——只填 SMTP 会误导 */
+                        disabled={presetNoPop3}
+                        onClick={() => applyPreset(matched)}
+                      >
+                        {matched.provider === 'graph'
+                          ? t(locale, 'acct.presetToGraph')
+                          : presetNoPop3
+                            ? t(locale, 'acct.presetNoPop3')
+                            : t(locale, 'acct.presetFill')}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+              <div className="field">
+                <span className="field-label">{t(locale, 'wizard.password')}</span>
+                <input
+                  className="input"
+                  type="password"
+                  value={form.password}
+                  onChange={(event) => update({ password: event.target.value })}
+                  onKeyDown={(event) => {
+                    if (event.key === 'Enter') void submit()
+                  }}
+                />
+                <span className="hint">{t(locale, 'wizard.passwordHint')}</span>
+                <span
+                  className="hint"
+                  data-test="wizard-password-hint"
+                  style={{ display: 'flex', gap: 6, alignItems: 'flex-start' }}
+                >
+                  <Info size={13} style={{ marginTop: 1, flex: 'none' }} />
+                  <span>{matched ? presetHintText(matched) : t(locale, 'acct.passwordHintGeneric')}</span>
+                </span>
+              </div>
+            </>
           )}
 
           <div className="field">
@@ -613,27 +868,6 @@ export function AccountWizard() {
               onChange={(event) => update({ displayName: event.target.value })}
             />
           </div>
-
-          {matched && providerChoice === 'imap' && (
-            <div
-              style={{
-                display: 'flex',
-                gap: 8,
-                padding: '9px 11px',
-                borderRadius: 10,
-                background: 'var(--accent-tint)',
-                color: 'var(--accent)',
-                fontSize: 12.5,
-                marginBottom: 12,
-              }}
-            >
-              <CheckCircle2 size={14} style={{ marginTop: 1, flex: 'none' }} />
-              <span>
-                <b>{t(locale, 'wizard.autoConfig')}</b> · {matched.label}
-                {matched.hint ? ` · ${matched.hint}` : ''}
-              </span>
-            </div>
-          )}
 
           {!isLocal && !isGraph && !isJmap && (
             <>
@@ -658,32 +892,35 @@ export function AccountWizard() {
                       data-test={isPop3 ? 'wizard-pop3-host' : undefined}
                       placeholder={isPop3 ? 'pop.example.com' : 'imap.example.com'}
                       value={isPop3 ? form.pop3Host : form.imapHost}
-                      onChange={(event) =>
+                      onChange={(event) => {
+                        setServersDirty(true)
                         update(isPop3 ? { pop3Host: event.target.value } : { imapHost: event.target.value })
-                      }
+                      }}
                     />
                     <input
                       className="input"
                       type="number"
                       value={isPop3 ? form.pop3Port : form.imapPort}
-                      onChange={(event) =>
+                      onChange={(event) => {
+                        setServersDirty(true)
                         update(
                           isPop3
                             ? { pop3Port: Number(event.target.value) || 995 }
                             : { imapPort: Number(event.target.value) || 993 },
                         )
-                      }
+                      }}
                     />
                     <select
                       className="select"
                       value={isPop3 ? form.pop3Security : form.imapSecurity}
-                      onChange={(event) =>
+                      onChange={(event) => {
+                        setServersDirty(true)
                         update(
                           isPop3
                             ? { pop3Security: event.target.value }
                             : { imapSecurity: event.target.value },
                         )
-                      }
+                      }}
                     >
                       <option value="tls">{t(locale, 'wizard.security.tls')}</option>
                       <option value="starttls">{t(locale, 'wizard.security.starttls')}</option>
@@ -692,30 +929,125 @@ export function AccountWizard() {
                   </div>
 
                   <div className="field-label" style={{ marginBottom: 6 }}>
-                    {t(locale, 'wizard.smtp')}
+                    {t(locale, 'wizard.incomingLogin')}
                   </div>
                   <div className="field-row" style={{ marginBottom: 12 }}>
-                    <input
-                      className="input"
-                      placeholder="smtp.example.com"
-                      value={form.smtpHost}
-                      onChange={(event) => update({ smtpHost: event.target.value })}
-                    />
-                    <input
-                      className="input"
-                      type="number"
-                      value={form.smtpPort}
-                      onChange={(event) => update({ smtpPort: Number(event.target.value) || 465 })}
-                    />
                     <select
                       className="select"
-                      value={form.smtpSecurity}
-                      onChange={(event) => update({ smtpSecurity: event.target.value })}
+                      data-test="wizard-incoming-login"
+                      value={form.incomingLogin}
+                      onChange={(event) => update({ incomingLogin: event.target.value })}
                     >
-                      <option value="tls">{t(locale, 'wizard.security.tls')}</option>
-                      <option value="starttls">{t(locale, 'wizard.security.starttls')}</option>
-                      <option value="none">{t(locale, 'wizard.security.none')}</option>
+                      <option value="automatic">{t(locale, 'wizard.login.automatic')}</option>
+                      <option value="plain">{t(locale, 'wizard.login.plain')}</option>
+                      <option value="login">
+                        {t(locale, isPop3 ? 'wizard.login.userpass' : 'wizard.login.login')}
+                      </option>
                     </select>
+                  </div>
+
+                  <label className="field-row" style={{ marginBottom: 4, alignItems: 'center', gap: 8 }}>
+                    <input
+                      type="checkbox"
+                      data-test="wizard-receive-only"
+                      checked={form.receiveOnly}
+                      onChange={(event) => update({ receiveOnly: event.target.checked })}
+                    />
+                    <span style={{ fontSize: 12.5 }}>{t(locale, 'wizard.receiveOnly')}</span>
+                  </label>
+                  <div className="hint" style={{ marginBottom: 12 }}>
+                    {t(locale, 'wizard.receiveOnlyHint')}
+                  </div>
+
+                  {!form.receiveOnly && (
+                    <>
+                      <div className="field-label" style={{ marginBottom: 6 }}>
+                        {t(locale, 'wizard.smtp')}
+                      </div>
+                      <div className="field-row" style={{ marginBottom: 12 }}>
+                        <input
+                          className="input"
+                          data-test="wizard-smtp-host"
+                          placeholder="smtp.example.com"
+                          value={form.smtpHost}
+                          onChange={(event) => {
+                            setServersDirty(true)
+                            update({ smtpHost: event.target.value })
+                          }}
+                        />
+                        <input
+                          className="input"
+                          type="number"
+                          data-test="wizard-smtp-port"
+                          value={form.smtpPort}
+                          onChange={(event) => {
+                            setServersDirty(true)
+                            update({ smtpPort: Number(event.target.value) || 465 })
+                          }}
+                        />
+                        <select
+                          className="select"
+                          data-test="wizard-smtp-security"
+                          value={form.smtpSecurity}
+                          onChange={(event) => {
+                            setServersDirty(true)
+                            update({ smtpSecurity: event.target.value })
+                          }}
+                        >
+                          <option value="tls">{t(locale, 'wizard.security.tls')}</option>
+                          <option value="starttls">{t(locale, 'wizard.security.starttls')}</option>
+                          <option value="none">{t(locale, 'wizard.security.none')}</option>
+                        </select>
+                      </div>
+                      <div className="field-row" style={{ marginBottom: 12 }}>
+                        <select
+                          className="select"
+                          data-test="wizard-smtp-login"
+                          value={form.smtpLogin}
+                          onChange={(event) => update({ smtpLogin: event.target.value })}
+                        >
+                          <option value="automatic">{t(locale, 'wizard.login.automatic')}</option>
+                          <option value="plain">{t(locale, 'wizard.login.plain')}</option>
+                          <option value="login">{t(locale, 'wizard.login.login')}</option>
+                          <option value="none">{t(locale, 'wizard.login.none')}</option>
+                        </select>
+                        <input
+                          className="input"
+                          data-test="wizard-smtp-username"
+                          placeholder={t(locale, 'wizard.smtpUsername')}
+                          value={form.smtpUsername}
+                          onChange={(event) => update({ smtpUsername: event.target.value })}
+                        />
+                      </div>
+                      <div className="field-row" style={{ marginBottom: 4 }}>
+                        <input
+                          className="input"
+                          type="password"
+                          data-test="wizard-smtp-password"
+                          placeholder={t(locale, 'wizard.smtpPassword')}
+                          autoComplete="new-password"
+                          value={form.smtpPassword}
+                          onChange={(event) => update({ smtpPassword: event.target.value })}
+                        />
+                      </div>
+                      <span className="hint" style={{ display: 'block', marginBottom: 12 }}>
+                        {t(locale, 'acct.serverSmtpPasswordHint')}
+                      </span>
+                    </>
+                  )}
+
+                  <div className="field">
+                    <span className="field-label">{t(locale, 'wizard.trustedCert')}</span>
+                    <textarea
+                      className="input"
+                      data-test="wizard-trusted-cert"
+                      rows={3}
+                      placeholder="-----BEGIN CERTIFICATE-----"
+                      style={{ fontFamily: 'monospace', fontSize: 12 }}
+                      value={form.trustedCertPem}
+                      onChange={(event) => update({ trustedCertPem: event.target.value })}
+                    />
+                    <span className="hint">{t(locale, 'wizard.trustedCertHint')}</span>
                   </div>
 
                   <div className="field">
@@ -732,14 +1064,22 @@ export function AccountWizard() {
           )}
 
           {error && (
-            <div style={{ color: 'var(--red)', fontSize: 12.5, lineHeight: 1.5, marginTop: 4 }}>{error}</div>
+            <InlineResultBar
+              kind="error"
+              testid="wizard-result"
+              text={errorText}
+              details={errorDetail}
+              onClose={() => setError('')}
+            />
           )}
           {lines.length > 0 && (
-            <div style={{ marginTop: 8, fontSize: 12.5, color: 'var(--green)' }}>
-              {lines.map((line) => (
-                <div key={line}>· {line}</div>
-              ))}
-            </div>
+            <InlineResultBar
+              kind="ok"
+              testid="wizard-result-ok"
+              text={lines[0] ?? ''}
+              details={lines.length > 1 ? lines.slice(1).join('\n') : undefined}
+              onClose={() => setLines([])}
+            />
           )}
         </div>
 

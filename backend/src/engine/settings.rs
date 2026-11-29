@@ -15,10 +15,17 @@
 //!   [`super::prefs`]，读写都与 core 设置合并；
 //! - `syncScope`/`initialLimit`/`layout` 只对 legacy 引擎有意义，默认引擎
 //!   忽略并回默认值（同步范围与回填策略由 core 按账户管理）。
+//!
+//! W6 扩容键：`networkProxy`（mode + manual 形状，来自 core
+//! `network_settings`）与只读的 `networkProxyPasswordSaved`。写入走
+//! core 的独立代理 API（`set_network_settings`），顶层可选参数
+//! `proxyPassword` 控制手动代理密码（缺省保留 / 空串清除 / 非空覆盖）。
 
 use std::sync::Arc;
 
 use flectar_mail_core::models::{CustomTheme, InterfaceTextSize, ListDensity, MarkRead};
+use flectar_mail_core::net::proxy::{ProxyMode, ProxySettings};
+use flectar_mail_core::ProxyPassword;
 use serde_json::{json, Value};
 
 use super::convert;
@@ -30,13 +37,16 @@ fn core_error(context: &str, error: flectar_mail_core::error::CoreError) -> RpcE
     RpcError::internal(format!("{context}：{error}"))
 }
 
-/// core `Settings` → v1 `Settings`，再合并插件侧界面偏好。
+/// core `Settings` + 网络代理 → v1 `Settings`，再合并插件侧界面偏好。
 ///
 /// 返回 JSON 而不是 `model::Settings`：外观扩容键（themePreset/customTheme/
-/// interfaceTextSize）直接补在 JSON 层，`model::Settings` 保持不动。
+/// interfaceTextSize）与 W6 的网络代理键（networkProxy，core 的
+/// `NetworkSettings.proxy` 独立于全局 Settings 存储）直接补在 JSON 层，
+/// `model::Settings` 保持不动。
 pub fn view(
     plugin_data_dir: &std::path::Path,
     settings: &flectar_mail_core::models::Settings,
+    network: &flectar_mail_core::NetworkSettings,
 ) -> Value {
     let mut mapped = serde_json::to_value(convert::settings(settings)).unwrap_or_else(|_| json!({}));
     if let Some(object) = mapped.as_object_mut() {
@@ -49,6 +59,15 @@ pub fn view(
         object.insert(
             "interfaceTextSize".into(),
             json!(interface_text_size_v1(settings.interface_text_size)),
+        );
+        // W6：应用级网络代理（与 core 设置页的 Network 页同源）。
+        object.insert(
+            "networkProxy".into(),
+            serde_json::to_value(&network.proxy).unwrap_or_else(|_| json!({})),
+        );
+        object.insert(
+            "networkProxyPasswordSaved".into(),
+            json!(network.password_saved),
         );
     }
     mapped
@@ -153,8 +172,13 @@ pub(crate) fn apply_patch(settings: &mut flectar_mail_core::models::Settings, pa
     }
     if let Some(value) = patch.get("locale").and_then(Value::as_str) {
         // 与 convert::settings 的白名单对齐，避免写进前端不认识的 locale。
-        if matches!(value, "zh-CN" | "zh-TW" | "en" | "es" | "it" | "ja" | "pt") {
-            settings.language = value.to_string();
+        // "host"（跟随 DBX 宿主）在 core 侧表达为 "system"（跟随系统）。
+        match value {
+            "zh-CN" | "zh-TW" | "en" | "es" | "it" | "ja" | "pt" => {
+                settings.language = value.to_string();
+            }
+            "host" => settings.language = "system".into(),
+            _ => {}
         }
     }
     if let Some(value) = patch.get("density").and_then(Value::as_str) {
@@ -192,24 +216,96 @@ pub(crate) fn apply_patch(settings: &mut flectar_mail_core::models::Settings, pa
     }
 }
 
-/// `settings/get`：core 的全局设置映射到 v1 形状（含插件侧 `pageSize`）。
+/// v1 `networkProxy` 补丁 → 合并进当前 core 代理设置。只覆盖传入的键；
+/// 非法枚举/端口报 -32602；manual 模式下不完整（无主机或端口 0）拒绝，
+/// 与 core `checked_settings` 的校验一致但给出更可读的错误码。
+fn apply_network_proxy(proxy: &mut ProxySettings, patch: &Value) -> Result<(), RpcError> {
+    if let Some(value) = patch.get("mode").filter(|value| !value.is_null()) {
+        proxy.mode = serde_json::from_value(value.clone())
+            .map_err(|_| RpcError::invalid("networkProxy.mode 只支持 system/direct/manual"))?;
+    }
+    if let Some(manual) = patch.get("manual") {
+        let target = &mut proxy.manual;
+        if let Some(value) = manual.get("kind").filter(|value| !value.is_null()) {
+            target.kind = serde_json::from_value(value.clone()).map_err(|_| {
+                RpcError::invalid("networkProxy.manual.kind 只支持 socks5/http/socks4a")
+            })?;
+        }
+        if let Some(value) = manual.get("host").and_then(Value::as_str) {
+            target.host = value.trim().to_string();
+        }
+        if let Some(value) = manual.get("port") {
+            let invalid =
+                || RpcError::invalid("networkProxy.manual.port 需要是 0-65535 之间的整数");
+            let port = value.as_u64().ok_or_else(invalid)?;
+            target.port = u16::try_from(port).map_err(|_| invalid())?;
+        }
+        if let Some(value) = manual.get("user").and_then(Value::as_str) {
+            target.user = value.trim().to_string();
+        }
+        if let Some(value) = manual.get("bypass").and_then(Value::as_str) {
+            target.bypass = value.to_string();
+        }
+    }
+    if proxy.mode == ProxyMode::Manual && !proxy.manual.is_complete() {
+        return Err(RpcError::invalid("networkProxy：手动代理需要填写主机和端口"));
+    }
+    Ok(())
+}
+
+/// `settings/get`：core 的全局设置映射到 v1 形状（含插件侧 `pageSize` 与
+/// W6 的网络代理）。
 pub fn get(app: &Arc<App>, handle: &EngineHandle) -> RpcResult {
-    let settings = app
-        .rt
-        .block_on(handle.core().get_settings())
-        .map_err(|error| core_error("读取设置失败", error))?;
-    Ok(json!({ "settings": view(&app.data_dir, &settings) }))
+    let core = handle.core();
+    let (settings, network) = app.rt.block_on(async {
+        let settings = core
+            .get_settings()
+            .await
+            .map_err(|error| core_error("读取设置失败", error))?;
+        // 代理读取失败不影响设置视图，只回默认值。
+        let network = core.network_settings().await.unwrap_or_default();
+        Ok::<_, RpcError>((settings, network))
+    })?;
+    Ok(json!({ "settings": view(&app.data_dir, &settings, &network) }))
 }
 
 /// `settings/set`：读-改-写 core 的全局设置；`pageSize` 落插件侧偏好，
 /// 返回写入后的 v1 形状。
+///
+/// W6：`settings.networkProxy` 落 core 的独立代理 API
+/// （`set_network_settings`，不在 core Settings 里），先于全局设置生效；
+/// 顶层可选参数 `proxyPassword`（不在 settings 里）控制手动代理的密码：
+/// 缺省 = 保留已存值，空串 = 清除，非空 = 设为新密码。
 pub fn set(app: &Arc<App>, handle: &EngineHandle, params: &Value) -> RpcResult {
     let patch = params
         .get("settings")
         .cloned()
         .unwrap_or_else(|| params.clone());
+    let proxy_password = match params.get("proxyPassword") {
+        None => ProxyPassword::Keep,
+        Some(value) => match value.as_str() {
+            Some(text) if text.is_empty() => ProxyPassword::Remove,
+            Some(text) => ProxyPassword::Set(text.to_string()),
+            None => return Err(RpcError::invalid("proxyPassword 需要是字符串")),
+        },
+    };
+    let proxy_touched =
+        params.get("proxyPassword").is_some() || patch.get("networkProxy").is_some();
     let core = handle.core();
     let updated = app.rt.block_on(async {
+        // 代理是 core 的独立 API，先落它（校验失败时不碰全局设置）。
+        if proxy_touched {
+            let mut network = core
+                .network_settings()
+                .await
+                .map_err(|error| core_error("读取网络代理失败", error))?;
+            if let Some(value) = patch.get("networkProxy") {
+                apply_network_proxy(&mut network.proxy, value)?;
+            }
+            core.set_network_settings(network.proxy, proxy_password)
+                .await
+                .map_err(|error| core_error("保存网络代理失败", error))?;
+        }
         let mut settings = core
             .get_settings()
             .await
@@ -220,10 +316,18 @@ pub fn set(app: &Arc<App>, handle: &EngineHandle, params: &Value) -> RpcResult {
             .map_err(|error| core_error("保存设置失败", error))?;
         Ok::<_, RpcError>(settings)
     })?;
+    // core 保存代理时已自行重连；这里再刷新插件侧系统代理源缓存（含
+    // 凭据回读），兜住 core 外的拨号路径。
+    let _ = crate::proxy_state::proxy_state_refresh(app);
     if patch.get("pageSize").is_some() {
         prefs::save(&app.data_dir, &patch);
     }
-    Ok(json!({ "settings": view(&app.data_dir, &updated) }))
+    // 回读代理：proxyPassword 的存取会改变 passwordSaved 的回显。
+    let network = app
+        .rt
+        .block_on(core.network_settings())
+        .unwrap_or_default();
+    Ok(json!({ "settings": view(&app.data_dir, &updated, &network) }))
 }
 
 #[cfg(test)]
@@ -354,11 +458,27 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let core = flectar_mail_core::models::Settings::default();
-        assert_eq!(view(&dir, &core).get("pageSize").and_then(Value::as_i64), Some(60));
+        let network = flectar_mail_core::NetworkSettings::default();
+        assert_eq!(
+            view(&dir, &core, &network)
+                .get("pageSize")
+                .and_then(Value::as_i64),
+            Some(60)
+        );
         prefs::save(&dir, &json!({ "pageSize": 120 }));
-        assert_eq!(view(&dir, &core).get("pageSize").and_then(Value::as_i64), Some(120));
+        assert_eq!(
+            view(&dir, &core, &network)
+                .get("pageSize")
+                .and_then(Value::as_i64),
+            Some(120)
+        );
         // 其它 v1 键仍来自 core。
-        assert_eq!(view(&dir, &core).get("theme").and_then(Value::as_str), Some(core.theme.as_str()));
+        assert_eq!(
+            view(&dir, &core, &network)
+                .get("theme")
+                .and_then(Value::as_str),
+            Some(core.theme.as_str())
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -370,7 +490,7 @@ mod tests {
         core.interface_text_size = InterfaceTextSize::Largest;
         core.custom_theme.light_primary = "#0f766e".into();
         core.custom_theme.dark_primary = "#14b8a6".into();
-        let value = view(&dir, &core);
+        let value = view(&dir, &core, &flectar_mail_core::NetworkSettings::default());
         assert_eq!(value.get("themePreset").and_then(Value::as_str), Some("teal"));
         // 五档收敛为三档：largest → large。
         assert_eq!(value.get("interfaceTextSize").and_then(Value::as_str), Some("large"));
@@ -386,5 +506,77 @@ mod tests {
         // 其余 v1 键仍然齐全。
         assert_eq!(value.get("showAvatars").and_then(Value::as_bool), Some(true));
         assert!(value.get("previewLines").is_some());
+    }
+
+    #[test]
+    fn view_exposes_network_proxy_and_password_flag() {
+        // W6：networkProxy 形状与 core 的 serde 一致，passwordSaved 只读。
+        let dir = std::env::temp_dir().join("dbx-mail-engine-settings-view-network");
+        let core = flectar_mail_core::models::Settings::default();
+        let mut network = flectar_mail_core::NetworkSettings::default();
+        network.proxy.mode = flectar_mail_core::net::proxy::ProxyMode::Manual;
+        network.proxy.manual.kind = flectar_mail_core::net::proxy::ProxyKind::Http;
+        network.proxy.manual.host = "127.0.0.1".into();
+        network.proxy.manual.port = 8080;
+        network.proxy.manual.user = "u".into();
+        network.password_saved = true;
+        let value = view(&dir, &core, &network);
+        let proxy = value.get("networkProxy").expect("networkProxy in view");
+        assert_eq!(proxy.get("mode").and_then(Value::as_str), Some("manual"));
+        assert_eq!(
+            proxy.pointer("/manual/kind").and_then(Value::as_str),
+            Some("http")
+        );
+        assert_eq!(proxy.pointer("/manual/port").and_then(Value::as_i64), Some(8080));
+        assert_eq!(
+            proxy.pointer("/manual/host").and_then(Value::as_str),
+            Some("127.0.0.1")
+        );
+        assert_eq!(
+            value
+                .get("networkProxyPasswordSaved")
+                .and_then(Value::as_bool),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn network_proxy_patch_merges_and_validates() {
+        let mut proxy = ProxySettings::default();
+        // 只改传入的键：manual 补全后 mode 仍是 system。
+        apply_network_proxy(&mut proxy, &json!({ "manual": { "host": "127.0.0.1", "port": 1080 } }))
+            .expect("manual 补全应通过");
+        assert_eq!(proxy.mode, ProxyMode::System);
+        assert_eq!(proxy.manual.host, "127.0.0.1");
+        assert_eq!(proxy.manual.port, 1080);
+        // manual 模式下不完整拒绝。
+        let error = apply_network_proxy(
+            &mut proxy,
+            &json!({ "mode": "manual", "manual": { "port": 0 } }),
+        )
+        .expect_err("缺主机的手动代理应拒绝");
+        assert_eq!(error.code, -32602);
+        // 非法枚举报 -32602 并点名键。
+        for (patch, key) in [
+            (json!({ "mode": "bogus" }), "mode"),
+            (json!({ "manual": { "kind": "bogus" } }), "kind"),
+            (json!({ "manual": { "port": 65536 } }), "port"),
+        ] {
+            let error =
+                apply_network_proxy(&mut proxy, &patch).expect_err("非法补丁应拒绝");
+            assert_eq!(error.code, -32602, "{error:?}");
+            assert!(error.message.contains(key), "{}", error.message);
+        }
+        // 合法 manual 全量补丁通过并回显。
+        apply_network_proxy(
+            &mut proxy,
+            &json!({
+                "mode": "manual",
+                "manual": { "kind": "socks4a", "host": " proxy.local ", "port": 1080, "user": "u", "bypass": "localhost" }
+            }),
+        )
+        .expect("完整手动代理应通过");
+        assert_eq!(proxy.mode, ProxyMode::Manual);
+        assert_eq!(proxy.manual.host, "proxy.local");
     }
 }

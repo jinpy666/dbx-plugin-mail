@@ -9,7 +9,9 @@ import * as api from '../lib/rpc'
 import type { Draft, DraftAttachment, MessageDetail } from '../lib/rpc'
 import { escapeHtml, emailOf, formatFullTime, splitAddresses } from '../lib/format'
 import { sanitizeComposerHtml } from '../lib/html'
+import { t } from '../lib/i18n'
 import { useMail } from './mail'
+import { useUI } from './ui'
 
 export type ComposeMode = 'new' | 'reply' | 'replyAll' | 'forward' | 'draft'
 
@@ -239,8 +241,8 @@ function withPrefix(subject: string, prefix: string): string {
 }
 
 export function openReply(detail: MessageDetail, all = false): string {
-  const state = useMail.getState()
-  const locale = state.settings.locale
+  // W7：settings.locale 可能是 'host' 哨兵——取 ui store 已解析的 locale
+  const locale = useUI.getState().locale
   const own = detail.accountEmail.toLowerCase()
   const to = [detail.fromAddr]
   const cc: string[] = []
@@ -269,12 +271,15 @@ export function openReply(detail: MessageDetail, all = false): string {
 
 export function openForward(detail: MessageDetail): string {
   const state = useMail.getState()
-  const locale = state.settings.locale
+  // W7：settings.locale 可能是 'host' 哨兵——取 ui store 已解析的 locale
+  const locale = useUI.getState().locale
   const accountId = state.accounts[0]?.id ?? detail.accountId
-  const header =
-    locale === 'en'
-      ? `<p>---------- Forwarded message ----------<br>From: ${escapeHtml(detail.fromName || detail.fromAddr)} &lt;${escapeHtml(detail.fromAddr)}&gt;<br>Date: ${formatFullTime(detail.date, 'en')}<br>Subject: ${escapeHtml(detail.subject)}<br>To: ${escapeHtml(detail.toAddrs.join(', '))}</p>`
-      : `<p>---------- 转发的邮件 ----------<br>发件人：${escapeHtml(detail.fromName || detail.fromAddr)} &lt;${escapeHtml(detail.fromAddr)}&gt;<br>时间：${formatFullTime(detail.date, 'zh-CN')}<br>主题：${escapeHtml(detail.subject)}<br>收件人：${escapeHtml(detail.toAddrs.join(', '))}</p>`
+  // F12：转发头文案走 i18n（原先只有 en/zh 两分支）
+  const header = `<p>${t(locale, 'composer.forwardedMessage')}<br>` +
+    `${t(locale, 'composer.forwardedFrom')}${escapeHtml(detail.fromName || detail.fromAddr)} &lt;${escapeHtml(detail.fromAddr)}&gt;<br>` +
+    `${t(locale, 'composer.forwardedDate')}${formatFullTime(detail.date, locale)}<br>` +
+    `${t(locale, 'composer.forwardedSubject')}${escapeHtml(detail.subject)}<br>` +
+    `${t(locale, 'composer.forwardedTo')}${escapeHtml(detail.toAddrs.join(', '))}</p>`
   const body = detail.htmlBody || `<p>${escapeHtml(detail.textBody).replace(/\n/g, '<br>')}</p>`
   const attachments: DraftAttachment[] = []
   return useComposer.getState().open({

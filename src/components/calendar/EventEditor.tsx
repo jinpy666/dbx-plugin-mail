@@ -21,6 +21,7 @@ import {
 } from '../../lib/rpc/calendar'
 import { useUI } from '../../stores/ui'
 import { t } from '../../lib/i18n'
+import { openExternalLink } from '../../lib/workbench'
 import { localInputToMs, msToLocalInput, recurrenceChoice } from './util'
 import '../../styles/calendar.css'
 
@@ -147,7 +148,7 @@ export function EventEditor({ calendars, initial, draftStart, draftAllDay, onClo
       })
       // 需要浏览器同意：打开授权页并轮询 connectStatus（与连接日历同一条链路）
       if (result.pending && result.state) {
-        if (result.authorizeUrl) window.open(result.authorizeUrl, '_blank', 'noopener')
+        if (result.authorizeUrl) void openExternalLink(result.authorizeUrl)
         const deadline = Date.now() + 5 * 60_000
         while (result.pending && Date.now() < deadline) {
           await new Promise((resolve) => setTimeout(resolve, 2000))

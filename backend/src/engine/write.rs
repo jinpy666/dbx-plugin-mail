@@ -2,8 +2,9 @@
 //!
 //! 覆盖 `mailbox/sync`（`sync/now` 共用）、`account/update`、`account/remove`、
 //! `mail/flags`、`mail/move`。
-//! 返回值保持 v1 形状；core 不支持的字段按「忽略但返回 ok」处理（例如
-//! 更新服务器地址、用户名），只有账户不存在/核心操作失败才报错。
+//! 返回值保持 v1 形状；core 不支持的字段按「忽略但返回 ok」处理。W6 起
+//! `account/update` 的服务器字段（主机/端口/安全方式/登录方式/密码等）
+//! 经 [`server_edit`] 走 core 的「同邮箱编辑」路径，不再忽略（见其模块说明）。
 //!
 //! 同步有 30 秒应答上限：超时后 core 的同步任务仍在后台跑，这里只把
 //! 「超过 30 秒」写进 report.errors，不把请求永久挂住。
@@ -259,14 +260,20 @@ pub fn mailbox_sync(app: &Arc<App>, handle: &EngineHandle, params: &Value) -> Rp
     }))
 }
 
-/// `account/update`：只映射 core 支持的字段。`displayName`/`color`/
-/// `syncInterval`(或 `checkInterval`)/`syncRange`(或 `mailHistory`)/
-/// `signature` 生效，其它字段（email/username/服务器地址等）忽略但返回 ok。
+/// `account/update`：`displayName`/`color`/`syncInterval`(或
+/// `checkInterval`)/`syncRange`(或 `mailHistory`)/`signature` 按既有映射
+/// 生效。W6 起，带任一服务器字段（username/incoming*/smtp*/receiveOnly/
+/// password 等，见 [`super::server_edit`]）时先走 core 的「同邮箱编辑」
+/// 路径（`add_account_password`：保留 id 与账户代理，重新连接校验服务器；
+/// OAuth/Graph 与本地账户拒绝），成功后再套用展示项映射，单次调用可混改。
 pub fn account_update(app: &Arc<App>, handle: &EngineHandle, params: &Value) -> RpcResult {
     let id = param_int(params, "id", 0);
     if id <= 0 {
         return Err(RpcError::invalid("缺少账户 ID"));
     }
+    // W6：服务器字段补丁解析放在最前——解析错误（-32602）在碰 core 之前
+    // 就报出来；没有服务器字段时保持既有行为不变。
+    let server_patch = super::server_edit::parse_server_patch(params)?;
     let core = handle.core();
     let account = app.rt.block_on(async {
         let exists = core
@@ -277,6 +284,11 @@ pub fn account_update(app: &Arc<App>, handle: &EngineHandle, params: &Value) -> 
             .any(|account| account.id == id);
         if !exists {
             return Err(RpcError::internal("账户不存在"));
+        }
+        // W6：带服务器字段时先走编辑路径（重新连接校验服务器），成功后
+        // 继续套用下面的展示项映射。
+        if let Some(patch) = server_patch.as_ref() {
+            super::server_edit::apply_server_edit(handle, id, patch).await?;
         }
         if params.get("displayName").is_some() {
             let name = param_str(params, "displayName").trim().to_string();
@@ -332,7 +344,11 @@ pub fn account_remove(app: &Arc<App>, handle: &EngineHandle, params: &Value) -> 
             .await
             .map_err(|error| core_error("读取账户失败", error))?
             .iter()
-            .any(|account| account.id == id);
+            .any(|account| account.id == id)
+            // 「本地邮件」不在账户列表里（core 过滤 local 行），按 id 兜底：
+            // K1 评审的毒行（local 与真实账户共存）要能按 localMail 返回的
+            // id 删除。
+            || core.local_mail_account().await.ok().flatten() == Some(id);
         if !exists {
             return Err(RpcError::internal("账户不存在"));
         }

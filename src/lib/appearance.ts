@@ -266,6 +266,59 @@ export function normalizeTextSize(value: unknown): InterfaceTextSize {
   return INTERFACE_TEXT_SIZES.includes(value as InterfaceTextSize) ? (value as InterfaceTextSize) : 'medium'
 }
 
+/* ---------------- W7：default 预设主色跟随宿主令牌 ---------------- */
+
+/**
+ * 宿主主题令牌里的强调色（--color-primary / --color-accent 族）。
+ * 只接受十六进制色值——下面 hover/pressed/ink 的派生需要做颜色数学，
+ * rgb()/oklch()/var() 一律不采纳（保守降级为内置色板，零回归）。
+ */
+let hostAccentPrimary: string | null = null
+
+const HOST_ACCENT_HEX = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/
+
+/** 从宿主 theme.tokens 里挑出可用的强调色令牌；缺失/不像颜色返回 null */
+export function pickHostAccentToken(tokens: Record<string, string> | undefined | null): string | null {
+  if (!tokens || typeof tokens !== 'object') return null
+  const entries = Object.entries(tokens)
+  const matches = (name: string) => {
+    const key = name.toLowerCase()
+    return key.includes('primary') || key.includes('accent')
+  }
+  // 精确名优先，其余含 primary/accent 的键兜底
+  const ordered = [
+    ...entries.filter(([name]) => name.toLowerCase() === '--color-primary'),
+    ...entries.filter(([name]) => matches(name) && name.toLowerCase() !== '--color-primary'),
+  ]
+  for (const [, value] of ordered) {
+    if (typeof value === 'string' && HOST_ACCENT_HEX.test(value.trim())) return value.trim()
+  }
+  return null
+}
+
+/** 设置宿主强调色（null = 无令牌/老宿主，回到内置 default 色板） */
+export function setHostAccentToken(token: string | null): void {
+  hostAccentPrimary = token && HOST_ACCENT_HEX.test(token) ? token : null
+}
+
+/** default 基线 + 宿主强调色 → 主色族覆盖（与 deriveVars 同一套派生公式） */
+function withHostPrimary(base: Record<string, string>, scheme: 'light' | 'dark'): Record<string, string> {
+  const accent = hostAccentPrimary
+  if (!accent) return base
+  const dark = scheme === 'dark'
+  const ink =
+    luminance(accent) > (dark ? 0.3 : 0.55)
+      ? mix(accent, BLACK, dark ? 0.85 : 0.8)
+      : WHITE
+  return {
+    ...base,
+    '--primary': accent,
+    '--primary-hover': mix(accent, WHITE, 0.12),
+    '--primary-pressed': mix(accent, BLACK, dark ? 0.15 : 0.12),
+    '--primary-ink': ink,
+  }
+}
+
 /* ---------------- CSS 生成与应用 ---------------- */
 
 function varsToCss(selector: string, vars: Record<string, string>): string {
@@ -279,7 +332,8 @@ function paletteVars(preset: ThemePreset, customTheme: CustomThemeSetting): [Rec
     return [deriveVars(customTheme.light, 'light'), deriveVars(customTheme.dark, 'dark')]
   }
   if (preset === 'default') {
-    return [DEFAULT_LIGHT_VARS, DEFAULT_DARK_VARS]
+    // W7：宿主令牌提供强调色时 default 预设的主色族跟随宿主；其余键保持 base.css 基线
+    return [withHostPrimary(DEFAULT_LIGHT_VARS, 'light'), withHostPrimary(DEFAULT_DARK_VARS, 'dark')]
   }
   const colors = PRESET_COLORS[preset]
   return [deriveVars(colors.light, 'light'), deriveVars(colors.dark, 'dark')]

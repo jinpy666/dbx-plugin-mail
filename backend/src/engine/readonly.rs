@@ -11,9 +11,10 @@ use std::time::{Duration, Instant};
 
 use flectar_mail_core::error::Result as CoreResult;
 use flectar_mail_core::models::{
-    ListOrder, MailConnectionSettings, MailProtocol, SearchCursor, SearchPage, ThreadCursor,
-    ThreadPage, ThreadSummary, View,
+    ListOrder, LoginMethod, MailConnectionSettings, MailProtocol, SearchCursor, SearchPage,
+    ThreadCursor, ThreadPage, ThreadSummary, View,
 };
+use flectar_mail_core::net::proxy::AccountProxy;
 use flectar_mail_core::ThreadPageRequest;
 use serde_json::{json, Value};
 
@@ -40,7 +41,7 @@ pub fn account_list(app: &Arc<App>, handle: &EngineHandle) -> RpcResult {
         let settings = core.get_settings().await.unwrap_or_default();
         Ok::<_, RpcError>((accounts, configs, settings))
     })?;
-    let items: Vec<_> = accounts
+    let mut items: Vec<_> = accounts
         .iter()
         .map(|account| {
             let config = configs.iter().find(|config| config.id == account.id);
@@ -52,6 +53,8 @@ pub fn account_list(app: &Arc<App>, handle: &EngineHandle) -> RpcResult {
             converted
         })
         .collect();
+    // W9-K2：「本地邮件」账户兜底可见（core 列表过滤 local 行）。
+    app.rt.block_on(super::append_local_account(&mut items, core));
     Ok(json!({ "items": items }))
 }
 
@@ -364,6 +367,10 @@ pub fn mail_open(app: &Arc<App>, handle: &EngineHandle, params: &Value) -> RpcRe
 ///
 /// 与 legacy 的差异：`smtpHost` 可以为空（只收不发，或本机 Dovecot 没有
 /// relay）；此时 core 会把 SMTP 端口归零并跳过 SMTP 校验。
+///
+/// W6 连接设置透传（全部可选，老调用方不受影响）：`incomingLogin`/
+/// `smtpLogin`/`smtpUsername`/`smtpPassword`/`trustedCertificatePem`/
+/// `receiveOnly`，映射与校验见 [`super::server_edit`]。
 pub fn account_add(app: &Arc<App>, handle: &EngineHandle, params: &Value) -> RpcResult {
     // 上游的 Microsoft 授权在建号时已经落库；向导在 `oauthStatus=done` 之后
     // 仍会调一次 `account/add`，这里只回读该账户，不重复建号。
@@ -408,6 +415,26 @@ pub fn account_add(app: &Arc<App>, handle: &EngineHandle, params: &Value) -> Rpc
         flectar_mail_core::models::ConnectionSecurity::parse(&param_str(params, key))
             .unwrap_or(flectar_mail_core::models::ConnectionSecurity::Tls)
     };
+    // W6：连接设置透传——登录方式、SMTP 独立账号/密码、自签名证书、只收
+    // 不发。新参数的非法枚举直接报 -32602 点名参数（不像 imapSecurity/
+    // smtpSecurity 那样静默回落默认）。
+    let incoming_login = super::server_edit::login_param(params, "incomingLogin", false)?;
+    let smtp_login = super::server_edit::login_param(params, "smtpLogin", true)?;
+    let smtp_username = super::server_edit::smtp_username_param(params)?;
+    let smtp_password = super::server_edit::secret_param(params, "smtpPassword");
+    let trusted_certificate_pem = super::server_edit::trusted_certificate_param(params)?;
+    // 只收不发：SMTP 一侧清空，core 会把端口归零并跳过 SMTP 校验（#252）。
+    let (smtp_host, smtp_port) = if super::server_edit::bool_param(params, "receiveOnly")? {
+        (String::new(), 0_u16)
+    } else {
+        let port = if smtp_host.is_empty() {
+            0
+        } else {
+            // W9-K6：端口严格校验，越界/类型错报 -32602，不静默钳制。
+            super::server_edit::port_param(params, "smtpPort", 587)?
+        };
+        (smtp_host, port)
+    };
     let args = flectar_mail_core::models::AddPasswordAccountArgs {
         email,
         display_name,
@@ -416,22 +443,28 @@ pub fn account_add(app: &Arc<App>, handle: &EngineHandle, params: &Value) -> Rpc
         mail_protocol: MailProtocol::Imap,
         jmap_url: String::new(),
         incoming_host: imap_host,
-        incoming_port: param_int(params, "imapPort", 993).clamp(1, u16::MAX as i64) as u16,
-        smtp_host: smtp_host.clone(),
-        smtp_port: if smtp_host.is_empty() {
-            0
-        } else {
-            param_int(params, "smtpPort", 587).clamp(1, u16::MAX as i64) as u16
+        incoming_port: super::server_edit::port_param(params, "imapPort", 993)?,
+        smtp_host,
+        smtp_port,
+        smtp_password,
+        connection: MailConnectionSettings {
+            incoming_security: security("imapSecurity"),
+            smtp_security: security("smtpSecurity"),
+            trusted_certificate_pem,
+            proxy: AccountProxy::App,
+            incoming_login: incoming_login.unwrap_or(LoginMethod::Automatic),
+            smtp_login: smtp_login.unwrap_or(LoginMethod::Automatic),
+            smtp_username,
+            server_timeout_secs: None,
         },
-        smtp_password: None,
-        connection: MailConnectionSettings::new(security("imapSecurity"), security("smtpSecurity")),
     };
 
     let core = handle.core();
     let added = app
         .rt
         .block_on(core.add_account_password(args))
-        .map_err(|error| core_error("添加账户失败", error))?;
+        // W9-K4：登录后 SELECT INBOX 阶段被掐断给专门话术。
+        .map_err(|error| super::add_error("添加账户失败", error))?;
     // legacy 的 `accounts::add` 会同步发现文件夹（列表）后才返回；core 的
     // 文件夹发现跑在同步 actor 里，这里等它出现再返回，保证紧接着的
     // `app/bootstrap` 就能拿到文件夹（上限 10 秒，失败不阻断添加）。

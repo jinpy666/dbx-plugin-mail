@@ -85,6 +85,11 @@ impl GraphClient {
         Self {
             http: reqwest::Client::builder()
                 .timeout(Duration::from_secs(60))
+                // W8-B6：先显式禁代理（堵 HTTP_PROXY 等环境变量兜底，Direct
+                // 模式不会被旁路），再挂代理数据面——逐请求问 core 全局配置
+                // （Direct/Manual/System + bypass）。
+                .no_proxy()
+                .proxy(crate::proxy_state::client_proxy())
                 .build()
                 .unwrap_or_default(),
             base: format!("{}/v1.0/{}", oauth::graph_base(), segment),

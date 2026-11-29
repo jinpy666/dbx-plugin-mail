@@ -80,11 +80,11 @@ impl ImapClient {
     pub async fn open(login: &Login) -> Result<Self, String> {
         let stream = match login.security.as_str() {
             "none" => {
-                let tcp = tls::connect_plain(&login.host, login.port).await?;
+                let tcp = tls::connect_plain(&login.host, login.port, "imap").await?;
                 Stream::Plain(tcp)
             }
             "starttls" => {
-                let tcp = tls::connect_plain(&login.host, login.port).await?;
+                let tcp = tls::connect_plain(&login.host, login.port, "imap").await?;
                 let mut client = Client::new(Stream::Plain(tcp));
                 run_starttls(&mut client).await?;
                 let raw = client.into_inner();
@@ -95,7 +95,7 @@ impl ImapClient {
                 Stream::Tls(Box::new(tls_stream))
             }
             _ => {
-                let tls_stream = tls::connect(&login.host, login.port).await?;
+                let tls_stream = tls::connect(&login.host, login.port, "imaps").await?;
                 Stream::Tls(Box::new(tls_stream))
             }
         };

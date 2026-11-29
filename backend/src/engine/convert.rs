@@ -248,6 +248,29 @@ pub fn account_full(
         _ => "imap",
     };
     let connection = config.map(|config| &config.settings.connection);
+    // 连接设置回填（W8-B1）：前端服务器设置页按账户视图显示当前值。
+    // protocol 始终可得；连接细节只有带配置的账户才有（本地邮件账户就是
+    // core 默认值），无配置的一律缺省不序列化，保持旧形状。
+    let (incoming_login, smtp_login, smtp_username, trusted_certificate_pem) = match connection {
+        Some(connection) => (
+            Some(connection.incoming_login.as_str().to_string()),
+            Some(connection.smtp_login.as_str().to_string()),
+            connection.smtp_username.clone(),
+            (!connection.trusted_certificate_pem.is_empty())
+                .then(|| connection.trusted_certificate_pem.clone()),
+        ),
+        None => (None, None, None, None),
+    };
+    // receiveOnly：没有 SMTP 服务器的收信专用账户。镜像 core `sends_mail`
+    // （models.rs:1095）的权威语义——JMAP/Gmail 经 EmailSubmission/Graph 发
+    // 信（无 SMTP 概念，恒 false，否则设置页会对 JMAP 误标「仅收信」并索要
+    // SMTP 主机）；IMAP/POP3 看 smtp_host 是否为空；本地邮件 core 判不发信，
+    // 但其服务器区本就被后端拒绝编辑，展示值无实际效果。
+    let receive_only = match protocol {
+        core::MailProtocol::Jmap | core::MailProtocol::Gmail => Some(false),
+        core::MailProtocol::Local => Some(true),
+        _ => config.map(|config| config.smtp_host.is_empty()),
+    };
     // vendor 默认 5 分钟；legacy 无配置时用 15 分钟，保持既有前端展示。
     let app_interval = if extras.app_sync_interval > 0 {
         extras.app_sync_interval
@@ -314,6 +337,26 @@ pub fn account_full(
         host_bound: false,
         host_connection_id: String::new(),
         user_id: String::new(),
+        protocol: Some(protocol.as_str().to_string()),
+        incoming_login,
+        smtp_login,
+        smtp_username,
+        trusted_certificate_pem,
+        receive_only,
+    }
+}
+
+/// 「本地邮件」账户的列表视图（W9-K2）：core 的账户列表过滤 local 行
+/// （无地址、无服务器，见 `repo::accounts::list`），侧栏/账户页要看到它
+/// 就靠这条兜底。协议回 `local`，显示名与 `account/localMail` 的语义
+/// 一致；服务器/同步字段全部留空，前端按 protocol == "local" 隐藏
+/// 服务器编辑入口。
+pub fn local_account_view(id: i64) -> model::Account {
+    model::Account {
+        id,
+        display_name: "本地邮件".into(),
+        protocol: Some("local".into()),
+        ..Default::default()
     }
 }
 
@@ -422,6 +465,9 @@ pub fn settings(settings: &core::Settings) -> model::Settings {
     let defaults = model::Settings::default();
     let locale = if is_v1_locale(&settings.language) {
         settings.language.clone()
+    } else if settings.language == "system" || settings.language == "host" {
+        // core 的 "system"（跟随系统）与 v1 哨兵 "host"（跟随 DBX 宿主）同义。
+        "host".into()
     } else {
         defaults.locale.clone()
     };
@@ -527,6 +573,22 @@ mod tests {
             receipt_request: None,
             returned_receipts: Vec::new(),
         }
+    }
+
+    #[test]
+    fn locale_sentinels_map_between_core_and_v1() {
+        let mut core_settings = core::Settings::default();
+        assert_eq!(core_settings.language, "system");
+        assert_eq!(settings(&core_settings).locale, "host", "system 应表达为跟随宿主");
+
+        core_settings.language = "host".into();
+        assert_eq!(settings(&core_settings).locale, "host");
+
+        core_settings.language = "de".into();
+        assert_eq!(settings(&core_settings).locale, "host", "未知语言也回退跟随宿主");
+
+        core_settings.language = "ja".into();
+        assert_eq!(settings(&core_settings).locale, "ja", "显式语言原样透传");
     }
 
     #[test]
@@ -661,5 +723,134 @@ mod tests {
         assert_eq!(role_for_folder(Some("spam")), "junk");
         assert_eq!(role_for_folder(Some("archive")), "archive");
         assert_eq!(role_for_folder(None), "custom");
+    }
+
+    /// 用 serde 字段默认值构造 IMAP 配置（同 server_edit 测试的做法）。
+    fn config_with(connection: serde_json::Value, smtp_host: &str) -> core::AccountConfig {
+        let settings: core::AccountSettings =
+            serde_json::from_value(serde_json::json!({ "connection": connection }))
+                .expect("settings 应可解析");
+        core::AccountConfig {
+            id: 7,
+            email: "me@example.test".into(),
+            display_name: Some("Me".into()),
+            name: None,
+            avatar_url: None,
+            provider: core::Provider::Generic,
+            auth_kind: core::AuthKind::Password,
+            mail_protocol: core::MailProtocol::Imap,
+            username: "me@example.test".into(),
+            jmap_url: String::new(),
+            jmap_account_id: None,
+            incoming_host: "imap.example.test".into(),
+            incoming_port: 993,
+            smtp_host: smtp_host.into(),
+            smtp_port: if smtp_host.is_empty() { 0 } else { 587 },
+            settings,
+        }
+    }
+
+    #[test]
+    fn account_view_carries_connection_settings() {
+        // W8-B1：登录方式 / SMTP 独立用户名 / 信任证书 / 收信专用要进
+        // v1 视图，前端服务器设置页才能显示真实当前值。
+        let account = core::Account {
+            id: 7,
+            email: "me@example.test".into(),
+            display_name: Some("Me".into()),
+            name: None,
+            avatar_url: None,
+            provider: core::Provider::Generic,
+            auth_kind: core::AuthKind::Password,
+            mail_protocol: core::MailProtocol::Imap,
+            sync_state: String::new(),
+            sync_error: None,
+            sync_retry_at: None,
+            can_create_top_level_mailbox: true,
+            server_keeps_mail_days: None,
+            caught_up_at: None,
+        };
+        let pem = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n";
+        let config = config_with(
+            serde_json::json!({
+                "incomingSecurity": "tls",
+                "smtpSecurity": "starttls",
+                "incomingLogin": "login",
+                "smtpLogin": "plain",
+                "smtpUsername": "smtp-user",
+                "trustedCertificatePem": pem,
+            }),
+            // 空 SMTP 主机 = 收信专用
+            "",
+        );
+        let view = account_full(&account, Some(&config), &AccountExtras::default());
+        let json = serde_json::to_value(&view).expect("应可序列化");
+        assert_eq!(json["protocol"], "imap");
+        assert_eq!(json["incomingLogin"], "login");
+        assert_eq!(json["smtpLogin"], "plain");
+        assert_eq!(json["smtpUsername"], "smtp-user");
+        assert_eq!(json["receiveOnly"], true);
+        assert!(json["trustedCertificatePem"]
+            .as_str()
+            .expect("信任证书应序列化")
+            .contains("BEGIN CERTIFICATE"));
+
+        // 有 SMTP 主机时 receiveOnly=false；无配置账户连接细节缺省不序列化。
+        let config_with_smtp = config_with(
+            serde_json::json!({ "incomingSecurity": "tls", "smtpSecurity": "starttls" }),
+            "smtp.example.test",
+        );
+        let view = account_full(&account, Some(&config_with_smtp), &AccountExtras::default());
+        let json = serde_json::to_value(&view).expect("应可序列化");
+        assert_eq!(json["receiveOnly"], false);
+        assert!(json.get("smtpUsername").is_none());
+        assert!(json.get("trustedCertificatePem").is_none());
+        assert_eq!(json["incomingLogin"], "automatic");
+
+        let view = account_full(&account, None, &AccountExtras::default());
+        let json = serde_json::to_value(&view).expect("应可序列化");
+        assert!(json.get("incomingLogin").is_none());
+        assert!(json.get("receiveOnly").is_none());
+        assert_eq!(json["protocol"], "imap");
+    }
+
+    #[test]
+    fn account_view_jmap_is_never_receive_only() {
+        // W8 复审：JMAP 经 EmailSubmission 发信（core sends_mail 恒 true），
+        // 即使 createJmap 存的 smtp_host 为空，也不得误标「仅收信」。
+        let mut account = core::Account {
+            id: 9,
+            email: "j@example.test".into(),
+            display_name: Some("J".into()),
+            name: None,
+            avatar_url: None,
+            provider: core::Provider::Generic,
+            auth_kind: core::AuthKind::Password,
+            mail_protocol: core::MailProtocol::Jmap,
+            sync_state: String::new(),
+            sync_error: None,
+            sync_retry_at: None,
+            can_create_top_level_mailbox: true,
+            server_keeps_mail_days: None,
+            caught_up_at: None,
+        };
+        let config = config_with(
+            serde_json::json!({
+                "incomingSecurity": "tls",
+                "smtpSecurity": "starttls",
+            }),
+            "", // JMAP 账户不存 SMTP 主机
+        );
+        let mut config = config;
+        config.mail_protocol = core::MailProtocol::Jmap;
+        let view = account_full(&account, Some(&config), &AccountExtras::default());
+        let json = serde_json::to_value(&view).expect("应可序列化");
+        assert_eq!(json["protocol"], "jmap");
+        assert_eq!(json["receiveOnly"], false);
+        // 无配置时也不得标仅收信。
+        account.id = 10;
+        let view = account_full(&account, None, &AccountExtras::default());
+        let json = serde_json::to_value(&view).expect("应可序列化");
+        assert_eq!(json["receiveOnly"], false);
     }
 }

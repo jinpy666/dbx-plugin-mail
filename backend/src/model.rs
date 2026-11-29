@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 pub const AUTH_TYPE_APP_ONLY: &str = "oauth2_app";
 
 /// 账户（不含密码；密码单独存放在系统凭据库或本地密钥加密文件）
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Account {
     pub id: i64,
@@ -46,6 +46,25 @@ pub struct Account {
     /// /users/{user_id}/...；浏览器授权账户为空（走 /me）
     #[serde(default)]
     pub user_id: String,
+    /// 邮件协议（v2 引擎账户回填）：imap / pop3 / jmap / gmail / local；
+    /// legacy 引擎账户不提供，缺省不序列化
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<String>,
+    /// 收件服务器登录方式（automatic / plain / login / none）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incoming_login: Option<String>,
+    /// SMTP 登录方式（automatic / plain / login / none）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smtp_login: Option<String>,
+    /// SMTP 独立用户名（与账户用户名不同时才由 core 保存）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smtp_username: Option<String>,
+    /// 账户自信任证书（PEM；空串不序列化）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trusted_certificate_pem: Option<String>,
+    /// 收信专用（没有 SMTP 发件服务器）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receive_only: Option<bool>,
 }
 
 fn default_synced() -> bool {
@@ -270,7 +289,9 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             theme: "system".into(),
-            locale: "zh-CN".into(),
+            // "host" = 跟随 DBX 宿主界面语言（前端解析为宿主 locale）；
+            // 显式语言存 "zh-CN"/"en" 等具体值。
+            locale: "host".into(),
             density: "comfortable".into(),
             remote_images: false,
             mark_read_on_open: true,
@@ -310,6 +331,16 @@ pub struct ProviderPreset {
     pub smtp_port: u16,
     #[serde(default)]
     pub smtp_security: String,
+    /// POP3 服务器（可选；空 = 该服务商不提供 POP3）
+    #[serde(default)]
+    pub pop3_host: String,
+    #[serde(default)]
+    pub pop3_port: u16,
+    #[serde(default)]
+    pub pop3_security: String,
+    /// JMAP 端点（可选；空 = 未提供）
+    #[serde(default)]
+    pub jmap_url: String,
     pub hint: String,
 }
 

@@ -27,9 +27,25 @@ export interface CustomThemeSetting {
   dark: CustomThemeColors
 }
 
+/** 手动代理：kind + 地址 + 例外列表（settings/networkProxy.manual） */
+export interface NetworkProxyManual {
+  kind: 'socks5' | 'http' | 'socks4a'
+  host: string
+  port: number
+  user: string
+  bypass: string
+}
+
+/** 全局代理：跟随系统（含 DBX 应用代理）/ 直连 / 手动 */
+export interface NetworkProxySetting {
+  mode: 'system' | 'direct' | 'manual'
+  manual: NetworkProxyManual
+}
+
 export interface Settings {
   theme: 'system' | 'light' | 'dark'
-  locale: Locale
+  /** 'host' 哨兵 = 跟随 DBX 宿主语言（W7 默认）；后端按不透明字符串存取 */
+  locale: Locale | 'host'
   density: 'comfortable' | 'compact'
   remoteImages: boolean
   markReadOnOpen: boolean
@@ -50,6 +66,10 @@ export interface Settings {
   customTheme?: CustomThemeSetting
   /** 界面字号：小/中/大 */
   interfaceTextSize?: InterfaceTextSize
+  /** 全局代理（flectar 引擎 v1 新增；legacy 引擎不认识，读不到就按跟随系统理解） */
+  networkProxy?: NetworkProxySetting
+  /** 只读：代理密码是否已在后端保存（true 时密码框提示「已保存」） */
+  networkProxyPasswordSaved?: boolean
 }
 
 /* ---------------- 设置 ---------------- */
@@ -58,6 +78,13 @@ export function getSettings(): Promise<{ settings: Settings }> {
   return call('settings/get')
 }
 
-export function saveSettings(settings: Settings): Promise<{ settings: Settings }> {
-  return call('settings/set', { settings })
+export function saveSettings(
+  settings: Settings,
+  /** 代理密码：不传=保留已存，''=清除，非空=改写 */
+  options?: { proxyPassword?: string },
+): Promise<{ settings: Settings }> {
+  return call('settings/set', {
+    settings,
+    ...(options?.proxyPassword !== undefined ? { proxyPassword: options.proxyPassword } : {}),
+  })
 }

@@ -11,6 +11,7 @@
  */
 import { spawn } from 'node:child_process'
 import { existsSync, mkdtempSync, rmSync, statSync } from 'node:fs'
+import net from 'node:net'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -143,6 +144,112 @@ async function expectError(name, promise, expectedCode, contains = '') {
     )
   }
 }
+
+/* W8：最小 IMAP/SMTP mock（明文，security=none），只求 core 的
+ * add_account_password 校验（IMAP 登录 + SELECT INBOX + SMTP 握手）走得通，
+ * 让 engine-check 在空库离线环境也能有一个真实（非 local）账户来验证
+ * B1 连接设置回填与 B2 账户级代理密码。 */
+
+function startImapMock({ dieAfterLogin = false } = {}) {
+  const server = net.createServer((socket) => {
+    socket.write('* OK IMAP4rev1 mock ready\r\n')
+    let buffered = ''
+    let idleTag = null
+    socket.on('data', (chunk) => {
+      buffered += chunk.toString('utf8')
+      let index
+      while ((index = buffered.indexOf('\r\n')) >= 0) {
+        const line = buffered.slice(0, index)
+        buffered = buffered.slice(index + 2)
+        const tag = line.split(' ')[0] || '*'
+        const command = (line.split(' ')[1] || '').toUpperCase()
+        const ok = (text) => socket.write(`${tag} OK ${text}\r\n`)
+        switch (command) {
+          case 'CAPABILITY':
+            socket.write('* CAPABILITY IMAP4rev1 AUTH=PLAIN\r\n')
+            ok('CAPABILITY completed')
+            break
+          case 'LOGIN':
+          case 'AUTHENTICATE':
+            if (dieAfterLogin) {
+              // W9-K5(c)：登录 OK 照常送达（flush 后再掐断）——core 的
+              // SELECT INBOX 只会拿到 EOF，add 校验必须在 SELECT 阶段失败，
+              // 插件侧映射为可读中文。
+              socket.write(`${tag} OK logged in\r\n`, () => socket.destroy())
+              return
+            }
+            ok('logged in')
+            break
+          case 'SELECT':
+          case 'EXAMINE':
+            socket.write('* 1 EXISTS\r\n* OK [UIDVALIDITY 1] UIDs valid\r\n')
+            ok(`[READ-WRITE] ${command} completed`)
+            break
+          case 'LIST':
+          case 'LSUB':
+            socket.write('* LIST () "/" INBOX\r\n')
+            ok(`${command} completed`)
+            break
+          case 'IDLE':
+            idleTag = tag
+            socket.write('+ idling\r\n')
+            break
+          case 'LOGOUT':
+            socket.write('* BYE mock logging out\r\n')
+            ok('LOGOUT completed')
+            socket.end()
+            break
+          default:
+            if (line.trim().toUpperCase() === 'DONE' && idleTag) {
+              socket.write(`${idleTag} OK IDLE terminated\r\n`)
+              idleTag = null
+            } else {
+              ok('completed')
+            }
+        }
+      }
+    })
+    socket.on('error', () => {})
+  })
+  return new Promise((resolvePromise) => server.listen(0, '127.0.0.1', () => resolvePromise(server)))
+}
+
+function startSmtpMock() {
+  const server = net.createServer((socket) => {
+    socket.write('220 mock ESMTP ready\r\n')
+    let buffered = ''
+    socket.on('data', (chunk) => {
+      buffered += chunk.toString('utf8')
+      let index
+      while ((index = buffered.indexOf('\r\n')) >= 0) {
+        const line = buffered.slice(0, index)
+        buffered = buffered.slice(index + 2)
+        const command = line.slice(0, 4).toUpperCase()
+        if (command === 'EHLO' || command === 'HELO') {
+          socket.write('250-mock greets you\r\n250-AUTH PLAIN\r\n250 8BITMIME\r\n')
+        } else if (command === 'AUTH') {
+          socket.write('235 2.7.0 Authentication successful\r\n')
+        } else if (command === 'MAIL' || command === 'RCPT' || command === 'NOOP') {
+          socket.write('250 OK\r\n')
+        } else if (command === 'DATA') {
+          socket.write('354 End with <CR><LF>.<CR><LF>\r\n')
+        } else if (line === '.') {
+          socket.write('250 OK queued\r\n')
+        } else if (command === 'QUIT') {
+          socket.write('221 Bye\r\n')
+          socket.end()
+        } else {
+          socket.write('250 OK\r\n')
+        }
+      }
+    })
+    socket.on('error', () => {})
+  })
+  return new Promise((resolvePromise) => server.listen(0, '127.0.0.1', () => resolvePromise(server)))
+}
+
+let imapMock = null
+let smtpMock = null
 
 try {
   const init = await call('plugin/initialize', { protocolVersions: [1, 2] })
@@ -615,10 +722,124 @@ try {
     '自动发现失败',
   )
 
+  // W8-B1/B2：mock 出一个明文 IMAP/SMTP 服务器，建一个真实账户——
+  // B1 验证账户视图的连接设置回填，B2 验证 account/networkSet 的顶层 password。
+  // W9-K5(a)：本地邮件账户（email 为 NULL 的 local 行）先于真实账户创建。
+  // vendor 的 find_by_mailbox 已做 NULL 兼容（见 UPSTREAM.md 记录的补丁），
+  // 两者必须共存——旧顺序（add 在前）是当年绕开毒行的 workaround，已撤销。
   const localMailA = await call('account/localMail', {})
   check('本地邮件建号返回 id', Number.isInteger(localMailA?.accountId) && localMailA.accountId > 0, JSON.stringify(localMailA))
   const localMailB = await call('account/localMail', {})
   check('本地邮件幂等（同 id）', localMailB?.accountId === localMailA.accountId)
+
+  imapMock = await startImapMock()
+  smtpMock = await startSmtpMock()
+  const mockImapPort = imapMock.address().port
+  const mockSmtpPort = smtpMock.address().port
+  const addedW8 = await call(
+    'account/add',
+    {
+      provider: 'imap',
+      email: 'mock@example.test',
+      username: 'mock@example.test',
+      password: 'mock-pass',
+      displayName: 'W8 Mock',
+      imapHost: '127.0.0.1',
+      imapPort: mockImapPort,
+      imapSecurity: 'none',
+      incomingLogin: 'plain',
+      smtpHost: '127.0.0.1',
+      smtpPort: mockSmtpPort,
+      smtpSecurity: 'none',
+      smtpLogin: 'plain',
+      smtpUsername: 'relay-user',
+    },
+    30000,
+  )
+  const mockAccountId = addedW8?.account?.id
+  check(
+    'K1 毒行共存：local 行在场时 account/add 仍成功',
+    Number.isInteger(mockAccountId) && mockAccountId > 0,
+    JSON.stringify(addedW8),
+  )
+  check('mock IMAP 账户建号成功', Number.isInteger(mockAccountId) && mockAccountId > 0, JSON.stringify(addedW8?.account))
+  const mockViewW8 = (await call('account/list'))?.items?.find((item) => item.id === mockAccountId)
+  check(
+    'W8-B1 account 视图带 protocol 与连接设置回填',
+    mockViewW8?.protocol === 'imap' &&
+      mockViewW8?.incomingLogin === 'plain' &&
+      mockViewW8?.smtpLogin === 'plain' &&
+      mockViewW8?.smtpUsername === 'relay-user' &&
+      mockViewW8?.receiveOnly === false,
+    JSON.stringify(mockViewW8),
+  )
+
+  const localView = (await call('account/list'))?.items?.find((item) => item.id === localMailA.accountId)
+  check(
+    'K2 本地邮件账户在 account/list 可见（协议 local）',
+    localView?.protocol === 'local' && localView?.displayName === '本地邮件',
+    JSON.stringify(localView),
+  )
+
+  // W9-K5(b)：关闭「仅收信」必须有 SMTP 服务器。先转仅收信（清空 SMTP 一侧），
+  // 再不带 host 关闭 → -32602；带 host+port 关闭 → 经 core 重校验后成功。
+  const roOnly = await call('account/update', { id: mockAccountId, receiveOnly: true })
+  check(
+    'account/update receiveOnly:true 生效',
+    roOnly?.account?.receiveOnly === true,
+    JSON.stringify(roOnly?.account),
+  )
+  await expectError(
+    'K3 receiveOnly:false 且无 SMTP 服务器报 -32602',
+    call('account/update', { id: mockAccountId, receiveOnly: false }),
+    -32602,
+    '需要填写 SMTP 服务器与端口',
+  )
+  const roOff = await call(
+    'account/update',
+    {
+      id: mockAccountId,
+      receiveOnly: false,
+      smtpHost: '127.0.0.1',
+      smtpPort: mockSmtpPort,
+      smtpSecurity: 'none',
+      smtpLogin: 'plain',
+      smtpUsername: 'relay-user',
+    },
+    30000,
+  )
+  check(
+    'K3 receiveOnly:false 带 host+port 关闭成功',
+    roOff?.account?.receiveOnly === false,
+    JSON.stringify(roOff?.account),
+  )
+
+  // W9-K5(c)：登录后即掐断的 mock——add 校验必须在 SELECT 阶段失败，且
+  // 插件侧映射为可读中文（不再绿灯放行建出 0 文件夹「健康」账户）。
+  const deathMock = await startImapMock({ dieAfterLogin: true })
+  try {
+    await expectError(
+      'K4 account/add 登录后断开报可读错误',
+      call(
+        'account/add',
+        {
+          provider: 'imap',
+          email: 'dying@example.test',
+          username: 'dying@example.test',
+          password: 'pw',
+          imapHost: '127.0.0.1',
+          imapPort: deathMock.address().port,
+          imapSecurity: 'none',
+          incomingLogin: 'plain',
+        },
+        30000,
+      ),
+      -32000,
+      '服务器在登录后断开',
+    )
+  } finally {
+    deathMock.close()
+  }
 
   await expectError(
     'createPop3 缺 POP3 服务器报 -32602',
@@ -675,6 +896,57 @@ try {
     }),
     -32602,
     '密码',
+  )
+
+  // W8-B2：account/networkSet 的密码指令在顶层 `password`（settings 只描述
+  // 代理补丁）；`settings.password` 为旧版兼容。
+  const ownProxyW8 = { use: 'own', kind: 'http', host: '127.0.0.1', port: 8080, user: 'ana', bypass: '' }
+  const pwSetW8 = await call('account/networkSet', {
+    accountId: mockAccountId,
+    settings: { proxy: ownProxyW8 },
+    password: 'proxy-pass-1',
+  })
+  check(
+    'networkSet 顶层 password 随 own 代理保存（passwordSaved）',
+    pwSetW8?.settings?.proxy?.use === 'own' && pwSetW8?.settings?.passwordSaved === true,
+    JSON.stringify(pwSetW8?.settings),
+  )
+  const pwSavedW8 = await call('account/network', { accountId: mockAccountId })
+  check(
+    'account/network 回读 passwordSaved=true',
+    pwSavedW8?.settings?.passwordSaved === true && pwSavedW8?.settings?.proxy?.use === 'own',
+    JSON.stringify(pwSavedW8?.settings),
+  )
+  const pwClearW8 = await call('account/networkSet', {
+    accountId: mockAccountId,
+    settings: {},
+    password: '',
+  })
+  check(
+    'networkSet 空补丁 + 顶层空串清除密码',
+    pwClearW8?.settings?.proxy?.use === 'own' && pwClearW8?.settings?.passwordSaved === false,
+    JSON.stringify(pwClearW8?.settings),
+  )
+  const pwResetW8 = await call('account/networkSet', {
+    accountId: mockAccountId,
+    settings: { proxy: { use: 'app' } },
+    password: null,
+  })
+  check(
+    'networkSet 恢复 app 代理 + 顶层 null 清密码',
+    pwResetW8?.settings?.proxy?.use === 'app' && pwResetW8?.settings?.passwordSaved === false,
+    JSON.stringify(pwResetW8?.settings),
+  )
+  // 原有 45 秒用例（「账户深度」段落里同款断言在该段落因空库被 SKIP，
+  // 这里用 mock 账户真正跑一遍）。
+  check(
+    'networkSet 45 秒被拒',
+    (
+      await call('account/networkSet', {
+        accountId: mockAccountId,
+        settings: { serverTimeoutSeconds: 45 },
+      }).catch((error) => error?.rpc)
+    )?.code === -32602,
   )
 
   const profMade = await call('profile/save', { name: '工作', color: '#3584e4' })
@@ -976,7 +1248,235 @@ try {
       `code=${code} ${error?.message}`,
     )
   }
+
+  // ---- W6：连接设置对齐（服务器字段可编辑 / 网络代理 / 纯文本回复）----
+  // 离线覆盖：参数校验在碰 core 之前报 -32602（点名参数）；代理设置走
+  // core 独立 API（无网络交互）；真连路径（建号/编辑重校验服务器）需可达
+  // 服务器，由 UI/真机覆盖。
+  await expectError(
+    'account/update 非法 incomingSecurity 报 -32602',
+    call('account/update', { id: 999999, incomingSecurity: 'bogus' }),
+    -32602,
+    'incomingSecurity',
+  )
+  await expectError(
+    'account/update 非法 incomingLogin 报 -32602',
+    call('account/update', { id: 999999, incomingLogin: 'nope' }),
+    -32602,
+    'incomingLogin',
+  )
+  await expectError(
+    'account/update 越界 incomingPort 报 -32602',
+    call('account/update', { id: 999999, incomingPort: 65536 }),
+    -32602,
+    'incomingPort',
+  )
+  // 只有展示项字段时不进编辑路径：未知账户保持旧行为（-32000 账户不存在），
+  // 不会因为走了新路径而改变错误码。
+  await expectError(
+    'account/update 仅 displayName 保持旧行为（未知账户 -32000）',
+    call('account/update', { id: 999999, displayName: 'x' }),
+    -32000,
+    '账户不存在',
+  )
+  await expectError(
+    'createPop3 非法 smtpLogin 报 -32602',
+    call('account/createPop3', {
+      email: 'u@example.test',
+      pop3Host: 'pop.example.test',
+      password: 'pw',
+      smtpLogin: 'nope',
+    }),
+    -32602,
+    'smtpLogin',
+  )
+  await expectError(
+    'createPop3 非字符串 trustedCertificatePem 报 -32602',
+    call('account/createPop3', {
+      email: 'u@example.test',
+      pop3Host: 'pop.example.test',
+      password: 'pw',
+      trustedCertificatePem: 3,
+    }),
+    -32602,
+    'trustedCertificatePem',
+  )
+  // W9-K6：创建路径端口严格校验——越界/负数/字符串都报 -32602 点名参数，
+  // 不再静默钳制（clamp）或回落默认值。
+  await expectError(
+    'account/add imapPort 越界报 -32602',
+    call('account/add', {
+      email: 'u@example.test',
+      imapHost: 'h.example.test',
+      password: 'pw',
+      imapPort: 65536,
+    }),
+    -32602,
+    'imapPort',
+  )
+  await expectError(
+    'account/add imapPort 负数报 -32602',
+    call('account/add', {
+      email: 'u@example.test',
+      imapHost: 'h.example.test',
+      password: 'pw',
+      imapPort: -1,
+    }),
+    -32602,
+    'imapPort',
+  )
+  await expectError(
+    'account/add imapPort 字符串报 -32602（不再回落默认）',
+    call('account/add', {
+      email: 'u@example.test',
+      imapHost: 'h.example.test',
+      password: 'pw',
+      imapPort: '993',
+    }),
+    -32602,
+    'imapPort',
+  )
+  await expectError(
+    'createPop3 pop3Port 越界报 -32602',
+    call('account/createPop3', {
+      email: 'u@example.test',
+      pop3Host: 'pop.example.test',
+      password: 'pw',
+      pop3Port: 0,
+    }),
+    -32602,
+    'pop3Port',
+  )
+
+  // W6-C：预设库扩容——19 家、含 POP3/JMAP 字段、域名识别可命中。
+  const presetsW6 = await call('account/presets')
+  const presetItems = presetsW6?.items ?? []
+  const qqPreset = presetItems.find((item) => item.key === 'qq')
+  const fastmailPreset = presetItems.find((item) => item.key === 'fastmail')
+  check(
+    'account/presets 扩容 19 家且 POP3/JMAP 字段齐备',
+    presetItems.length >= 19 &&
+      qqPreset?.pop3Host === 'pop.qq.com' &&
+      qqPreset?.pop3Port === 995 &&
+      fastmailPreset?.jmapUrl === 'https://api.fastmail.com/jmap' &&
+      presetItems.every((item) => ['imap', 'graph'].includes(item.provider)),
+    `items=${presetItems.length}`,
+  )
+
+  // settings/get 暴露 networkProxy（mode+manual 形状）与只读的
+  // networkProxyPasswordSaved。
+  const settingsW6 = await call('settings/get')
+  check(
+    'settings/get 暴露 networkProxy 与 networkProxyPasswordSaved',
+    settingsW6?.settings?.networkProxy &&
+      typeof settingsW6.settings.networkProxy.mode === 'string' &&
+      typeof settingsW6.settings.networkProxy.manual === 'object' &&
+      typeof settingsW6.settings.networkProxyPasswordSaved === 'boolean',
+    JSON.stringify(settingsW6?.settings?.networkProxy),
+  )
+  await expectError(
+    'settings/set 手动代理缺主机报 -32602',
+    call('settings/set', {
+      settings: { networkProxy: { mode: 'manual', manual: { kind: 'socks5', host: '', port: 1080 } } },
+    }),
+    -32602,
+  )
+  await expectError(
+    'settings/set 非法 networkProxy.mode 报 -32602',
+    call('settings/set', { settings: { networkProxy: { mode: 'bogus' } } }),
+    -32602,
+    'mode',
+  )
+  const proxySet = await call('settings/set', {
+    settings: {
+      networkProxy: {
+        mode: 'manual',
+        manual: { kind: 'http', host: '127.0.0.1', port: 8080, user: 'u', bypass: 'localhost' },
+      },
+    },
+    proxyPassword: 'engine-check-proxy-pw',
+  })
+  check(
+    'settings/set networkProxy manual 回显 + proxyPassword 保存',
+    proxySet?.settings?.networkProxy?.mode === 'manual' &&
+      proxySet.settings.networkProxy.manual?.kind === 'http' &&
+      proxySet.settings.networkProxy.manual?.host === '127.0.0.1' &&
+      proxySet.settings.networkProxy.manual?.port === 8080 &&
+      proxySet.settings.networkProxyPasswordSaved === true,
+    JSON.stringify(proxySet?.settings?.networkProxy),
+  )
+  // 顶层 proxyPassword=''（不在 settings 里）= 清除已存代理密码。
+  const proxyPwClear = await call('settings/set', { settings: {}, proxyPassword: '' })
+  check(
+    'proxyPassword 空串清除 passwordSaved',
+    proxyPwClear?.settings?.networkProxyPasswordSaved === false,
+    JSON.stringify(proxyPwClear?.settings?.networkProxyPasswordSaved),
+  )
+  // 收尾回 system；mode 切走不清 manual 配置（与 core 语义一致）。
+  const proxyReset = await call('settings/set', { settings: { networkProxy: { mode: 'system' } } })
+  check(
+    'networkProxy 收敛回 system 且保留 manual 配置',
+    proxyReset?.settings?.networkProxy?.mode === 'system' &&
+      proxyReset.settings.networkProxy.manual?.host === '127.0.0.1' &&
+      proxyReset.settings.networkProxy.manual?.port === 8080,
+    JSON.stringify(proxyReset?.settings?.networkProxy),
+  )
+
+  // account/settings 视图含 plainTextReplies：core 的配置列表把本地邮件
+  // 账户排除在外（list_configs 过滤 local），空库又没有真实密码账户，
+  // 所以这里按账户有无分流——查得到配置就断言键与写入回显，查不到就 SKIP。
+  let localAcctSettings = null
+  try {
+    localAcctSettings = await call('account/settings', { id: localMailA.accountId })
+  } catch {
+    // 本地邮件账户在配置列表之外（-32000 账户不存在），按无账户处理。
+  }
+  if (localAcctSettings?.settings) {
+    check(
+      'account/settings 视图含 plainTextReplies',
+      typeof localAcctSettings.settings.plainTextReplies === 'boolean',
+      JSON.stringify(localAcctSettings.settings),
+    )
+    const plainSet = await call('account/settingsSet', {
+      id: localMailA.accountId,
+      settings: { plainTextReplies: false },
+    })
+    check(
+      'account/settingsSet plainTextReplies 写入回显',
+      plainSet?.settings?.plainTextReplies === false,
+      JSON.stringify(plainSet?.settings),
+    )
+  } else {
+    console.log('SKIP account/settings plainTextReplies：engine-check 环境无真实账户')
+  }
+
+  // W9-K5(a)：本地邮件账户可按 localMail 返回的 id 删除（此前报「账户不
+  // 存在」，K1 修复后毒行可清理），删除后列表只剩真实账户。收尾执行，
+  // 不影响前面的段落。
+  const localRemoved = await call('account/remove', { id: localMailA.accountId })
+  check(
+    'K1 account/remove 可删除本地邮件账户',
+    localRemoved?.deleted === true,
+    JSON.stringify(localRemoved),
+  )
+  const listAfterRemove = (await call('account/list'))?.items ?? []
+  check(
+    'K1 删除后列表只剩真实账户',
+    !listAfterRemove.some((item) => item.id === localMailA.accountId) &&
+      listAfterRemove.some((item) => item.id === mockAccountId),
+    JSON.stringify(listAfterRemove.map((item) => item.id)),
+  )
+  const localMailAgain = await call('account/localMail', {})
+  check(
+    'K1 删除后可重新创建本地邮件账户',
+    Number.isInteger(localMailAgain?.accountId) &&
+      localMailAgain.accountId > 0 &&
+      localMailAgain.accountId !== localMailA.accountId,
+    JSON.stringify(localMailAgain),
+  )
 } finally {
+  imapMock?.close()
+  smtpMock?.close()
   child.stdin.end()
   child.kill()
   rmSync(dataDir, { recursive: true, force: true })

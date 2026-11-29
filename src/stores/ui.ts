@@ -5,13 +5,15 @@
  * 工作区模式与 Profile 只影响界面，持久化到 localStorage，不写后端 settings。
  */
 import { create } from 'zustand'
-import { hostAppearance, hostLocale } from '../lib/bridge'
+import { hostAppearance, hostLocale, normalizeHostLocale, bridge } from '../lib/bridge'
 import {
   applyAppearanceCss,
   DEFAULT_CUSTOM_THEME,
   normalizeAccentPreset,
   normalizeCustomTheme,
   normalizeTextSize,
+  pickHostAccentToken,
+  setHostAccentToken,
 } from '../lib/appearance'
 import type { CustomThemeSetting, InterfaceTextSize, ThemePreset } from '../lib/rpc'
 import { createPluginKvStore } from '../../shared/frontend/pluginStorage'
@@ -126,7 +128,10 @@ function persist(state: PersistedUI): void {
 const persisted = loadPersisted()
 
 interface UIState {
+  /** 解析后的界面 locale（语言选择器写 'host' 哨兵时由这里落地为宿主语言） */
   locale: string
+  /** W7 语言来源：'host' = 跟随宿主（默认）；否则为显式选择的语言 */
+  localePref: string
   appearance: 'light' | 'dark'
   workspaceMode: WorkspaceMode
   profiles: Profile[]
@@ -150,6 +155,10 @@ interface UIState {
   /** 撰写器拼写检查（浏览器/系统词典） */
   spellcheck: boolean
   setLocale: (locale: string) => void
+  /** 宿主 locale/env 推送：仅跟随模式生效；raw 缺省时重读桥上当前值 */
+  applyHostLocale: (raw?: string) => void
+  /** W7：读宿主 theme.tokens 的强调色 → default 预设主色跟随（幂等，缺失时回内置色板） */
+  applyHostAccentTokens: () => void
   setAppearance: (appearance: 'light' | 'dark') => void
   setWorkspaceMode: (mode: WorkspaceMode) => void
   toggleWorkspaceMode: () => void
@@ -186,6 +195,7 @@ function snapshot(state: UIState): PersistedUI {
 
 export const useUI = create<UIState>((set, get) => ({
   locale: hostLocale(),
+  localePref: 'host',
   appearance: hostAppearance(),
   workspaceMode: persisted.workspaceMode ?? 'full',
   profiles: persisted.profiles ?? [DEFAULT_PROFILE],
@@ -201,7 +211,23 @@ export const useUI = create<UIState>((set, get) => ({
   sidebarHidden: false,
   dirPicker: null,
   view: 'mail',
-  setLocale: (locale) => set({ locale }),
+  setLocale: (locale) => {
+    if (locale === 'host' || locale === '') {
+      // 「跟随 DBX」哨兵：落地为当前宿主语言，env 推送继续跟随
+      set({ localePref: 'host', locale: hostLocale() })
+      return
+    }
+    set({ localePref: locale, locale })
+  },
+  applyHostLocale: (raw) => {
+    if (get().localePref !== 'host') return
+    const locale = typeof raw === 'string' && raw ? normalizeHostLocale(raw) : hostLocale()
+    if (locale !== get().locale) set({ locale })
+  },
+  applyHostAccentTokens: () => {
+    setHostAccentToken(pickHostAccentToken(bridge()?.theme?.tokens))
+    applyAppearanceState(get())
+  },
   setView: (view) => set({ view }),
   setAppearance: (appearance) => set({ appearance }),
   setWorkspaceMode: (workspaceMode) => {
@@ -291,6 +317,8 @@ function applyAppearanceState(state: Pick<UIState, 'accentPreset' | 'customTheme
 }
 applyAppearanceState(useUI.getState())
 useUI.subscribe((state) => applyAppearanceState(state))
+// W7：宿主主题令牌里的强调色（default 预设主色跟随）；theme env 推送会再次刷新
+useUI.getState().applyHostAccentTokens()
 
 /**
  * 后端 settings → ui store 外观镜像（ThreadList/Reader 等消费端读 ui store）。

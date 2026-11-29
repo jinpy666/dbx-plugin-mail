@@ -102,23 +102,23 @@
 | — | `capabilities/get` | — | 新增 |
 | `app/bootstrap` | `app/bootstrap` | `Core::start_mail_ui_with_platform` | 返回 `capabilities` + 迁移状态 |
 | `app/info` | `app/info` | — | 增加 engine 信息 |
-| `account/presets` | `account/presets` | — | 保留（服务商预设是我们的） |
-| `account/list` | `account/list` | `list_accounts` | 字段对齐 camelCase |
-| `account/add` | `account/add` | `add_account_password` | 密码 / OAuth 分支 |
-| `account/update` | `account/update` | `set_account_*` / `reauth_account` | 按字段分派 |
-| `account/remove` | `account/remove` | `remove_account` | |
+| `account/presets` | `account/presets` | — | 保留（服务商预设是我们的）；W6-C 扩容 19 家并新增可选字段 `pop3Host/pop3Port/pop3Security/jmapUrl`（空 = 无，向后兼容） |
+| `account/list` | `account/list` | `list_accounts` | 字段对齐 camelCase；**W9-K2 起**列表尾部追加「本地邮件」账户视图（core 列表过滤 local 行）：`id` = `account/localMail` 返回的 id，`displayName`「本地邮件」，`protocol:"local"`，无地址/服务器/同步字段（留空），`app/bootstrap` 同步注入同一形状 |
+| `account/add` | `account/add` | `add_account_password` | 密码 / OAuth 分支；**W6** 起接受连接设置透传（见 §3.8）；**W9-K6 起** `imapPort`/`smtpPort` 严格校验（见 §3.8）；**W9-K4 起**登录后断开报可读错误（见 §3.8） |
+| `account/update` | `account/update` | `set_account_*` / `add_account_password`（同邮箱=编辑）/ `reauth_account` | 按字段分派；**W6** 起服务器字段走编辑路径（见 §3.8） |
+| `account/remove` | `account/remove` | `remove_account` | **W9-K1 起**「本地邮件」账户可按 `account/localMail` 返回的 id 删除（此前列表外账户报「账户不存在」） |
 | `account/test` | `account/test` | `test_connection` | |
 | `account/discover` | `account/discover` | — | 保留（域名预设 + 自动填） |
 | `account/oauthBegin` | `account/oauthBegin` | `start_oauth` | |
-| `account/oauthStatus` | `account/oauthStatus` | — | 轮询授权结果 |
+| `account/oauthStatus` | `account/oauthStatus` | — | 轮询授权结果；**W8 起** `done` 只回 `{status:"done"}`，不带 `refreshToken`（真值由 `claim` 服务端取走） |
 | `account/oauthCancel` | `account/oauthCancel` | `cancel_oauth` | |
 | — | `account/oauthSubmitRedirect` | `broker.submit_redirect` | **新增**：远程/容器场景把回调 URL 交回侧车 |
 | `account/byConnection` | `account/byConnection` | — | 保留（hostconn 1:1） |
 | `connection/*` | `connection/*` | — | 保留（宿主连接管理器） |
 | — | `account/autodiscover` | — | **W4-D 新增**：Thunderbird autoconfig 自动发现（引擎无关的纯网络探测） |
 | — | `account/localMail` | `repo::local::ensure` | **W4-D 新增**：本地邮件账户创建/回读 |
-| — | `account/createPop3` | `add_account_password` | **W4-D 新增**：POP3 建号（`account/add` 只承诺 IMAP/Graph，不扩容） |
-| — | `account/createJmap` | `add_account_password` | **W5-B 新增**：JMAP 建号（带 `jmap_url`，同 `account/createPop3` 的 `add_account_password` 通路） |
+| — | `account/createPop3` | `add_account_password` | **W4-D 新增**：POP3 建号（`account/add` 只承诺 IMAP/Graph，不扩容）；**W6** 起同样接受连接设置透传（见 §3.8） |
+| — | `account/createJmap` | `add_account_password` | **W5-B 新增**：JMAP 建号（带 `jmap_url`，同 `account/createPop3` 的 `add_account_password` 通路）；JMAP 无独立服务器连接设置，**不**提供 §3.8 的透传字段 |
 | — | `account/color` | `set_account_color` / legacy `account/update` | **W4-D 新增**：账户标记色 |
 | — | `profile/list\|save\|delete` | `save_mail_profile` / `delete_mail_profile` / `assign_account_profile` | **W4-D 新增**：本地邮件 Profile（账户集合列） |
 
@@ -174,7 +174,7 @@
 | `draft/save` | `draft/save` | `save_draft` |
 | `draft/list` | `draft/list` | `list_messages`（Drafts 视图） |
 | `draft/delete` | `draft/delete` | `delete_draft` |
-| `outbox/list` | `outbox/list` | `scheduled_sends` |
+| `outbox/list` | `outbox/list` | `scheduled_sends` | 项内 `status` ∈ `queued`/`sending`/`failed`/`sent`/`canceled`；**W9-K7 起**透传上游可能的 `paused`（已暂停）/`retrying`（重试中）不再抹成 `queued`（vendored core 当下只回 `pending`/`inflight`/`failed`/`uncertain`，两值是为上游新状态预留的直传臂）；`attempts` 恒 0（core 不暴露尝试次数） |
 | `outbox/cancel` | `outbox/cancel` | `cancel_send` |
 | `outbox/retry` | `outbox/retry` | `send_now` |
 | `outbox/delete` | `outbox/delete` | `cancel_send` + 删除草稿 |
@@ -213,7 +213,7 @@
 | --- | --- | --- |
 | `account/autodiscover` | `{email}` → `{incoming?, outgoing?}` | 对邮箱域名依次请求 `https://autoconfig.<domain>/mail/config-v1.1.xml` 与 `https://<domain>/.well-known/autoconfig/mail/config-v1.1.xml`，解析 `<incomingServer type="imap">`（无 imap 时回退 `type="pop3"`）与 `<outgoingServer type="smtp">`，每步超时 5s。`incoming/outgoing` 形如 `{protocol: "imap"\|"pop3"\|"smtp", host, port, security: "tls"\|"starttls"\|"none", username}`（username 保留 `%EMAILADDRESS%`/`%EMAILLOCALPART%` 占位符，由向替换）。两个来源都不可达时返回可读中文错误（-32000），向导回退手动填写。引擎无关（同 `connection/test` 的纯探测定位）。 |
 | `account/localMail` | `{}` → `{accountId}` | flectar：core 库 `repo::local::ensure`（存在即返回 id，否则创建本地账户 + Trash 文件夹）；幂等。legacy：-32004（legacy 无本地邮件账户概念）。 |
-| `account/createPop3` | `{email, password, username?, displayName?, pop3Host, pop3Port?, pop3Security?, smtpHost?, smtpPort?, smtpSecurity?, signature?}` → `{account, vault, warnings}` | POP3 密码建号，落 `add_account_password(MailProtocol::Pop3)`（core 建号时会先校验凭据）。仅 flectar；legacy -32004。**不**扩容 `account/add`（其 IMAP/Graph 语义已固定）。 |
+| `account/createPop3` | `{email, password, username?, displayName?, pop3Host, pop3Port?, pop3Security?, smtpHost?, smtpPort?, smtpSecurity?, signature?, incomingLogin?, smtpLogin?, smtpUsername?, smtpPassword?, trustedCertificatePem?, receiveOnly?}` → `{account, vault, warnings}` | POP3 密码建号，落 `add_account_password(MailProtocol::Pop3)`（core 建号时会先校验凭据）。仅 flectar；legacy -32004。**不**扩容 `account/add`（其 IMAP/Graph 语义已固定）。W6 起的连接设置透传字段语义见 §3.8。 |
 | `account/createJmap` | `{email, jmapUrl, username, password, displayName?}` → `{accountId}` | **W5-B**：JMAP 密码建号，落 `add_account_password(MailProtocol::Jmap)` 带 `jmap_url`（core 的 JMAP 分支把 URL 归一化成会话基址后再建号；JMAP 无独立入站主机/端口，SMTP 提交走 core 的 EmailSubmission）。校验（-32602）：`email` 非空且含 `@`；`jmapUrl` 非空且以 `http(s)://` 开头；`username` 非空；`password` 非空。返回前等首次文件夹发现（≤10s，失败不阻断建号）。仅 flectar；legacy -32004。向导侧 `jmapUrl` 默认按邮箱域名猜 `https://jmap.<domain>/.well-known/jmap`。 |
 | `account/color` | `{accountId, color}` → `{ok: true}` | 账户标记色（`#RRGGBB`，大小写归一）。flectar 走 core `set_account_color`（同时把该账户移出所有 Profile——色值归属唯一，core 语义）；`color` 传空串恢复生成色。legacy 复用 `account/update` 的 color 字段。 |
 | `profile/list` | `{}` → `{profiles: [{id, name, color, accountIds}]}` | core `settings.mail_profiles` 全集（`MailProfile` camelCase）。legacy -32004。 |
@@ -223,6 +223,85 @@
 > Profile 是纯本地的账户分组（core `settings.mail_profiles`），不映射任何
 > 服务商对象；成员只能是已连接账户（本地邮件账户不可入 Profile）。列表页
 > 按 Profile 过滤视图不在本批次承诺内，仅做管理面。
+
+### 3.8 W6 连接设置对齐（服务器字段可编辑 / 网络代理 / 纯文本回复）
+
+对齐上游 flectar/mail 的设置对话框：新建与「服务器设置」编辑最终都走 core
+的 `add_account_password`——同邮箱再次提交即视为编辑（保留账户 id 与账户
+自己的代理、重新连接校验服务器，失败则整次保存回滚）。所有新参数可选，
+老调用方行为不变；非法枚举/越界端口报 `-32602` 并点名参数（中文）。
+**W9-K6 起**创建路径的端口（`imapPort`/`smtpPort`/`pop3Port`）严格校验：
+JSON 整数 1-65535，缺省/null 用默认值；越界（0/65536/负数）或类型不对
+（字符串、小数、布尔）一律 `-32602` 点名参数——不再像旧 `param_int().clamp()`
+那样静默钳制（`"993"` 等字符串旧实现会静默替换成默认值，现改为显式拒绝，
+格式良好的调用方不受影响）。**W9-K4 起**建号/编辑重校验阶段（登录成功后
+core 会 `SELECT INBOX`）服务器掐断连接时返回可读中文：「服务器在登录后
+断开（打开收件箱失败）：请检查服务器是否正常」（其余错误保持原形状）。
+
+创建透传（`account/add` IMAP 分支与 `account/createPop3`；`createJmap` 不提供）：
+
+| 参数 | 取值 | 语义 |
+| --- | --- | --- |
+| `incomingLogin` | `automatic` \| `plain` \| `login` | 入站登录方式（入站没有 `none`） |
+| `smtpLogin` | `automatic` \| `plain` \| `login` \| `none` | SMTP 登录方式；`none` = 中继无登录，core 会清掉 `smtpUsername` |
+| `smtpUsername` | string | SMTP 独立用户名（trim 后非空才生效） |
+| `smtpPassword` | string | SMTP 独立密码（空串/缺省不保存；core 在无独立用户名时回落主密码） |
+| `trustedCertificatePem` | string | 账户级自签名证书信任锚（trim 后透传，空串保持空串；core 会校验 PEM） |
+| `receiveOnly` | bool | `true` = 只收不发：`smtpHost` 强制置空、端口归零，core 随即清掉 SMTP 登录与用户名 |
+
+`account/update` 服务器字段编辑（任一键出现即走编辑路径；全缺省 = 旧行为）：
+
+| 参数 | 取值 | 缺省语义 |
+| --- | --- | --- |
+| `username` | string | 保留现值 |
+| `incomingHost` / `incomingPort` / `incomingSecurity` | string / 1-65535 / `tls`\|`starttls`\|`none` | 各自保留现值 |
+| `incomingLogin` | `automatic`\|`plain`\|`login` | 保留现值 |
+| `smtpHost` / `smtpPort` / `smtpSecurity` / `smtpLogin` | 同创建 | 各自保留现值（receive-only 账户的 `smtpHost` 现值是空串） |
+| `smtpUsername` | string | **缺省保留**现值；显式空串 = 清除独立用户名 |
+| `smtpPassword` | string | **缺省保留**已存 SMTP 密码（core 编辑路径回读 `SmtpPassword` 槽）；空串 = 清除；非空 = 覆盖 |
+| `trustedCertificatePem` | string | 缺省保留现值；空串 = 清除 |
+| `receiveOnly` | bool | `true` = SMTP 一侧清空；`false`/缺省不强制。**W9-K3**：`false` 且落点 SMTP host 为空（现值就空、补丁也没给）报 `-32602「需要填写 SMTP 服务器与端口才能关闭「仅收信」」`——core 由「SMTP host 空」推导仅收信，host 空时该开关静默无效 |
+| `password` | string | 缺省从凭据槽 `engine:<id>:password` 回读现有密码（core 拒绝空密码）；非空 = 覆盖 |
+
+前置拒绝（`-32602`）：本地邮件账户（无服务器可编辑）、OAuth/Graph 账户
+（凭据由授权流管理，换凭据请 `account/oauthBegin` 重新授权）、无主密码
+（无 `password` 参数且凭据槽读不到）、关闭「仅收信」时 SMTP host 为空
+（W9-K3，见上表）。编辑成功后继续套用展示项映射
+（`displayName`/`color`/间隔/范围/签名），单次调用可混改；响应仍是
+`{account}`，字段为更新后的现值。账户代理与服务器超时由 core 编辑路径
+保留，不接受本组参数覆盖。
+
+设置侧（v1 `settings/get|set`）：
+
+- `settings.networkProxy`：`{mode: "system"|"direct"|"manual", manual: {kind: "socks5"|"http"|"socks4a", host, port, user, bypass}}`，
+  来自 core `network_settings`；`settings/set` 按传入键合并，`manual` 模式下
+  主机为空或端口 0 报 `-32602`。
+- `networkProxyPasswordSaved`（只读 bool）：手动代理密码是否已存。
+- 顶层可选参数 `proxyPassword`（**不在** `settings` 里）：缺省 = 保留已存
+  密码，空串 = 清除，非空 = 设为新密码。代理不在 core 全局 Settings 里，
+  走独立的 `set_network_settings` API，先于全局设置生效。
+
+`account/settings` v1 视图新增 `plainTextReplies`（bool，缺省 true——纯文本
+邮件的回复保持纯文本）；`account/settingsSet` 接受该键，与 `messageFormat`
+共用 core 的一个存储字段，合成一次 `set_account_message_format` 写入（两个
+键无论先后都不互相覆盖）。本地邮件账户在 core 配置列表之外，读写仍按
+账户不存在处理。
+
+**W8 补充**：
+
+- `account/networkSet` 的密码指令移到**顶层** `password`（`settings` 只描述
+  代理补丁与超时）；旧版放在 `settings.password` 的形状仍兼容，两处都有时
+  顶层优先。语义不变：缺省 = 保留已存密码，字符串 = 改写，`null` / 空串 =
+  清除。只有密码指令、没有代理补丁时也照常保存（带当前代理值重放）；
+  `settings` 与顶层 `password` 都缺省仍报 `-32602`。
+- `account/oauthStatus` 的 `done` 载荷只含 `{status:"done"}`，**不再携带
+  `refreshToken`**——前端从不消费它；真值仍由服务端 `claim`（`account/add`
+  / `account/update` 的 `oauthState`）取走，授权流不受影响。
+- 账户视图（`account/list` / `account/add` / `account/update` 回读等 v1
+  `Account` 形状）新增可选连接设置回填：`protocol`（`imap`/`pop3`/`jmap`/
+  `gmail`/`local`）、`incomingLogin`、`smtpLogin`、`smtpUsername`、
+  `trustedCertificatePem`、`receiveOnly`（bool）。缺省/无配置时字段不出现
+  （legacy 引擎与宿主连接账户保持旧形状），前端服务器设置页以此显示当前值。
 
 ---
 
@@ -283,18 +362,18 @@
 | 方法 | 说明 |
 | --- | --- |
 | `app/bootstrap` | core 账户/文件夹/设置/计数；未读用 `mailbox_badge_counts`，作用域兼容 `accountId`/`connectionId` |
-| `account/add` | IMAP/SMTP 密码账户直接建号；带 `oauthState` 时只回读 core 已建好的 Graph 账户 |
+| `account/add` | IMAP/SMTP 密码账户直接建号；带 `oauthState` 时只回读 core 已建好的 Graph 账户；W6 起接受连接设置透传（§3.8） |
 | `account/oauthBegin\|Status\|Cancel` | core `start_oauth` / `reauth_account`：插件转发授权 URL、轮询后台结果、取消并唤醒回调 |
 | `sync/status` | core 事件（`sync/progress`/`sync/status`/`account/state`）维护的进度快照；`log` 为空 |
 | `engine/migration` | 旧库账户/授权迁移报告（`imported`/`repaired`/`skipped`/`failed` + 原因）；`engine/status.migration` 同一份 |
 | `account/list` | core 账户（展示字段与 bootstrap 共用） |
-| `account/update` | displayName/color/syncInterval/mailHistory/signature；不支持的字段忽略但回 ok |
+| `account/update` | displayName/color/syncInterval/mailHistory/signature；W6 起服务器字段走「同邮箱编辑」路径（§3.8），其余不支持的字段仍忽略但回 ok |
 | `account/remove` | core `remove_account` + 清理 `engine:<id>:*` 固定槽位 + 宿主连接绑定；不存在返回 -32000 |
 | `account/discover` | 触发一次 core 账户同步（发现文件夹），最多等 30s，超时不报错 |
 | `account/byConnection` | `engine/host-links.json` 的 connectionId → core 账户，返回带 `hostBound`/`hostConnectionId` 的 v1 `Account` |
 | `connection/connect` | 幂等建号：按邮箱复用 core 账户（刷新凭据/显示名）或 `add_account_password`；等待文件夹出现并后台首拉 |
 | `connection/disconnect` | 移除内存会话、解除绑定，账户切到 `CheckInterval::Manual` 并关 push；账户与缓存保留 |
-| `settings/get\|set` | core 全局设置 + 插件侧 `pageSize`；与 bootstrap 共用 `settings::view`，legacy 独有键按默认值降级 |
+| `settings/get\|set` | core 全局设置 + 插件侧 `pageSize` + W6 `networkProxy`/`networkProxyPasswordSaved`（独立代理 API，顶层 `proxyPassword` 控密码，§3.8）；`locale` 值域 = 7 语种 \| `"host"`（W7：跟随 DBX 宿主界面语言，core 侧表达为 `language:"system"`，双向映射）；与 bootstrap 共用 `settings::view`，legacy 独有键按默认值降级 |
 | `mailbox/list` | core 文件夹（role `spam` 映射为 v1 的 `junk`）；默认只列可见文件夹，`includeHidden:true` 时返回全部并带 `hidden`/`synced` |
 | `mailbox/sync` / `sync/now` | 文件夹级 `check_folder` 或账户级 `sync_accounts`；30s 超时后转后台并写 `report.errors` |
 | `mail/list` | core `list_threads`，返回 v1 `ThreadItem`；`labelId` 直接限定标签；`tab`（W4-A）映射 split_id -1/-2（重点/其他） |
@@ -307,7 +386,7 @@
 | `mail/routeTab` | W4-A：core `route_thread_to_tab`（target 仅 important/other）；legacy -32004；demo 走 `mailExtraHandlers` |
 | `highImportance` | W4-A：`ThreadItem`/`MessageSummary`/`MessageDetail` 补 `highImportance` 位（会话层取 core `ThreadSummary`，消息层经 `repo::messages::importance` 补齐；legacy 恒 false） |
 | `mail/labels` | core `perform_action` 的 `add_label`/`remove_label`；按 `threadIds`（优先）或 `messageIds` |
-| `account/settings` / `account/settingsSet` | core `AccountConfig.settings`：历史范围、下载策略、检查间隔、推送、已发送副本、订阅文件夹、邮件格式、已读回执 |
+| `account/settings` / `account/settingsSet` | core `AccountConfig.settings`：历史范围、下载策略、检查间隔、推送、已发送副本、订阅文件夹、邮件格式、纯文本回复（W6）、已读回执 |
 | `account/autodiscover` | 引擎无关的 Thunderbird autoconfig 探测（`engine/autodiscover.rs`，5s 超时，不可达返回可读中文错误） |
 | `account/localMail` / `account/createPop3` / `account/createJmap` / `account/color` | W4-D/W5-B：`repo::local::ensure`（幂等建号）/ `add_account_password(Pop3)` / `add_account_password(Jmap)` / `set_account_color`；legacy 按 §3.7 降级 |
 | `profile/list\|save\|delete` | W4-D：core `settings.mail_profiles` 管理（`save_mail_profile` + `assign_account_profile` 差量折算 `accountIds`）；legacy -32004 |
@@ -334,7 +413,7 @@
 | `notify/list\|dismiss\|read` | 应用内通知中心：读 `notification_outbox`（聚合/撤回/已读联动 mail flags） |
 | `mail/receiptStatus\|readReceipt` | core 回执请求判定与 `answer_read_receipt`（一次性标记） |
 | `account/folderRoles\|folderRoleSet` | core `account_folder_roles` / `set_account_folder_role`（IMAP，sent/drafts/trash/spam/archive） |
-| `account/network\|networkSet\|networkCheck` | core `account_network` / `set_account_network` / `set_account_server_timeout` / `check_network`（代理 `{"use":…}` 形状；超时白名单 30/60/120/300） |
+| `account/network\|networkSet\|networkCheck` | core `account_network` / `set_account_network` / `set_account_server_timeout` / `check_network`（代理 `{"use":…}` 形状；超时白名单 30/60/120/300；**W8 起** `networkSet` 的密码指令在顶层 `password`，`settings.password` 兼容；**W9-K8 起** `own` 代理未设用户名（user 空白）时提交密码报 `-32602「代理未设置用户名时无需密码」`——core 对空用户静默丢弃，显式拒绝避免误以为已保存） |
 | `account/autoReply\|autoReplySet\|autoReplyCheck` | core 自动回复（Gmail/Microsoft/JMAP 服务端直存；IMAP 走 Sieve 可能 `ask` 确认；capability: server/sieve/none） |
 | `storage/stats\|snapshot\|cleanup\|cleanupSet\|cleanupRun` | 统计（数据目录+每账户消息体积口径）、core `create_database_snapshot` / `set_folder_cleanup` / `empty_old_mail` |
 | `account/exportMail\|importPreview\|import` | core `export_account_mail`（仅 POP3/本地）、`mail_import::scan_folder`+`import_mail`（Thunderbird/Apple/Outlook/mbox/备份，两阶段）、`import_account_configs` |

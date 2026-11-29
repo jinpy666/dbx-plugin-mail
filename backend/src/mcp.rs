@@ -1168,6 +1168,12 @@ mod tests {
             last_error: String::new(),
             host_bound: false,
             host_connection_id: String::new(),
+            protocol: None,
+            incoming_login: None,
+            smtp_login: None,
+            smtp_username: None,
+            trusted_certificate_pem: None,
+            receive_only: None,
         };
         db::account_insert(conn, &account, "test-ref").unwrap()
     }

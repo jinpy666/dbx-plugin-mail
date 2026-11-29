@@ -29,6 +29,7 @@ import {
 } from '../../lib/rpc/calendar'
 import { useUI } from '../../stores/ui'
 import { t } from '../../lib/i18n'
+import { openExternalLink } from '../../lib/workbench'
 import '../../styles/calendar.css'
 
 const COLORS = ['#3584e4', '#2ec27e', '#9141ac', '#e01b24', '#e5a50a', '#2190a4']
@@ -107,7 +108,7 @@ export function CalendarSettingsSection({ accounts }: { accounts?: CalendarAccou
         if (!oauthAccount) throw new Error(t(locale, 'calendar.settings.authFailed'))
         const result = await connectCalendar(kind, { accountId: oauthAccount.id })
         if (result.pending && result.state) {
-          if (result.authorizeUrl) window.open(result.authorizeUrl, '_blank', 'noopener')
+          if (result.authorizeUrl) void openExternalLink(result.authorizeUrl)
           setPendingState(result.state)
           return
         }

@@ -1,5 +1,6 @@
 /**
- * 深色模式检查：走真实 UI 切主题（设置 → 深色），验证邮件正文字色跟随主题
+ * 深色模式检查：走真实 UI 切主题（设置 → 外观 → 深色；UX-8 主题开关在「外观」tab），
+ * 验证邮件正文字色跟随主题
  */
 import { chromium, executablePath } from './browser.mjs'
 import { fileURLToPath } from 'node:url'
@@ -14,6 +15,8 @@ await page.waitForTimeout(500)
 
 await page.getByRole('button', { name: '设置' }).click()
 await page.waitForTimeout(400)
+await page.locator('.dialog .tabs .tab').filter({ hasText: /^外观$/ }).click()
+await page.waitForTimeout(200)
 await page.getByRole('button', { name: '深色', exact: true }).click()
 await page.waitForTimeout(400)
 await page.keyboard.press('Escape')

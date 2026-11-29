@@ -1,6 +1,6 @@
 [package]
 name = "dbx-mail-backend"
-version = "0.1.11"
+version = "0.1.12"
 edition = "2021"
 rust-version = "1.88"
 description = "DBX 邮件插件原生 Sidecar：IMAP 同步、SMTP 投递、SQLite 缓存与附件文件读写"
@@ -40,7 +40,9 @@ aes-gcm = "0.10"
 rand = "0.8"
 sha2 = "0.10"
 urlencoding = "2"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+# `socks` 让 Manual/System 模式下的 SOCKS5 代理对 HTTPS 客户端可用：
+# reqwest 0.12.28 里该 feature 为空标记（SOCKS 实现已入树），不新增任何依赖。
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "socks"] }
 
 # 邮件引擎（P1：仅脚手架接入，业务方法仍在 legacy 模块）。vendor 子树由
 # scripts/vendor-flectar.sh 生成；不要手改 crates/ 下的上游源码。

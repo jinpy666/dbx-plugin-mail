@@ -30,6 +30,7 @@ pub mod readonly;
 pub mod rules;
 pub mod safety;
 pub mod saved_searches;
+pub mod server_edit;
 pub mod settings;
 pub mod write;
 
@@ -71,6 +72,7 @@ use flectar_mail_core::config::Paths;
 use serde_json::{json, Value};
 
 use crate::secrets::SecretStore;
+use crate::RpcError;
 
 /// vendor 的上游基线（与 `vendor/flectar/UPSTREAM.md`、P0 报告一致）。
 pub const UPSTREAM_COMMIT: &str = "f825d45cd422284e9ed9dad3e20662157f57f107";
@@ -124,6 +126,51 @@ pub fn data_dir(plugin_data_dir: &Path) -> std::path::PathBuf {
 /// 引擎数据库路径（core 在数据目录下生成 `flectar-mail.db`）。
 pub fn db_path(plugin_data_dir: &Path) -> std::path::PathBuf {
     data_dir(plugin_data_dir).join("flectar-mail.db")
+}
+
+/// 把「本地邮件」账户兜底补进账户列表（W9-K2，`account/list` 与
+/// `app/bootstrap` 共用）：core 的账户列表过滤 local 行（无地址、无服务
+/// 器），UI 要在侧栏/账户页看到它就得在这里补一条视图。已存在同 id 时
+/// 跳过（防御：core 未来不再过滤时不会重复）。
+pub(crate) async fn append_local_account(
+    items: &mut Vec<crate::model::Account>,
+    core: &flectar_mail_core::Core,
+) {
+    let local_id = match core.local_mail_account().await {
+        Ok(Some(id)) => id,
+        _ => return,
+    };
+    if items.iter().any(|item| item.id == local_id) {
+        return;
+    }
+    items.push(convert::local_account_view(local_id));
+}
+
+/// W9-K4：建号/编辑校验失败时，登录后连接被服务器掐断的识别与话术。
+/// core 的校验路径（`check_imap_smtp`）登录成功后会 `SELECT INBOX`；服务器
+/// 在这一步断开时 core 只回 `imap error: connection lost`（async-imap 的
+/// EOF → `Error::ConnectionLost`），用户无从下手，这里换成人话。
+pub(crate) fn connection_lost_text(
+    context: &str,
+    error: &flectar_mail_core::error::CoreError,
+) -> Option<String> {
+    let lost = match error {
+        flectar_mail_core::error::CoreError::Imap(text) => {
+            text.contains("connection lost") || text.starts_with("io:")
+        }
+        _ => false,
+    };
+    lost.then(|| {
+        format!("{context}：服务器在登录后断开（打开收件箱失败）：请检查服务器是否正常")
+    })
+}
+
+/// 建号路径的 core 失败映射（[`super::readonly`] 与 [`super::hostconn`] 等
+/// 建号入口共用）：连接被掐断给专门话术，其余保持 `core_error` 的形状。
+pub(crate) fn add_error(context: &str, error: flectar_mail_core::error::CoreError) -> RpcError {
+    let message = connection_lost_text(context, &error)
+        .unwrap_or_else(|| format!("{context}：{error}"));
+    RpcError::internal(message)
 }
 
 /// 已启动的引擎。字段私有，业务方法经 [`EngineHandle::core`] 取 `Core`。
@@ -181,6 +228,15 @@ pub async fn start(
     let core = flectar_mail_core::Core::start_mail_ui_with_credentials(paths, store)
         .await
         .map_err(|error| format!("flectar-mail-core 启动失败：{error}"))?;
+    // 代理数据面：装系统源（幂等，main 里更早已调过）+ 按持久化设置重放
+    // 全局代理配置（core 启动路径已做过一次；这里走 backend 的刷新通道，
+    // 顺带验证该通道可用）。之后设置保存路径走 core 的
+    // `set_network_settings`（其内部重放 apply_app_proxy），兜底 tick 见
+    // proxy_state::spawn_tick。
+    crate::proxy_state::install();
+    if let Err(error) = crate::proxy_state::refresh_with(&core, credentials.clone()).await {
+        eprintln!("[dbx-mail] 代理配置刷新失败（沿用 core 启动时的重放结果）：{error}");
+    }
     // 先订阅再返回，避免启动阶段的账户状态事件被丢掉。订阅任务与响应共用
     // stdout 锁，逐行写出。
     let receiver = core.bus.subscribe();

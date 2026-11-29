@@ -370,6 +370,13 @@ mod tests {
             last_error: String::new(),
             host_bound: false,
             host_connection_id: String::new(),
+            // legacy 账户不带 v2 引擎的连接设置回填（W8-B1），一律缺省。
+            protocol: None,
+            incoming_login: None,
+            smtp_login: None,
+            smtp_username: None,
+            trusted_certificate_pem: None,
+            receive_only: None,
         }
     }
 

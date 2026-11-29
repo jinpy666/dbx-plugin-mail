@@ -46,6 +46,7 @@ export const zhFiles = {
   'files.preview.close': '关闭预览',
   'files.preview.tooLarge': '文件过大，无法直接预览，请下载后查看',
   'files.preview.downloadHint': '下载文件',
+  'files.preview.saveFailed': '保存失败：宿主下载通道不可用（{name}）',
 
   /* 链接服务 */
   'files.links.title': '链接服务',
@@ -106,6 +107,7 @@ export const enFiles: Record<FilesKey, string> = {
   'files.preview.close': 'Close preview',
   'files.preview.tooLarge': 'Too large to preview — download it instead',
   'files.preview.downloadHint': 'Download file',
+  'files.preview.saveFailed': 'Save failed: host download channel unavailable ({name})',
   'files.links.title': 'Link services',
   'files.links.empty':
     'No link services yet. Add a Nextcloud app password to share files by link.',
@@ -163,6 +165,7 @@ export const zhTWFiles: Record<FilesKey, string> = {
   'files.preview.close': '關閉預覽',
   'files.preview.tooLarge': '檔案過大，無法直接預覽，請下載後檢視',
   'files.preview.downloadHint': '下載檔案',
+  'files.preview.saveFailed': '儲存失敗：宿主下載通道不可用（{name}）',
   'files.links.title': '連結服務',
   'files.links.empty': '還沒有連結服務。新增 Nextcloud 應用程式密碼後，即可用連結分享檔案。',
   'files.links.add': '新增服務',
@@ -220,6 +223,7 @@ export const esFiles: Record<FilesKey, string> = {
   'files.preview.close': 'Cerrar vista previa',
   'files.preview.tooLarge': 'Demasiado grande para previsualizar; descárgalo',
   'files.preview.downloadHint': 'Descargar archivo',
+  'files.preview.saveFailed': 'Error al guardar: canal de descarga del host no disponible ({name})',
   'files.links.title': 'Servicios de enlaces',
   'files.links.empty':
     'Aún no hay servicios de enlaces. Añade una contraseña de aplicación de Nextcloud para compartir por enlace.',
@@ -278,6 +282,7 @@ export const itFiles: Record<FilesKey, string> = {
   'files.preview.close': 'Chiudi anteprima',
   'files.preview.tooLarge': 'Troppo grande per l’anteprima: scaricalo',
   'files.preview.downloadHint': 'Scarica file',
+  'files.preview.saveFailed': 'Salvataggio non riuscito: canale di download dell’host non disponibile ({name})',
   'files.links.title': 'Servizi di link',
   'files.links.empty':
     'Ancora nessun servizio di link. Aggiungi una password per app di Nextcloud per condividere tramite link.',
@@ -336,6 +341,7 @@ export const jaFiles: Record<FilesKey, string> = {
   'files.preview.close': 'プレビューを閉じる',
   'files.preview.tooLarge': 'サイズが大きすぎてプレビューできません。ダウンロードしてください',
   'files.preview.downloadHint': 'ファイルをダウンロード',
+  'files.preview.saveFailed': '保存できませんでした：ホストのダウンロード経路が利用できません（{name}）',
   'files.links.title': 'リンクサービス',
   'files.links.empty':
     'リンクサービスがまだありません。Nextcloud のアプリパスワードを追加すると、リンクでファイルを共有できます。',
@@ -394,6 +400,7 @@ export const ptFiles: Record<FilesKey, string> = {
   'files.preview.close': 'Fechar pré-visualização',
   'files.preview.tooLarge': 'Grande demais para pré-visualizar; baixe o arquivo',
   'files.preview.downloadHint': 'Baixar arquivo',
+  'files.preview.saveFailed': 'Falha ao salvar: canal de download do host indisponível ({name})',
   'files.links.title': 'Serviços de link',
   'files.links.empty':
     'Ainda não há serviços de link. Adicione uma senha de app do Nextcloud para compartilhar por link.',

@@ -15,6 +15,7 @@ import { Bell, Check, CheckCheck, ChevronDown, ChevronUp, X } from 'lucide-react
 import { toast } from 'sonner'
 import { t } from '../../lib/i18n'
 import { bridge } from '../../lib/bridge'
+import { onWorkbenchClose } from '../../lib/workbench'
 import { notifyDismiss, notifyList, notifyRead } from '../../lib/rpc/feedback'
 import type { NotifyItem } from '../../lib/rpc/feedback'
 import { formatListTime } from '../../lib/format'
@@ -48,13 +49,17 @@ export function NotificationCenter() {
     }
   }, [])
 
-  // 挂载 + 60 秒轮询
+  // 挂载 + 60 秒轮询（W7：工作台关闭时停表；宿主无 onClose 时 no-op）
   useEffect(() => {
     void refresh()
     const timer = window.setInterval(() => {
       if (!document.hidden) void refresh()
     }, POLL_MS)
-    return () => window.clearInterval(timer)
+    const stopClose = onWorkbenchClose(() => window.clearInterval(timer))
+    return () => {
+      window.clearInterval(timer)
+      stopClose()
+    }
   }, [refresh])
 
   // 后端事件：mail/new 与 mail/updated 都可能改变通知的新旧/已读状态
@@ -165,7 +170,8 @@ export function NotificationCenter() {
   const summaryNames = unreadItems
     .slice(0, 2)
     .map((item) => item.sender)
-    .join('、')
+    // F11：分隔符按语言（中日用 、，其余用逗号）
+    .join(t(locale, 'misc.listSeparator'))
 
   return (
     <div className="notify-bell-wrap" ref={wrapRef}>

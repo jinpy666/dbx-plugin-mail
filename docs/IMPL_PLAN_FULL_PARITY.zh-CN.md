@@ -102,10 +102,10 @@
 
 | ID | 能力 | 上游证据 | core API | 现状 | 差距 | 批次 |
 | --- | --- | --- | --- | --- | --- | --- |
-| A01 | 账户发现/预设/高级服务器设置 | features.md `Server settings` | `account/autodiscover`（autoconfig 双源） | ✅ 自动发现 + POP3 高级字段 + 五类型向导（W4-D） | — | — |
+| A01 | 账户发现/预设/高级服务器设置 | features.md `Server settings` | `account/autodiscover`（autoconfig 双源） | ✅ 自动发现 + POP3 高级字段 + 五类型向导（W4-D）；向导高级项（登录方式/SMTP 独立账号密码/自签名证书/只收不发）随 `account/add`·`createPop3` 对齐（W6）；预设库扩容 19 家（网易三域拆分/新浪/搜狐/阿里企业邮/Yandex/Zoho/Fastmail·JMAP/GMX/Proton·Bridge）+ POP3·JMAP 服务器字段 + 向导录入引导（快捷条/域名识别卡/授权码指引，W6-C） | — | — |
 | A02 | 文件夹角色/特殊文件夹映射 | `folder-roles.slint` | `account_folder_roles` / `set_account_folder_role` | ✅ 设置账户卡片内逐文件夹角色（B6 已落地，B13 审计漏更） | — | — |
 | A03 | 订阅文件夹/仅同步订阅 | features.md | `subscribed_folders_only` | ✅ | — | — |
-| A04 | 服务器超时、代理、证书 | `network.slint` | `set_account_server_timeout` | ✅ |  —  | B6 |
+| A04 | 服务器超时、代理、证书 | `network.slint` | `set_account_server_timeout` | ✅（B6）；W6 补齐：账户证书随 `account/update` 可编辑、应用级代理入 `settings/get\|set`（`networkProxy`）；代理数据面接线：TCP/TLS 拨号经 core `connect_for`（SOCKS5/HTTP CONNECT + bypass）、HTTPS 客户端统一 `client_proxy`、系统源 scutil+env（W6-B） | — | B6/W6/W6-B |
 | A05 | 发送身份/别名、默认身份、From 菜单（≤1000） | features.md `Sender addresses` | `list_sender_identities` / `save_sender_identity` / `set_default_sender_identity` | ✅ | — | B1 |
 | A06 | 每身份自动 Cc/Bcc（账户 + 身份 + provider） | features.md `Automatic Cc and Bcc` | `SenderIdentity` / `copies_for` | ✅ | — | B1 |
 | A07 | 命名签名、新建/回复默认、撰写器选择、富文本签名 | `email-templates.slint`、features.md `Signatures` | `Signature` 模型 | ✅ | — | B1 |
@@ -113,6 +113,7 @@
 | A09 | 本地邮件 / POP3 | `local-mail.slint`、features.md | `local_mail_account` / `add_account_password(Pop3)` | ✅ 向导一键本地邮件 + POP3 建号（W4-D） | — | — |
 | A10 | OAuth 应用凭据 | features.md `Sign-in settings` | `set_oauth_apps` | ✅ | — | — |
 | A11 | Profile/账户颜色/账户徽标 | features.md `Profiles` | `profile/list|save|delete` / `set_account_color` | ✅ Profile 管理面 + 账户颜色 + 侧栏圆点徽标（W4-D；列表按 Profile 过滤待后续） | — | — |
+| A12 | 服务器设置可编辑（设置对话框保存即重校验） | features.md `Server settings` | `add_account_password`（同邮箱 = 编辑：保留 id/代理，重连校验） | ✅ `account/update` 服务器字段（主机/端口/安全/登录/密码/证书/只收不发，W6；OAuth/本地账户拒绝） | — | W6 |
 
 ### 2.4 撰写、发送与提醒
 

@@ -4,23 +4,20 @@
  * 复用 B7 PreviewLayer 的 `classifyPreviewKind`（不改该组件——它绑定
  * `mail/part` 的 messageId+index 取数，云端文件在 files/download 拿到
  * base64 后在本层渲染；语义与 B7 一致：不发起任何未授权网络请求）。
+ *
+ * W7：下载走宿主 saveFile 优先（沙箱 iframe 里 <a download> 被静默拦截）；
+ * 宿主失败时明确报错（F6：程序化锚点下载在沙箱里是死路，不再回退）。
  */
 import { useEffect, useMemo, useState } from 'react'
+import type { MouseEvent } from 'react'
 import { Download, Loader2, X } from 'lucide-react'
+import { toast } from 'sonner'
 import { t } from '../../lib/i18n'
 import { formatBytes } from '../../lib/format'
 import { classifyPreviewKind } from '../reader/PreviewLayer'
+import { base64ToBytes, hasHostFileSave, saveBytesToHostPath } from '../../lib/fileSave'
 import type { CloudFileItem, FileDownload } from '../../lib/rpc/filesbox'
 import { useUI } from '../../stores/ui'
-
-function base64ToBytes(base64: string): Uint8Array<ArrayBuffer> {
-  const binary = atob(base64)
-  const bytes = new Uint8Array(new ArrayBuffer(binary.length))
-  for (let index = 0; index < binary.length; index += 1) {
-    bytes[index] = binary.charCodeAt(index)
-  }
-  return bytes
-}
 
 export function FilesPreview({
   file,
@@ -57,6 +54,22 @@ export function FilesPreview({
   const downloadHref = `data:${mime || 'application/octet-stream'};base64,${data.dataBase64}`
   const sizeLabel = file.size ? formatBytes(file.size) : ''
 
+  /** W7：宿主 saveFile 优先的下载；取消不提示路径。F6：宿主失败时不再程序化
+   *  触发 <a download>——沙箱 iframe 里它被静默拦掉（死路），改为明确报错；
+   *  云盘文件字节只在插件侧（files/download），没有附件那样的后端落盘 RPC。 */
+  const handleDownload = async (event: MouseEvent<HTMLAnchorElement>, name: string) => {
+    if (!hasHostFileSave()) return /* 无能力：保持 <a download> 原行为 */
+    event.preventDefault()
+    const saved = await saveBytesToHostPath(name, base64ToBytes(data.dataBase64), mime || undefined)
+    if (saved.status === 'host') {
+      toast.success(t(locale, 'toast.savedTo', { path: saved.path ?? name }))
+    } else if (saved.status === null) {
+      toast.info(t(locale, 'toast.saveCancelled'))
+    } else {
+      toast.error(t(locale, 'files.preview.saveFailed', { name }))
+    }
+  }
+
   return (
     <div className="fls-preview-backdrop" data-testid="files-preview" onClick={onClose}>
       <div className="fls-preview" onClick={(event) => event.stopPropagation()}>
@@ -70,6 +83,7 @@ export function FilesPreview({
             href={downloadHref}
             download={data.name || file.name}
             title={t(locale, 'files.preview.downloadHint')}
+            onClick={(event) => void handleDownload(event, data.name || file.name)}
           >
             <Download size={14} />
             {t(locale, 'files.download')}
@@ -88,7 +102,12 @@ export function FilesPreview({
           ) : (
             <div className="fls-empty">
               <p>{t(locale, 'files.preview.tooLarge')}</p>
-              <a className="fls-btn" href={downloadHref} download={data.name || file.name}>
+              <a
+                className="fls-btn"
+                href={downloadHref}
+                download={data.name || file.name}
+                onClick={(event) => void handleDownload(event, data.name || file.name)}
+              >
                 <Download size={14} />
                 {t(locale, 'files.preview.downloadHint')}
               </a>

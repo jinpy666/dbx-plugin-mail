@@ -344,6 +344,13 @@ fn row_to_account(row: &Row<'_>) -> rusqlite::Result<Account> {
         host_bound: int_bool(row.get("host_bound")?),
         host_connection_id: row.get("host_connection_id")?,
         user_id: row.get("user_id")?,
+        // legacy 库不带 v2 引擎的连接设置回填（W8-B1），一律缺省。
+        protocol: None,
+        incoming_login: None,
+        smtp_login: None,
+        smtp_username: None,
+        trusted_certificate_pem: None,
+        receive_only: None,
     })
 }
 
@@ -1764,6 +1771,12 @@ PRAGMA user_version = 1;
             last_error: String::new(),
             host_bound: false,
             host_connection_id: String::new(),
+            protocol: None,
+            incoming_login: None,
+            smtp_login: None,
+            smtp_username: None,
+            trusted_certificate_pem: None,
+            receive_only: None,
         }
     }
 

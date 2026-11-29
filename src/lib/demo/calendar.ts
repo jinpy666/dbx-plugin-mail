@@ -391,7 +391,12 @@ export const calendarHandlers: Record<string, (params: Record<string, unknown>) 
     return delay({ ok: true, eventId: linked.id })
   },
 
-  'calendar/invitation': () => delay({ card: cardSnapshot() }),
+  // UX-7：邀请卡只属于真正是会议的那封邮件——其余 messageId 返回 null，
+  // 不再让每封邮件都渲染同一场「季度规划工作坊」。
+  'calendar/invitation': (params) =>
+    delay({
+      card: Number(params.messageId) === demoInvitationMessageId ? cardSnapshot() : null,
+    }),
 
   'calendar/sync': () => delay({ ok: true }),
 

@@ -58,25 +58,42 @@ export function hostAppearance(): 'light' | 'dark' {
   return source === 'dark' ? 'dark' : 'light'
 }
 
+/** 宿主 locale 原始值归一化为插件支持的 7 种 locale；未知语言回退英文 */
+export function normalizeHostLocale(raw: string): string {
+  const value = raw.toLowerCase().replace('_', '-')
+  if (value.startsWith('zh')) {
+    return value.includes('tw') || value.includes('hk') || value.includes('hant') ? 'zh-TW' : 'zh-CN'
+  }
+  if (value.startsWith('ja')) return 'ja'
+  if (value.startsWith('es')) return 'es'
+  if (value.startsWith('it')) return 'it'
+  if (value.startsWith('pt')) return 'pt'
+  return 'en'
+}
+
 /** 宿主语言归一化为插件支持的 7 种 locale；未知语言回退英文 */
 export function hostLocale(): string {
-  const raw = (bridge()?.locale ?? 'zh-CN').toLowerCase().replace('_', '-')
-  if (raw.startsWith('zh')) {
-    return raw.includes('tw') || raw.includes('hk') || raw.includes('hant') ? 'zh-TW' : 'zh-CN'
-  }
-  if (raw.startsWith('ja')) return 'ja'
-  if (raw.startsWith('es')) return 'es'
-  if (raw.startsWith('it')) return 'it'
-  if (raw.startsWith('pt')) return 'pt'
-  return 'en'
+  return normalizeHostLocale(bridge()?.locale ?? 'zh-CN')
 }
 
 /**
  * 宿主工作台下发的连接上下文：connection-provider 打开的 tab 携带 connectionId，
  * 用于「一个连接一个邮箱」的作用域模式；独立打开（插件中心等）返回空串。
+ *
+ * HARM-1：context 可能随宿主推送更新（reopen/作用域切换），onContext handler
+ * 经 applyHostContext 存最新值，hostConnectionId 优先读它——bridge.context
+ * 由宿主 SDK 在 init 时设置，推送更新未必同步写回。
  */
+let pushedContext: Record<string, unknown> | null = null
+
+/** onContext 推送到达时更新最新连接上下文（null/非对象按「回到独立打开」处理） */
+export function applyHostContext(context: unknown): void {
+  pushedContext = context && typeof context === 'object' ? (context as Record<string, unknown>) : null
+}
+
 export function hostConnectionId(): string {
-  const value = bridge()?.context?.connectionId
+  const source = pushedContext ?? bridge()?.context
+  const value = source?.connectionId
   return typeof value === 'string' ? value : ''
 }
 

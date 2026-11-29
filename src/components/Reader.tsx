@@ -49,6 +49,8 @@ import { useMail } from '../stores/mail'
 import { useTabs } from '../stores/tabs'
 import { openForward, openNewMessage, openReply, useComposer } from '../stores/composer'
 import { openExternalLink } from '../lib/workbench'
+import { base64ToBytes, hasHostFileSave, saveBytesToHostPath } from '../lib/fileSave'
+import { READER_RECEIPT_KEY, interactionPrefs } from '../lib/interactionPrefs'
 import { pickDirectory, useUI } from '../stores/ui'
 import { useReaderPrefs, ZOOM_STEP } from '../stores/readerPrefs'
 import { readerT } from '../lib/i18n/reader'
@@ -688,7 +690,15 @@ export function Reader() {
                         const { outcome } = await api.unsubscribeRun(detail.id)
                         if (outcome.kind === 'needsBrowser') {
                           await copyText(outcome.url)
-                          toast.success(t(locale, 'toast.unsubscribeBrowser', { url: outcome.url }))
+                          // W7：除复制外给一个「打开浏览器」动作按钮——退订点击链路里
+                          // 调 openExternalLink（宿主 openUrl 白名单 → 弹窗 → 复制），
+                          // 用户手势上下文里 window.open 通常可用。
+                          toast.success(t(locale, 'toast.unsubscribeBrowser', { url: outcome.url }), {
+                            action: {
+                              label: t(locale, 'action.openBrowser'),
+                              onClick: () => void openExternalLink(outcome.url),
+                            },
+                          })
                         } else {
                           toast.success(
                             t(
@@ -1178,7 +1188,33 @@ function MessageBody({ detail }: { detail: MessageDetail }) {
     }
   }, [html, allowImages, detail.id])
 
+  // UX-6：附件卡点击即下载（复用 saveAttachment 的宿主优先流程），
+  // 进行中/成功/失败均有反馈；进行中由 loading toast + 卡内 spinner 承担。
+  const [savingIdx, setSavingIdx] = useState<number | null>(null)
+
   const saveAttachment = async (file: Attachment) => {
+    // W7 宿主优先保存：宿主有 saveFile 能力时，附件字节经 mail/part 取回后由
+    // 宿主落盘（沙箱 iframe 里 <a download> 被静默拦截，这是宿主内唯一可靠通道）。
+    // 取数失败 / 宿主拒绝 → 原样回退 DirPicker + 后端写盘流程，零回归。
+    if (hasHostFileSave()) {
+      try {
+        const part = await api.readPart(detail.id, file.index)
+        const bytes = base64ToBytes(part.dataBase64)
+        const saved = await saveBytesToHostPath(file.filename || 'attachment', bytes, part.mime || file.mime || undefined)
+        if (saved.status === 'host') {
+          toast.success(t(locale, 'toast.savedTo', { path: saved.path ?? file.filename }))
+          return
+        }
+        if (saved.status === null) {
+          // 用户在宿主保存对话框里点了取消
+          toast.info(t(locale, 'toast.saveCancelled'))
+          return
+        }
+        /* 'fallback'：宿主调用失败 → 走原流程 */
+      } catch {
+        /* mail/part 取数失败（legacy 引擎等）→ 走原流程 */
+      }
+    }
     const dir = await pickDirectory('', t(locale, 'dir.title'))
     if (!dir) return
     try {
@@ -1195,11 +1231,22 @@ function MessageBody({ detail }: { detail: MessageDetail }) {
   }
 
   // B7：附件点击 → 可预览类型走预览层（图片/PDF/文本，字节走 mail/part），
-  // 其余保持直接下载。
+  // 其余保持直接下载（UX-6：带进行中/成功/失败反馈，不再“点了没反应”）。
   const [previewFile, setPreviewFile] = useState<Attachment | null>(null)
   const openAttachment = (file: Attachment) => {
     if (classifyPreviewKind(file.mime, file.filename) === 'none') {
+      if (savingIdx !== null) return
+      setSavingIdx(file.index)
+      const loadingId = toast.loading(t(locale, 'toast.savingAttachment'))
       void saveAttachment(file)
+        .catch((cause) => {
+          toast.error(cause instanceof Error ? cause.message : String(cause), { id: loadingId })
+        })
+        .finally(() => {
+          // 成功/取消路径已在 saveAttachment 内各自提示；这里只收掉 loading 态
+          toast.dismiss(loadingId)
+          setSavingIdx(null)
+        })
       return
     }
     setPreviewFile(file)
@@ -1345,15 +1392,28 @@ function MessageBody({ detail }: { detail: MessageDetail }) {
           </div>
           <div className="attach-list">
             {visible.map((file) => (
-              <button key={file.index} className="attach" onClick={() => openAttachment(file)}>
+              <button
+                key={file.index}
+                className="attach"
+                onClick={() => openAttachment(file)}
+                title={file.mime || undefined}
+              >
                 <span className="attach-icon">
-                  <Paperclip size={13} />
+                  {savingIdx === file.index ? (
+                    <Loader2 size={13} className="spin" />
+                  ) : (
+                    <Paperclip size={13} />
+                  )}
                 </span>
                 <span style={{ minWidth: 0 }}>
                   <span className="attach-name" style={{ display: 'block' }}>
                     {file.filename || t(locale, 'misc.attachment')}
                   </span>
-                  <span className="attach-size">{formatBytes(file.size)}</span>
+                  {/* UX-6：大小 + 类型（数据里有就展示） */}
+                  <span className="attach-size">
+                    {formatBytes(file.size)}
+                    {file.mime ? ` · ${file.mime}` : ''}
+                  </span>
                 </span>
                 <Download size={13} style={{ color: 'var(--ink-faint)', flex: 'none' }} />
               </button>
@@ -1445,13 +1505,12 @@ function escapeText(value: string): string {
 
 /* ---------------- B5：已读回执应答卡 ---------------- */
 
-/** 「已应答过」的本地记录（localStorage）；服务端以 receiptStatus 为准。 */
-const RECEIPT_ANSWERED_KEY = 'dbx-mail:receiptAnswered'
+/** 「已应答过」的本地记录（插件 KV，宿主里 localStorage 不可写）；服务端以 receiptStatus 为准。 */
 const RECEIPT_ANSWERED_MAX = 200
 
 function answeredReceiptIds(): number[] {
   try {
-    const raw = window.localStorage.getItem(RECEIPT_ANSWERED_KEY)
+    const raw = interactionPrefs.getItem(READER_RECEIPT_KEY)
     const parsed: unknown = raw ? JSON.parse(raw) : []
     return Array.isArray(parsed)
       ? parsed.filter((id): id is number => typeof id === 'number')
@@ -1465,7 +1524,7 @@ function rememberReceiptAnswered(id: number) {
   try {
     const next = answeredReceiptIds().filter((existing) => existing !== id)
     next.push(id)
-    window.localStorage.setItem(RECEIPT_ANSWERED_KEY, JSON.stringify(next.slice(-RECEIPT_ANSWERED_MAX)))
+    interactionPrefs.setItem(READER_RECEIPT_KEY, JSON.stringify(next.slice(-RECEIPT_ANSWERED_MAX)))
   } catch {
     /* 本地记录失败只影响提示记忆，服务端状态仍兜底 */
   }

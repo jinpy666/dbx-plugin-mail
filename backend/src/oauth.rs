@@ -137,7 +137,13 @@ fn token_error(value: &serde_json::Value) -> String {
 /// token 端点请求（交换与刷新共用表单提交）
 async fn token_request(authority: &str, tenant: &str, form: &[(&str, &str)]) -> Result<TokenSet, String> {
     let url = format!("{authority}/{tenant}/oauth2/v2.0/token");
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder()
+        // W8-B6：先显式禁代理（堵 HTTP_PROXY 等环境变量兜底），再挂代理
+        // 数据面——逐请求问 core 全局配置（Direct 模式不会被环境变量旁路）。
+        .no_proxy()
+        .proxy(crate::proxy_state::client_proxy())
+        .build()
+        .map_err(|error| format!("HTTP 客户端初始化失败：{error}"))?;
     let response = client
         .post(&url)
         .form(form)
@@ -393,7 +399,9 @@ pub fn status(app: &Arc<App>, state: &str) -> Result<serde_json::Value, String> 
     match &pending.result {
         None => Ok(serde_json::json!({ "status": "pending" })),
         Some(Err(error)) => Ok(serde_json::json!({ "status": "failed", "error": error })),
-        Some(Ok(refresh_token)) => Ok(serde_json::json!({ "status": "done", "refreshToken": refresh_token })),
+        // W8-B3：done 只报状态，不带 refresh_token——前端从不消费它，
+        // 真值由 `claim` 在服务端取走（account/add / account/update）。
+        Some(Ok(_)) => Ok(serde_json::json!({ "status": "done" })),
     }
 }
 

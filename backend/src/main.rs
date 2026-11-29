@@ -22,10 +22,12 @@ mod mime;
 mod model;
 mod net_guard;
 mod oauth;
+mod proxy_state;
 mod secrets;
 mod smtp;
 mod stream;
 mod sync;
+mod sysproxy;
 mod tls;
 
 use std::collections::HashMap;
@@ -248,6 +250,11 @@ fn main() {
 
     let secrets = secrets::SecretStore::new(&data_dir);
 
+    // 代理数据面：在任何连接建立前装好系统代理源（macOS scutil + 环境变量
+    // 兜底）。core 的全局代理配置由引擎启动时从持久化设置重放（见
+    // engine::start → proxy_state::refresh_with）。
+    proxy_state::install();
+
     // 默认启动 flectar 引擎；`MAIL_ENGINE=legacy` 只是排障开关。引擎启动失败
     // 只写 stderr 并退回 legacy，避免整个插件不可用；原因见 engine/status。
     let (engine_handle, engine_error) = if engine::selected() == engine::EngineKind::Flectar {
@@ -307,6 +314,8 @@ fn main() {
     start_workers(app.clone());
     // 默认引擎启动后把旧库账户与授权迁进 core（后台，不阻塞首包）。
     engine::migrate::spawn(Arc::clone(&app));
+    // 代理配置兜底 tick：每 60s 从 core 重放全局代理配置（值不变零开销）。
+    proxy_state::spawn_tick(&app);
     serve(app);
 }
 
@@ -942,6 +951,11 @@ pub(crate) fn mail_fetch_image(app: &Arc<App>, params: &Value) -> RpcResult {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
         .redirect(net_guard::redirect_policy())
+        // W8-B8：远程图片固定直连（显式禁代理，含 HTTP_PROXY 等环境变量兜
+        // 底）。net_guard 的主机校验只看本机 DNS 视角；走代理时代理侧解析
+        // 可能不同（SSRF 降级），因此本客户端不接 core 代理数据面——
+        // 开代理的用户与 W6 之前一样直连取图，net_guard 仍逐跳把关。
+        .no_proxy()
         .build()
         .map_err(|error| RpcError::internal(format!("创建请求失败：{error}")))?;
     let result = app.rt.block_on(async {

@@ -4,6 +4,7 @@
  */
 
 import { call, NETWORK_TIMEOUT } from './common'
+import { createPluginKvStore } from '../../../shared/frontend/pluginStorage'
 
 /* ---------------- 收件规则（core MailRule） ---------------- */
 
@@ -172,30 +173,55 @@ export function ruleFromThread(threadId: number | string): Promise<{ rule: MailR
 
 /**
  * 阅读器/列表动作不能直接改 stores，预填规则经这里转交：
- * - localStorage 是持久草稿位（设置页稍后才挂载时也能取到，60 秒过期）；
+ * - KV 持久草稿位（设置页稍后才挂载时也能取到，60 秒过期）；
  * - 自定义事件是即时通知（设置页已开着时免轮询、立即消费）。
+ *
+ * HARM-2：草稿位从直写 localStorage 迁到 createPluginKvStore
+ * （host.storage → localStorage → 内存；工作台 opaque origin 里
+ * localStorage 访问直接抛 SecurityError，与 interactionPrefs 同因同解）。
+ * 键名归一为 `dbx-mail:ruleDraft`（旧键 `dbx-mail.ruleDraft` 在模块加载时
+ * 惰性迁移一次——KV 层的自动搬家按同名 key 生效，改名键需手工搬）。
  */
-const RULE_DRAFT_KEY = 'dbx-mail.ruleDraft'
+
+const RULE_DRAFT_KEY = 'dbx-mail:ruleDraft'
+/** 旧 localStorage 键（改名前）；读到即搬进 KV 并移除 */
+const LEGACY_RULE_DRAFT_KEY = 'dbx-mail.ruleDraft'
 const RULE_DRAFT_TTL_MS = 60_000
 export const RULE_DRAFT_EVENT = 'dbx-mail:rule-draft'
+
+export const ruleDraftStore = createPluginKvStore([RULE_DRAFT_KEY])
+
+/** 旧键一次性惰性迁移：KV 新键已有时不覆盖；localStorage 不可用（宿主沙箱）时无旧值可迁 */
+function migrateLegacyRuleDraft(): void {
+  try {
+    const legacy = window.localStorage.getItem(LEGACY_RULE_DRAFT_KEY)
+    if (legacy === null) return
+    if (ruleDraftStore.getItem(RULE_DRAFT_KEY) === null) {
+      ruleDraftStore.setItem(RULE_DRAFT_KEY, legacy)
+    }
+    window.localStorage.removeItem(LEGACY_RULE_DRAFT_KEY)
+  } catch {
+    /* localStorage 不可用（opaque origin / 隐私模式）：跳过 */
+  }
+}
+migrateLegacyRuleDraft()
 
 /** 存入草稿规则并广播事件（阅读器/列表动作调用） */
 export function offerRuleDraft(rule: MailRule): void {
   try {
-    window.localStorage.setItem(RULE_DRAFT_KEY, JSON.stringify({ rule, at: Date.now() }))
-    window.dispatchEvent(new CustomEvent(RULE_DRAFT_EVENT))
+    ruleDraftStore.setItem(RULE_DRAFT_KEY, JSON.stringify({ rule, at: Date.now() }))
   } catch {
-    // 存储不可用（隐私模式等）时事件仍可能送达已打开的设置页
-    window.dispatchEvent(new CustomEvent(RULE_DRAFT_EVENT))
+    /* KV 也不可用（全内存降级之上再失败）时事件仍可能送达已打开的设置页 */
   }
+  window.dispatchEvent(new CustomEvent(RULE_DRAFT_EVENT))
 }
 
 /** 取走草稿规则（RulesPanel 挂载与收到事件时调用）；过期或损坏返回 null */
 export function takeRuleDraft(): MailRule | null {
   try {
-    const raw = window.localStorage.getItem(RULE_DRAFT_KEY)
+    const raw = ruleDraftStore.getItem(RULE_DRAFT_KEY)
     if (!raw) return null
-    window.localStorage.removeItem(RULE_DRAFT_KEY)
+    ruleDraftStore.removeItem(RULE_DRAFT_KEY)
     const parsed = JSON.parse(raw) as { rule?: MailRule; at?: number }
     if (!parsed?.rule || typeof parsed.at !== 'number') return null
     if (Date.now() - parsed.at > RULE_DRAFT_TTL_MS) return null

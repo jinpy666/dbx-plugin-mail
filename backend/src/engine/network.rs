@@ -165,18 +165,28 @@ fn read_network(
     Ok((network, timeout))
 }
 
-/// 保存一个账户的代理与/或超时。`settings.proxy` 缺省不改；`password`
-/// 缺省保持已存密码（Keep），字符串为改写（Set），null 为清除（Remove）。
+/// 保存一个账户的代理与/或超时。`settings.proxy` 缺省不改；密码指令取
+/// 顶层 `password`（前端 v2 形状），旧版客户端的 `settings.password` 兼容
+/// ——缺省保持已存密码（Keep），字符串为改写（Set），null / 空串为清除
+/// （Remove）。只有密码指令、没有代理补丁时也照常保存（带当前代理值重放）。
 /// `settings.serverTimeoutSeconds` ∈ {30, 60, 120, 300} 或 null（标准）。
 pub fn account_network_set(app: &Arc<App>, handle: &EngineHandle, params: &Value) -> RpcResult {
     let account_id = param_int(params, "accountId", 0);
     if account_id <= 0 {
         return Err(RpcError::invalid("缺少 accountId"));
     }
-    let settings = params
-        .get("settings")
-        .filter(|value| value.is_object())
-        .ok_or_else(|| RpcError::invalid("缺少 settings"))?;
+    let settings = params.get("settings").filter(|value| value.is_object());
+    // 密码指令：顶层 `password` 优先，`settings.password` 为旧版兼容；
+    // 顶层显式 null 也算指令（清除），不会回落到 settings。
+    let password = password_directive(
+        params
+            .get("password")
+            .or_else(|| settings.and_then(|value| value.get("password"))),
+    )?;
+    if settings.is_none() && password.is_none() {
+        return Err(RpcError::invalid("缺少 settings"));
+    }
+    let settings = settings.unwrap_or(&Value::Null);
     let core = handle.core();
 
     if let Some(value) = settings.get("serverTimeoutSeconds") {
@@ -194,23 +204,55 @@ pub fn account_network_set(app: &Arc<App>, handle: &EngineHandle, params: &Value
             .map_err(|error| core_error("设置服务器超时失败", error))?;
     }
 
-    if let Some(value) = settings.get("proxy") {
-        let proxy = parse_account_proxy(value)?;
-        let password = match settings.get("password") {
-            None => ProxyPassword::Keep,
-            Some(Value::Null) => ProxyPassword::Remove,
-            Some(Value::String(text)) if text.is_empty() => ProxyPassword::Remove,
-            Some(Value::String(text)) => ProxyPassword::Set(text.clone()),
-            Some(_) => return Err(RpcError::invalid("password 必须是字符串或 null")),
-        };
-        app.rt
-            .block_on(core.set_account_network(account_id, proxy, password))
-            .map_err(|error| core_error("设置代理失败", error))?;
+    match settings.get("proxy") {
+        Some(value) => {
+            let proxy = parse_account_proxy(value)?;
+            apply_account_network(app, core, account_id, proxy, password)?;
+        }
+        // 没有代理补丁但有密码指令（如失焦清空密码框）：带当前代理值
+        // 重放，core 的保存路径只改密码槽。
+        None if password.is_some() => {
+            let current = read_network(app, core, account_id)?.0;
+            apply_account_network(app, core, account_id, current.proxy, password)?;
+        }
+        None => {}
     }
 
     // 回读保存后的形状，前端以此为准。
     let (network, timeout) = read_network(app, core, account_id)?;
     Ok(json!({ "settings": account_network_view(&network.proxy, network.password_saved, timeout) }))
+}
+
+/// 应用一次账户代理 + 密码指令（代理补丁与纯密码保存共用）。
+fn apply_account_network(
+    app: &Arc<App>,
+    core: &flectar_mail_core::Core,
+    account_id: i64,
+    proxy: AccountProxy,
+    password: Option<ProxyPassword>,
+) -> Result<(), RpcError> {
+    // W9-K8：代理没有用户名时密码没有意义（core 会静默丢弃），显式拒绝
+    // 避免用户以为密码已保存。
+    if let (AccountProxy::Own(manual), Some(ProxyPassword::Set(_))) = (&proxy, &password) {
+        if manual.user.trim().is_empty() {
+            return Err(RpcError::invalid("代理未设置用户名时无需密码"));
+        }
+    }
+    app.rt
+        .block_on(core.set_account_network(account_id, proxy, password.unwrap_or(ProxyPassword::Keep)))
+        .map_err(|error| core_error("设置代理失败", error))
+}
+
+/// 解析密码指令：None = 保持已存密码（Keep），字符串为改写（Set），
+/// null / 空串为清除（Remove）。
+fn password_directive(value: Option<&Value>) -> Result<Option<ProxyPassword>, RpcError> {
+    match value {
+        None => Ok(None),
+        Some(Value::Null) => Ok(Some(ProxyPassword::Remove)),
+        Some(Value::String(text)) if text.is_empty() => Ok(Some(ProxyPassword::Remove)),
+        Some(Value::String(text)) => Ok(Some(ProxyPassword::Set(text.clone()))),
+        Some(_) => Err(RpcError::invalid("password 必须是字符串或 null")),
+    }
 }
 
 /// 探测一条账户邮件路由：`{accountId?}` 缺省挑一个跟随应用代理的账户。
@@ -370,5 +412,24 @@ mod tests {
         assert_eq!(server_auto_reply_kind("generic", MailProtocol::Imap), "sieve");
         assert_eq!(server_auto_reply_kind("generic", MailProtocol::Pop3), "none");
         assert_eq!(server_auto_reply_kind("generic", MailProtocol::Local), "none");
+    }
+
+    #[test]
+    fn password_directive_matches_keep_set_remove() {
+        // W8-B2：缺省 = 保留；字符串 = 改写；null / 空串 = 清除。
+        assert_eq!(password_directive(None).unwrap(), None);
+        assert_eq!(
+            password_directive(Some(&json!("pw"))).unwrap(),
+            Some(ProxyPassword::Set("pw".into()))
+        );
+        assert_eq!(
+            password_directive(Some(&Value::Null)).unwrap(),
+            Some(ProxyPassword::Remove)
+        );
+        assert_eq!(
+            password_directive(Some(&json!(""))).unwrap(),
+            Some(ProxyPassword::Remove)
+        );
+        assert!(password_directive(Some(&json!(3))).is_err());
     }
 }

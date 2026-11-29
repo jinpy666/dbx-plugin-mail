@@ -38,6 +38,8 @@ export function AutoReplySection({ accountId }: { accountId: number }) {
   const [busy, setBusy] = useState(false)
   const [settings, setSettings] = useState<AutoReplySettings | null>(null)
   const [capability, setCapability] = useState<AutoReplyCapability | null>(null)
+  /** W7：服务器 Sieve 确认的应用内二次确认（window.confirm 在沙箱 iframe 里被静默拦掉） */
+  const [pendingAsk, setPendingAsk] = useState<{ ask: { kind: string; script?: string }; question: string } | null>(null)
 
   useEffect(() => {
     let alive = true
@@ -75,14 +77,15 @@ export function AutoReplySection({ accountId }: { accountId: number }) {
     try {
       const result = await accountAutoReplySet(accountId, settings, allow as never)
       if (result.ask) {
-        // IMAP Sieve 服务器要确认：明确问过再带 allow 重调。
+        // IMAP Sieve 服务器要确认：应用内二次确认行（不用 window.confirm——
+        // 沙箱 iframe 无 allow-modals 时它静默失效），明确问过再带 allow 重调。
         const question = result.ask.kind === 'runBefore'
           ? t(locale, 'settings.autoReplyConfirmRunBefore', { script: result.ask.script ?? '' })
           : t(locale, 'settings.autoReplyConfirmReplace')
-        if (!window.confirm(question)) return
-        await save(result.ask as { kind: string; script?: string })
+        setPendingAsk({ ask: result.ask as { kind: string; script?: string }, question })
         return
       }
+      setPendingAsk(null)
       setSettings((current) => (result.settings ? { ...current, ...result.settings } : current))
       toast.success(t(locale, 'settings.autoReplySaved'))
     } catch (error) {
@@ -90,6 +93,14 @@ export function AutoReplySection({ accountId }: { accountId: number }) {
     } finally {
       setBusy(false)
     }
+  }
+
+  /** 二次确认行：确认 → 带 allow 重调；取消 → 回编辑态 */
+  const confirmAsk = async () => {
+    if (!pendingAsk) return
+    const ask = pendingAsk.ask
+    setPendingAsk(null)
+    await save(ask)
   }
 
   const capabilityText = (cap: AutoReplyCapability | null): string =>
@@ -103,7 +114,10 @@ export function AutoReplySection({ accountId }: { accountId: number }) {
     <div className="acct-sync">
       <button
         className="acct-sync-head"
-        onClick={() => setOpen(!open)}
+        onClick={() => {
+          setOpen(!open)
+          if (open) setPendingAsk(null)
+        }}
         data-test="auto-reply-fold"
       >
         <ChevronRight size={13} className={open ? 'rot' : ''} />
@@ -112,8 +126,7 @@ export function AutoReplySection({ accountId }: { accountId: number }) {
       </button>
       {open && settings && capability && (
         <div className="acct-sync-body">
-          <div className="hint">{capabilityText(capability)}</div>
-          {capability !== 'none' && (
+          <div className="hint">{capabilityText(capability)}</div>          {capability !== 'none' && (
             <>
               <div className="setting-row">
                 <div className="setting-main">
@@ -184,6 +197,36 @@ export function AutoReplySection({ accountId }: { accountId: number }) {
                   onChange={(event) => patch({ domainOnly: event.target.checked })}
                 />
               </label>
+              {pendingAsk && (
+                <div
+                  className="acct-set-row"
+                  data-test="auto-reply-confirm"
+                  role="alertdialog"
+                  aria-label={t(locale, 'settings.autoReplyConfirmTitle')}
+                  aria-live="assertive"
+                  style={{ flexDirection: 'column', alignItems: 'stretch', gap: 6 }}
+                >
+                  <span style={{ color: 'var(--ink-dim)' }}>{pendingAsk.question}</span>
+                  <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
+                    <button
+                      type="button"
+                      className="btn btn-danger btn-sm"
+                      data-test="auto-reply-confirm-continue"
+                      onClick={() => void confirmAsk()}
+                    >
+                      {t(locale, 'settings.autoReplyConfirmContinue')}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      data-test="auto-reply-confirm-cancel"
+                      onClick={() => setPendingAsk(null)}
+                    >
+                      {t(locale, 'action.cancel')}
+                    </button>
+                  </div>
+                </div>
+              )}
               <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
                 <button
                   className="btn btn-primary"
@@ -197,6 +240,12 @@ export function AutoReplySection({ accountId }: { accountId: number }) {
               </div>
             </>
           )}
+        </div>
+      )}
+      {/* F14：能力探测失败（legacy 引擎等 capability=null）时不再渲染空白折叠体 */}
+      {open && !capability && (
+        <div className="acct-sync-body" data-test="auto-reply-unavailable">
+          <div className="hint">{t(locale, 'acct.autoReplyUnavailable')}</div>
         </div>
       )}
     </div>

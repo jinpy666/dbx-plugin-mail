@@ -21,6 +21,7 @@ import {
 import { toast } from 'sonner'
 import { sanitizeComposerHtml } from '../lib/html'
 import { t } from '../lib/i18n'
+import { COMPOSER_SEND_CHECK_KEY, interactionPrefs } from '../lib/interactionPrefs'
 import { displayName, emailOf, escapeHtml, formatBytes, htmlToText, splitAddresses } from '../lib/format'
 import { pgpEncrypt as pgpEncryptRpc, pgpKeys as pgpKeysRpc, pgpSign as pgpSignRpc, pgpStatus } from '../lib/rpc/pgp'
 import type { PgpKeyInfo } from '../lib/rpc/pgp'
@@ -50,12 +51,14 @@ export function ComposerLayer() {
 
 /* ---------------- B5：发送前检查 ---------------- */
 
-/** 检查开关（localStorage；设置页后续接入点：settings 波次把这个键搬进 useUI/settings） */
-const BEFORE_SEND_CHECKS_KEY = 'dbx-mail:beforeSendChecks'
-
+/**
+ * 检查开关（插件 KV；W7 迁自裸 localStorage——工作台沙箱里 localStorage 抛
+ * SecurityError，键名沿用旧键以命中宿主档的一次性惰性搬家）。
+ * 设置页后续接入点：settings 波次把这个键搬进 useUI/settings。
+ */
 export function beforeSendChecksEnabled(): boolean {
   try {
-    return window.localStorage.getItem(BEFORE_SEND_CHECKS_KEY) !== '0'
+    return interactionPrefs.getItem(COMPOSER_SEND_CHECK_KEY) !== '0'
   } catch {
     return true
   }
@@ -525,7 +528,8 @@ function ComposerWindow({ composer, stacked }: { composer: Composer; stacked: bo
     setAskDiscard(true)
   }
 
-  const account = accounts.find((item) => item.id === composer.accountId)
+  // UX-9：收件人输入不再拿自身邮箱当占位（会被误读成已自动填入），
+  // `account` 随之不再在此查询——发件人身份由下方 from 选择器承载。
   const [toInputNode, setToInputNode] = useState<HTMLInputElement | null>(null)
   const suggest = useContactSuggest(composer.to, composer.accountId)
   const toHint = recipientHint(composer.to)
@@ -596,7 +600,7 @@ function ComposerWindow({ composer, stacked }: { composer: Composer; stacked: bo
           <input
             ref={setToInputNode}
             value={composer.to}
-            placeholder={account?.email ?? ''}
+            placeholder={t(locale, 'composer.toPlaceholder')}
             onChange={(event) => patch(composer.key, { to: event.target.value })}
             onKeyDown={(event) => {
               suggest.onKeyDown(event, (email) => patch(composer.key, { to: insertSuggestion(composer.to, email) }))
@@ -1054,7 +1058,14 @@ function ComposerWindow({ composer, stacked }: { composer: Composer; stacked: bo
                     {composer.sending ? <Loader2 size={14} className="spin" /> : <Send size={14} />}
                     {composer.sending ? t(locale, 'composer.sending') : t(locale, 'action.send')}
                   </button>
-                  <button className="split-more" onClick={() => setMenuOpen(!menuOpen)} title={t(locale, 'action.sendLater')}>
+                  {/* UX-9：定时入口带文字标签，不只靠折叠箭头 */}
+                  <button
+                    className="split-more"
+                    onClick={() => setMenuOpen(!menuOpen)}
+                    aria-label={t(locale, 'action.sendLater')}
+                    title={t(locale, 'action.sendLater')}
+                  >
+                    {t(locale, 'composer.scheduleShort')}
                     <ChevronDown size={14} />
                   </button>
                 </div>

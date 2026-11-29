@@ -126,11 +126,121 @@ pub fn build(outgoing: &Outgoing) -> Result<Vec<u8>, String> {
         .map_err(|error| format!("组装邮件失败：{error}"))
 }
 
-/// 通过 SMTP 投递；返回原始邮件字节（用于写入已发送）
-pub async fn send(login: &SmtpLogin, outgoing: &Outgoing) -> Result<Vec<u8>, String> {
-    let raw = build(outgoing)?;
-    let envelope = build_envelope(outgoing)?;
+/// 本次 SMTP 会话的拨号方案：直连（lettre 原路径，零改动）或经代理中继。
+///
+/// lettre 0.11 的 `AsyncSmtpTransport` 把 TCP 拨号封死在密封的 Executor
+/// 里（`connect_tokio1` 内部 `TcpStream::connect`，没有注入点）。经代理时
+/// 先经 core 代理子系统建好隧道（SOCKS5 / HTTP-CONNECT，凭据与拒绝退避由
+/// core 处理），再在 127.0.0.1 上开一次性中继让 lettre 拨回环；TLS 的
+/// SNI/证书校验仍用真实主机名（`TlsParameters::new(login.host)` 与拨号
+/// 地址解耦）。
+enum DialPlan {
+    /// 直连：lettre 原路径拨真实服务器，无中继任务。
+    Direct {
+        server: String,
+        port: u16,
+    },
+    /// 隧道与回环监听已就绪，中继任务待派生（见 [`DialPlan::start_relay`]）。
+    Relayed {
+        tunnel: tokio::net::TcpStream,
+        listener: tokio::net::TcpListener,
+        server: String,
+        port: u16,
+    },
+    /// 中继任务已派生（`start_relay` 之后），会话结束要 [`DialPlan::abort`]。
+    Live {
+        relay: tokio::task::JoinHandle<()>,
+    },
+}
 
+impl DialPlan {
+    /// transport 的拨号端点（经代理时是回环中继地址；TLS 身份仍用真实
+    /// 主机名）。只在派生中继前调用。
+    fn endpoint(&self) -> (&str, u16) {
+        match self {
+            Self::Direct { server, port } | Self::Relayed { server, port, .. } => {
+                (server.as_str(), *port)
+            }
+            Self::Live { .. } => unreachable!("endpoint 只能在 start_relay 之前取"),
+        }
+    }
+
+    /// 派生一次性中继任务。必须在 transport 组装成功之后调用：组装失败
+    /// （如 TLS 配置非法）时直接丢弃 Relayed 值即可，隧道与监听随之关闭，
+    /// 不会有任务泄漏（W8-B10 / AR-7）。
+    fn start_relay(self) -> Self {
+        match self {
+            Self::Relayed {
+                tunnel,
+                listener,
+                server: _,
+                port: _,
+            } => {
+                let relay = tokio::spawn(async move {
+                    if let Ok((mut client, _)) = listener.accept().await {
+                        let mut tunnel = tunnel;
+                        let _ = tokio::io::copy_bidirectional(&mut client, &mut tunnel).await;
+                    }
+                });
+                Self::Live { relay }
+            }
+            other => other,
+        }
+    }
+
+    /// 会话结束后中止中继任务（直连没有任务，直接丢弃即可）。
+    fn abort(&self) {
+        if let Self::Live { relay } = self {
+            relay.abort();
+        }
+    }
+}
+
+/// 解析拨号方案：路由直连 → 原路径；路由经代理 → 建隧道 + 本机一次性
+/// 监听（中继任务由 [`DialPlan::start_relay`] 派生）。
+///
+/// 回环 SMTP 服务器被 core 的 bypass 固有语义放行为直连，不会误进中继。
+async fn dial_plan(login: &SmtpLogin) -> Result<DialPlan, String> {
+    let scheme = if login.security.as_str() == "tls" {
+        "smtps"
+    } else {
+        "smtp"
+    };
+    let routes = flectar_mail_core::net::proxy::mail_routes(
+        flectar_mail_core::net::proxy::Owner::App,
+        scheme,
+        &login.host,
+        login.port,
+    );
+    if !matches!(routes.first(), Some(flectar_mail_core::net::proxy::Route::Proxy(_))) {
+        return Ok(DialPlan::Direct {
+            server: login.host.clone(),
+            port: login.port,
+        });
+    }
+    let tunnel = crate::tls::connect_plain(&login.host, login.port, scheme).await?;
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .map_err(|error| format!("SMTP 代理中继监听失败：{error}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|error| format!("SMTP 代理中继监听失败：{error}"))?
+        .port();
+    Ok(DialPlan::Relayed {
+        tunnel,
+        listener,
+        server: "127.0.0.1".to_owned(),
+        port,
+    })
+}
+
+/// 组装 transport：拨 `server:port`，TLS 身份始终用真实主机名。
+fn transport_for(
+    login: &SmtpLogin,
+    server: &str,
+    port: u16,
+    command_timeout: Duration,
+) -> Result<AsyncSmtpTransport<Tokio1Executor>, String> {
     let tls = match login.security.as_str() {
         "tls" => Tls::Wrapper(
             TlsParameters::new(login.host.clone()).map_err(|error| format!("TLS 配置失败：{error}"))?,
@@ -140,54 +250,60 @@ pub async fn send(login: &SmtpLogin, outgoing: &Outgoing) -> Result<Vec<u8>, Str
         ),
         _ => Tls::None,
     };
+    Ok(AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(
+        server.to_owned(),
+    )
+    .port(port)
+    .tls(tls)
+    .credentials(Credentials::new(
+        login.username.clone(),
+        login.password.clone(),
+    ))
+    .timeout(Some(command_timeout))
+    .build())
+}
 
-    let transport: AsyncSmtpTransport<Tokio1Executor> =
-        AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(login.host.clone())
-        .port(login.port)
-        .tls(tls)
-        .credentials(Credentials::new(
-            login.username.clone(),
-            login.password.clone(),
-        ))
-            .timeout(Some(Duration::from_secs(90)))
-            .build();
-
-    let transport = tokio::time::timeout(
+/// 通过 SMTP 投递；返回原始邮件字节（用于写入已发送）
+pub async fn send(login: &SmtpLogin, outgoing: &Outgoing) -> Result<Vec<u8>, String> {
+    let raw = build(outgoing)?;
+    let envelope = build_envelope(outgoing)?;
+    let plan = dial_plan(login).await?;
+    // 先组装 transport（可能失败，如 TLS 配置非法）：失败时中继任务尚未
+    // 派生，隧道与监听随 plan 丢弃，不会泄漏任务（W8-B10 / AR-7）。
+    let (server, port) = plan.endpoint();
+    let transport = transport_for(login, server, port, Duration::from_secs(90))?;
+    let plan = plan.start_relay();
+    let result = match tokio::time::timeout(
         Duration::from_secs(120),
         transport.send_raw(&envelope, &raw),
     )
     .await
-    .map_err(|_| "发送超时".to_string())?
-    .map_err(|error| format!("发送失败：{error}"))?;
-    let _ = transport;
+    {
+        // 超时也先并入 result：确保 abort 在任何返回路径之前执行，
+        // 不把持有隧道的中继任务悬挂成 detach（W8 复审）。
+        Ok(inner) => inner.map_err(|error| format!("发送失败：{error}")),
+        Err(_) => Err("发送超时".to_string()),
+    };
+    plan.abort();
+    let _ = result?;
     Ok(raw)
 }
 
 /// 连通性与认证检测
 pub async fn test(login: &SmtpLogin) -> Result<(), String> {
-    let tls = match login.security.as_str() {
-        "tls" => Tls::Wrapper(
-            TlsParameters::new(login.host.clone()).map_err(|error| format!("TLS 配置失败：{error}"))?,
-        ),
-        "starttls" => Tls::Required(
-            TlsParameters::new(login.host.clone()).map_err(|error| format!("TLS 配置失败：{error}"))?,
-        ),
-        _ => Tls::None,
-    };
-    let transport: AsyncSmtpTransport<Tokio1Executor> =
-        AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(login.host.clone())
-        .port(login.port)
-        .tls(tls)
-            .credentials(Credentials::new(
-                login.username.clone(),
-                login.password.clone(),
-            ))
-            .timeout(Some(Duration::from_secs(30)))
-            .build();
-    tokio::time::timeout(Duration::from_secs(45), transport.test_connection())
+    let plan = dial_plan(login).await?;
+    // 同 send：transport 组装失败不派生中继，无任务泄漏。
+    let (server, port) = plan.endpoint();
+    let transport = transport_for(login, server, port, Duration::from_secs(30))?;
+    let plan = plan.start_relay();
+    let result = match tokio::time::timeout(Duration::from_secs(45), transport.test_connection())
         .await
-        .map_err(|_| "SMTP 连接超时".to_string())?
-        .map_err(|error| format!("SMTP 连接失败：{error}"))?;
+    {
+        Ok(inner) => inner.map_err(|error| format!("SMTP 连接失败：{error}")),
+        Err(_) => Err("SMTP 连接超时".to_string()),
+    };
+    plan.abort();
+    result?;
     Ok(())
 }
 

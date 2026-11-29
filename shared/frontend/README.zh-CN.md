@@ -1,8 +1,8 @@
 > **mail 插件内副本说明**：本目录是 `~/btroot/dbx-plugins/shared/frontend/` 的
-> 同步副本（当前仅 `pluginStorage.ts`）。mail 仓需在 GitHub CI 单仓独立构建
-> （发布流水线不挂工作区），与 files/ldap 仓内副本同款处置。公共层变更后
-> 需手动同步本副本并在提交信息注明；变更本体仍在工作区 `shared/frontend/`
-> 单点演进。
+> 同步副本（当前含 `pluginStorage.ts`、`hostThemeRuntime.ts`）。mail 仓需在
+> GitHub CI 单仓独立构建（发布流水线不挂工作区），与 files/ldap 仓内副本同款
+> 处置。公共层变更后需手动同步本副本并在提交信息注明；变更本体仍在工作区
+> `shared/frontend/` 单点演进。
 
 # shared/frontend — 插件前端宿主适配公共层
 

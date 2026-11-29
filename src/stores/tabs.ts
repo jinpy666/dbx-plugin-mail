@@ -3,6 +3,9 @@
  *
  * 打开会话时由 App 同步一个标签；标签存 sessionStorage，刷新页面不丢。
  * 不改变后端数据流：点击标签仍调用 `useMail.openThread(thread)`。
+ *
+ * W7 注：sessionStorage 在工作台沙箱（opaque origin）里同样不可用，降级为
+ * 纯内存——但标签本就是会话级临时状态（设计如此），不迁插件 KV。
  */
 import { create } from 'zustand'
 import type { ThreadItem } from '../lib/rpc'

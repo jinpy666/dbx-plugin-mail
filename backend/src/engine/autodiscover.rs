@@ -178,6 +178,10 @@ async fn fetch_autoconfig(url: &str) -> Result<String, String> {
     let client = reqwest::Client::builder()
         .timeout(FETCH_TIMEOUT)
         .user_agent("dbx-mail autodiscover")
+        // W8-B6：先显式禁代理（堵 HTTP_PROXY 等环境变量兜底），再挂代理
+        // 数据面——逐请求问 core 全局配置（Direct 模式不会被环境变量旁路）。
+        .no_proxy()
+        .proxy(crate::proxy_state::client_proxy())
         .build()
         .map_err(|error| format!("HTTP 客户端初始化失败：{error}"))?;
     let response = client
@@ -255,6 +259,8 @@ pub fn local_mail(app: &Arc<App>, handle: &EngineHandle) -> RpcResult {
 
 /// `account/createPop3`：POP3 密码建号。参数形状对齐 `account/add` 的
 /// IMAP 分支，服务器字段用 `pop3Host/pop3Port/pop3Security` 显式区分协议。
+/// W6 起与 `account/add` 同样接受连接设置透传（`incomingLogin`/`smtpLogin`/
+/// `smtpUsername`/`smtpPassword`/`trustedCertificatePem`/`receiveOnly`）。
 pub fn create_pop3(app: &Arc<App>, handle: &EngineHandle, params: &Value) -> RpcResult {
     let email = param_str(params, "email").trim().to_string();
     if email.is_empty() || !email.contains('@') {
@@ -284,6 +290,25 @@ pub fn create_pop3(app: &Arc<App>, handle: &EngineHandle, params: &Value) -> Rpc
     let security = |key: &str| {
         ConnectionSecurity::parse(&param_str(params, key)).unwrap_or(ConnectionSecurity::Tls)
     };
+    // W6：连接设置透传（与 `account/add` 的 IMAP 分支同款，见
+    // `engine::server_edit`）；非法枚举报 -32602 点名参数。
+    let incoming_login = super::server_edit::login_param(params, "incomingLogin", false)?;
+    let smtp_login = super::server_edit::login_param(params, "smtpLogin", true)?;
+    let smtp_username = super::server_edit::smtp_username_param(params)?;
+    let smtp_password = super::server_edit::secret_param(params, "smtpPassword");
+    let trusted_certificate_pem = super::server_edit::trusted_certificate_param(params)?;
+    // 只收不发：SMTP 一侧清空，core 会把端口归零并跳过 SMTP 校验（#252）。
+    let (smtp_host, smtp_port) = if super::server_edit::bool_param(params, "receiveOnly")? {
+        (String::new(), 0_u16)
+    } else {
+        let port = if smtp_host.is_empty() {
+            0
+        } else {
+            // W9-K6：端口严格校验，越界/类型错报 -32602，不静默钳制。
+            super::server_edit::port_param(params, "smtpPort", 587)?
+        };
+        (smtp_host, port)
+    };
     let args = AddPasswordAccountArgs {
         email,
         display_name,
@@ -292,15 +317,21 @@ pub fn create_pop3(app: &Arc<App>, handle: &EngineHandle, params: &Value) -> Rpc
         mail_protocol: MailProtocol::Pop3,
         jmap_url: String::new(),
         incoming_host: pop3_host,
-        incoming_port: param_int(params, "pop3Port", 995).clamp(1, u16::MAX as i64) as u16,
-        smtp_host: smtp_host.clone(),
-        smtp_port: if smtp_host.is_empty() {
-            0
-        } else {
-            param_int(params, "smtpPort", 587).clamp(1, u16::MAX as i64) as u16
+        incoming_port: super::server_edit::port_param(params, "pop3Port", 995)?,
+        smtp_host,
+        smtp_port,
+        smtp_password,
+        connection: MailConnectionSettings {
+            incoming_security: security("pop3Security"),
+            smtp_security: security("smtpSecurity"),
+            trusted_certificate_pem,
+            proxy: flectar_mail_core::net::proxy::AccountProxy::App,
+            incoming_login: incoming_login
+                .unwrap_or(flectar_mail_core::models::LoginMethod::Automatic),
+            smtp_login: smtp_login.unwrap_or(flectar_mail_core::models::LoginMethod::Automatic),
+            smtp_username,
+            server_timeout_secs: None,
         },
-        smtp_password: None,
-        connection: MailConnectionSettings::new(security("pop3Security"), security("smtpSecurity")),
     };
 
     let core = handle.core();
@@ -308,10 +339,11 @@ pub fn create_pop3(app: &Arc<App>, handle: &EngineHandle, params: &Value) -> Rpc
         .rt
         .block_on(core.add_account_password(args))
         .map_err(|error| {
-            RpcError::new(
-                -32000,
-                format!("POP3 建号失败：{error}（请检查服务器地址、端口与密码/授权码）"),
-            )
+            // W9-K4：登录后被掐断给专门话术，其余保持原提示。
+            let text = super::connection_lost_text("POP3 建号失败", &error).unwrap_or_else(|| {
+                format!("POP3 建号失败：{error}（请检查服务器地址、端口与密码/授权码）")
+            });
+            RpcError::new(-32000, text)
         })?;
     // 与 account/add 一致：等首次文件夹发现出现再返回（失败不阻断建号）。
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
@@ -393,10 +425,11 @@ pub fn create_jmap(app: &Arc<App>, handle: &EngineHandle, params: &Value) -> Rpc
         .rt
         .block_on(core.add_account_password(args))
         .map_err(|error| {
-            RpcError::new(
-                -32000,
-                format!("JMAP 建号失败：{error}（请检查服务地址、用户名与密码/授权码）"),
-            )
+            // W9-K4：登录后被掐断给专门话术，其余保持原提示。
+            let text = super::connection_lost_text("JMAP 建号失败", &error).unwrap_or_else(|| {
+                format!("JMAP 建号失败：{error}（请检查服务地址、用户名与密码/授权码）")
+            });
+            RpcError::new(-32000, text)
         })?;
     // 与 account/add / createPop3 一致：等首次文件夹发现出现再返回（失败不阻断建号）。
     let deadline = std::time::Instant::now() + Duration::from_secs(10);

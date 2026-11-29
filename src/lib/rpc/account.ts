@@ -15,6 +15,8 @@ export interface Account {
   username: string
   /** imap / graph（graph = Microsoft 365 / Outlook.com，走 Graph API） */
   provider: 'imap' | 'graph'
+  /** imap / pop3 / local；flectar 引擎的 mail_protocol，缺省视为 imap */
+  protocol?: string
   /** password / oauth2 */
   authType: string
   tenantId: string
@@ -33,6 +35,16 @@ export interface Account {
   syncInterval: number
   lastSyncAt: number
   lastError: string
+  /* 对齐上游 flectar/mail 的连接设置（均可选：legacy 引擎不下发） */
+  /** 收信登录：automatic / plain / login（POP3 里 login 展示为 USER-PASS） */
+  incomingLogin?: string
+  /** 发信登录：automatic / plain / login / none（none = 发信无需登录） */
+  smtpLogin?: string
+  smtpUsername?: string
+  /** 信任的自定义根证书（PEM 文本，如 Proton Bridge） */
+  trustedCertificatePem?: string
+  /** 仅收信：开启后无需 SMTP 服务器 */
+  receiveOnly?: boolean
 }
 
 /** 账户级同步/存储设置（core AccountSettings 的 v1 视图） */
@@ -46,6 +58,8 @@ export interface AccountSettings {
   sentCopyPolicy: 'auto' | 'server' | 'client'
   subscribedFoldersOnly: boolean
   messageFormat: 'formatted' | 'plainText'
+  /** 纯文本来信的回复/转发使用纯文本（v1 新增；legacy 引擎无该接口） */
+  plainTextReplies: boolean
   requestReadReceipts: boolean
 }
 
@@ -61,6 +75,12 @@ export interface ProviderPreset {
   smtpHost: string
   smtpPort: number
   smtpSecurity: string
+  /** POP3 服务器（可选；空串 / 0 = 该服务商不提供 POP3） */
+  pop3Host?: string
+  pop3Port?: number
+  pop3Security?: string
+  /** JMAP 会话端点（可选；空串 = 无预置端点） */
+  jmapUrl?: string
   hint: string
 }
 

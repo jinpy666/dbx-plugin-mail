@@ -347,3 +347,315 @@ reader/深色四屏。
   sha256 `5bd66673…c2b988b4`；dist/ 同步。
 - 隔离安装 `/private/tmp/dbx-e2e-mail19` 成功；**安装后侧车 engine-check
   全部通过**。
+
+## 14. W6 连接设置对齐（后端批，2026-11-29）
+
+目标：对齐上游 flectar/mail 的设置对话框——新建/「服务器设置」编辑统一
+落 core `add_account_password`（同邮箱 = 编辑：保留账户 id 与账户自己的
+代理，重新连接校验服务器）。仅动后端与文档；`src/`（前端）由并行批次接。
+
+### 14.1 交付
+
+- **新模块 `backend/src/engine/server_edit.rs`**（注册进 `engine/mod.rs`）：
+  - 枚举/端口/布尔参数解析（非法值 `-32602` 中文点名参数；`incomingLogin`
+    无 `none`，`smtpLogin` 有）；创建路径小助手（smtpUsername/smtpPassword/
+    trustedCertificatePem/receiveOnly）。
+  - `account/update` 服务器字段补丁 `parse_server_patch`（14 键任一出现即
+    走编辑路径；全缺省保持旧行为）+ `overlay`（缺省键保留 `AccountConfig`
+    现值 → `AddPasswordAccountArgs`）+ `apply_server_edit`（前置拒绝：本地
+    邮件、OAuth/Graph、无主密码 `-32602`）。
+  - 密码语义（对齐 core 编辑路径）：主密码缺省回读凭据槽
+    `engine:<id>:password`；SMTP 独立密码缺省传 `None`（core 回读
+    `SmtpPassword` 槽 = 保留），**空串 = 清除**（core 的 add 无清除语义，
+    先删槽位再交 core）；`receiveOnly` 强制 SMTP 一侧清空。
+  - +9 单测（缺省保留/覆盖/receiveOnly/smtpUsername 清除语义/枚举与端口
+    校验/键触发矩阵）。
+- **创建透传**：`readonly.rs` `account/add`（IMAP）与 `autodiscover.rs`
+  `createPop3` 接受 `incomingLogin`/`smtpLogin`/`smtpUsername`/`smtpPassword`/
+  `trustedCertificatePem`/`receiveOnly`（`createJmap` 按上游语义不加）。
+- **`account/update` 服务器编辑**：`write.rs` 解析前置（校验错误先于任何
+  core 调用），编辑成功后继续套用展示项映射（displayName/color/间隔/范围/
+  签名），单次调用可混改；响应仍 `{account}`（更新后现值）。
+- **`account/settings` v1**：视图与 `settingsSet` 新增 `plainTextReplies`
+  （与 `messageFormat` 共用 core 存储字段，合成一次
+  `set_account_message_format` 写入，两键互不覆盖）。
+- **`settings/get|set` v1**：`networkProxy`（mode+manual 形状，core serde
+  直出）与只读 `networkProxyPasswordSaved`；`settings/set` 按传入键合并，
+  manual 模式不完整 `-32602`；顶层可选 `proxyPassword`（缺省保留 / 空串
+  清除 / 非空覆盖）；代理走 core 独立 API（`set_network_settings`），先于
+  全局设置生效。`bootstrap` 的 settings 视图同步带代理两键。
+- **engine-check +12 / 1 SKIP**（离线安全）：update 三个非法枚举/端口、
+  仅 displayName 旧行为、createPop3 两类参数校验、settings 网络代理视图/
+  校验/写入回显/密码存清/mode 收敛保留 manual；`plainTextReplies` 视图
+  因空库无真实账户按 SKIP（core `list_configs` 过滤 local 账户）。
+- **文档**：`PROTOCOL_MAIL_V2` §3.1/§3.7/新增 §3.8（完整语义表：编辑保留
+  代理、receiveOnly、smtpPassword 空串清除、proxyPassword 顶层参数）、
+  §7 实现现状；`IMPL_PLAN_FULL_PARITY` A01/A04 更正 + 新增 A12
+  「服务器设置可编辑」。
+
+### 14.2 验证
+
+| 门 | 结果 |
+| --- | --- |
+| cargo test | **328 通过 / 0 失败**（基线 317 → +11：server_edit 9、settings 2） |
+| cargo check/build | 通过（唯一 warning 为 search.rs 既有 dead_code） |
+| engine-check（`DBX_MAIL_SECRET_FILE=1`） | **221 ok / 0 FAIL**（基线 209 → +12，另 1 SKIP：真实账户缺失） |
+
+### 14.3 边界与遗留
+
+- core `list_accounts`/`list_configs` 均排除本地邮件账户，故 `apply_server_edit`
+  的本地账户前置拒绝实际由「账户不存在」先兜住（防御性保留，上游 SQL 过滤
+  变化时生效）；engine-check 相应按 SKIP 分流。
+- 真连路径（建号/编辑时的服务器重校验、`plainTextReplies` 真实账户写入）
+  由 UI/真机批次覆盖；前端 `src/` 侧接线由并行批次交付。
+
+## 15. W6-B 代理数据面接线（2026-11-29）
+
+前置结论（宿主契约摸底）：**DBX 宿主没有任何全局代理设置**可继承——
+`DesktopSettings` 无网络段、无桥接方法、无代理 env 注入；唯一的
+`runtime.proxy` SOCKS5 路由（host ≥0.6.17）是连接级契约，mail 不是
+connection-provider，不适用。因此代理以插件自有设置为准（W6 的应用级
+`networkProxy`
++ 账户级 `account/network*`），本批把代理真正接上收发链路：
+
+### 15.1 交付
+
+- **新模块 `backend/src/sysproxy.rs`**：macOS `scutil --proxy` 解析器
+  （HTTP/HTTPS，SOCKS 项与宿主同策略忽略；ExceptionsList → core
+  `Bypass::parse_wildcards`；ExcludeSimpleHostnames → `<local>`），60s TTL
+  缓存，env 兜底（`HTTP(S)_PROXY/ALL_PROXY/NO_PROXY`），实现 core
+  `SystemProxies` trait；+7 单测。
+- **新模块 `backend/src/proxy_state.rs`**：`install()`（幂等
+  `set_system_source`，先于 engine 打开即装）、`refresh_with(core,
+  credentials)`（读 `network_settings` + keyring 密码重建 `AppProxy`，等值
+  跳过）、`proxy_state_refresh(app)`（settings 保存路径挂接）、60s 兜底
+  tick、`client_proxy()`（reqwest `Proxy::custom`，逐请求问
+  `proxy::http_proxy(Owner::App, url)`，重定向逐跳生效）；+6 单测。
+- **TCP/TLS 拨号走代理**：`tls.rs` `connect_plain`/`connect` 改经
+  core `proxy::connect_for(Owner::App, scheme, …)`（SOCKS5/HTTP CONNECT/
+  SOCKS4a + bypass；直连路由保持既有 20s 超时与 happy-eyeballs）；TLS
+  SNI/证书校验仍是逻辑主机名（代理侧 DNS）。`imap.rs` 三处调用点带 scheme。
+- **SMTP 走代理**：lettre 执行器密封（拨号硬编码直连），代 `mail_routes`
+  命中代理时先经 `tls::connect_plain` 建隧道，再经一次性 127.0.0.1 中继
+  交 lettre；TLS 身份仍真实主机名；直连保持原路径。
+- **HTTPS 客户端代理化**：`graph.rs`、`main.rs`、`oauth.rs`（token 端点）、
+  `autodiscover.rs`（autoconfig 拉取）统一 `.proxy(client_proxy())`；
+  `net_guard` 逻辑主机校验不变且仍先于拨号。reqwest 启用 `"socks"`
+  feature（0.12/0.13 中为空标记，SOCKS 实现自带）——Cargo.lock 零变化、
+  零新依赖。
+- **接线点**：`main.rs` 先于 engine 装 SystemProxies + spawn tick；
+  `engine/mod.rs::start` core 打开后 `refresh_with` 重放持久化代理；
+  `engine/settings.rs` 保存 `networkProxy` 后调 `proxy_state_refresh`
+  （core 保存时已自行重连，此处兜系统源缓存）。
+
+### 15.2 验证（集成后全量）
+
+| 门槛 | 结果 |
+| --- | --- |
+| cargo test | **341 通过 / 0 失败**（W6 后端批 328 → +13：sysproxy 7、proxy_state 6） |
+| engine-check（`DBX_MAIL_SECRET_FILE=1`） | 全部通过（W6 新用例 + 存量行为零回归） |
+| 语义 | 未配置代理（默认 system、env 空）= 直连，行为与接线前逐字节一致 |
+
+## 16. W6-C 预设库扩容与录入引导（2026-11-29）
+
+目标：降低建号门槛——大厂预设一网打尽、输域名即识别并引导。
+
+### 16.1 交付
+
+- **后端（`accounts.rs` + `model.rs`）**：`ProviderPreset` 新增可选
+  `pop3_host/pop3_port/pop3_security/jmap_url`（serde camelCase，空 = 无，
+  旧消费者零影响）；预设库 8 → **19 家**：网易拆 163/126/yeah.net（此前
+  三域共用一台服务器，126/yeah 实际各自的 host，已纠正）、新增 sina、
+  sohu、aliexmail（企业邮无固定域名，`domains` 空仅列表展示）、yandex、
+  zoho、fastmail（预置 JMAP 端点）、gmx、proton（Bridge 本地端点 + 专用
+  指引）；Gmail SMTP 对齐上游 core（587/starttls → 465/tls）；紧凑构造
+  助手 + 良构单测（key 唯一、字段成组、graph 不带服务器）与域名识别
+  命中单测；cargo test 343/0。
+- **前端（`AccountWizard.tsx` + i18n + demo）**：
+  - 常用服务商快捷条（gmail/msgraph/qq/163/icloud/yahoo 六 chip，graph
+    chip 切授权、imap/pop3 chip 按当前类型预填）；
+  - 域名识别卡（识别标签 + 指引 + 一键填入；graph 预设给「切换到 Graph
+    授权」；JMAP 类型回填预设 jmapUrl）；
+  - 静默回填 + `serversDirty` 守护（手改不覆盖、换域名重置）；
+  - 密码字段按服务商显示指引（19 家 × 7 语言 `presetHint.<key>`，缺键回
+    退后端 zh 串）+ 无匹配通用指引；
+  - 无匹配引导「自动发现」强调态（服务器全空才出现）；
+  - demo 预设镜像全量 19 家；52→24 新 i18n 键全七语。
+- **检查**：engine-check +1（19 家与 POP3/JMAP 字段断言，222 ok/0 FAIL）；
+  render-check 连接设置 phase +5 断言（快捷条渲染与 POP3 预填、识别卡
+  标签+指引、一键填入实值、无匹配指引）。
+
+### 16.2 验证
+
+| 门槛 | 结果 |
+| --- | --- |
+| cargo test | 343 通过 / 0 失败 |
+| engine-check | 222 ok / 0 FAIL |
+| render-check 四件套 | 连接设置对齐 PASS，dark/folder/scroll 零回归 |
+| 实例走查（真 sidecar） | presets 19 家、快捷条 6、识别卡 + 静默回填 imap.qq.com:993/smtp.qq.com、POP3 pop.qq.com:995，零页面错误 |
+
+## 17. W7 宿主集成（2026-11-29）
+
+目标：从「独立邮件软件」走向「DBX 原生」——交互与设置项接在宿主能力上。
+前置为两份审计：宿主桥能力目录（host 0.6.76 / API 1.5.0 逐行核验）与
+mail「独立软件式」实现点清单。
+
+### 17.1 采纳宿主能力（全部 capabilities 门控 + optional 降级）
+
+- **manifest**：新增 `host.filesystem` 与 8 条 `host.openUrl:<origin>` 白名单
+  （Microsoft 登录/Google 账号/Apple ID/Fastmail/QQ·163 邮箱域，恰为上限）。
+- **附件保存走宿主**：新 `src/lib/fileSave.ts`（capabilities.saveFile +
+  方法探测 → `saveFile`；取消 = null toast 已取消；拒绝/缺失 → 旧
+  DirPicker 流原样保留）。`Reader.saveAttachment` 经 `mail/part` 取字节走
+  宿主保存对话框；`FilesPreview` 下载同路径（blob 锚点降级——沙箱 opaque
+  origin 下 `<a download>` 本来就被静默拦截）。导出/导入大文件保留后端
+  目录流。
+- **语言跟随宿主（默认）**：语言选择器新增「跟随 DBX」并设为默认
+  （`locale:"host"` 哨兵）；后端全链路贯通——core `language:"system"`
+  （跟随系统）↔ v1 `"host"` 双向映射（`convert.rs` + `settings.rs` 写回），
+  model 默认值翻为 `"host"`；`subscribeHostEnvironment`（vendored
+  `shared/frontend/hostThemeRuntime.ts` 单点）驱动 env 事件实时切换，
+  MutationObserver 兜底旧宿主；`documentElement.lang` 同步。实例验证：
+  宿主 locale=en → 界面 en、选择器显示跟随 DBX。
+- **默认主题预设强调色跟随宿主令牌**：`theme.tokens` 有 `--color-primary`
+  系时覆盖 default 预设的 `--primary` 族（hex 校验保证派生色安全），
+  其他预设/customTheme 不受影响；主题 env 事件实时重放。
+- **OAuth 统一降级链**：6 处裸 `window.open` → `openExternalLink`
+  （host.openUrl → window.open → 复制）。
+- **工作台关闭清理**：`workbench.onClose`（1.2+ 探测）停自动同步定时器与
+  通知中心 60s 轮询。
+
+### 17.2 沙箱修复（宿主 iframe 里本来不工作）
+
+- `window.confirm`（自动回复删除）→ 应用内确认行（`auto-reply-confirm-*`），
+  render-check 断言 `window.confirm` 调用数为 0。
+- 裸 localStorage（撰写前检查开关、已读回执应答记忆）→
+  `createPluginKvStore`（键名不变，惰性迁移旧值）；tabs.ts 保持
+  sessionStorage（会话标签本就是 ephemeral，注释说明）。
+- 退订 needsBrowser：复制后 toast 增「打开浏览器」动作按钮。
+
+### 17.3 明确不做（证据记录）
+
+- OS 桌面通知：宿主桥无通知 API（`notify` 仅 UI→sidecar 通道）。
+- 导出走 saveFile：大文件走后端目录流更合适（内存与进度考量）。
+- `workbenchState`：幽灵 API（宿主仓库零命中），兄弟插件已踩坑，不引用。
+
+### 17.4 验证
+
+| 门槛 | 结果 |
+| --- | --- |
+| cargo test | 344 通过 / 0 失败（+1 locale 哨兵映射单测，1 处旧断言随语义更新） |
+| engine-check | 222 ok / 0 FAIL |
+| typecheck + build | 通过（vendored hostThemeRuntime 类型修正已镜像回工作区单点） |
+| render-check 四件套 | W7 宿主集成 PASS（跟随 DBX 默认、应用内确认、旧保存路径零回归）；dark/folder/scroll 零回归 |
+| 实例走查（真引擎） | `settings/get` → `locale:"host"`；宿主语言注入 en → 界面/`lang`/选择器全部跟随；零页面错误 |
+
+---
+
+## 18. W8 评审修复批次（后端，2026-11-29）
+
+评审（adversarial review）批出的 11 项后端问题（B1–B11，编号沿用评审记录）逐条
+修复；本批次只动 `backend/**`、`scripts/engine-check.mjs` 与协议文档，
+`src/`（前端侧消费 B1/B2/B3）由并行批次负责。
+
+### 18.1 评审发现 → 修复对照
+
+| 发现 | 级别 | 修复 |
+| --- | --- | --- |
+| AR-1 账户视图不带连接设置，ServerSection 显示错误当前值 | P1 | **B1**：`model::Account` 新增六个可选字段 `protocol` / `incomingLogin` / `smtpLogin` / `smtpUsername` / `trustedCertificatePem` / `receiveOnly`（`serde(default)` + 空值不序列化，legacy/宿主连接账户保持旧形状、旧库字节兼容）；`convert::account_full` 从 `mail_protocol.as_str()` 与 `settings.connection` 回填（登录方式用 core 枚举小写串；`receiveOnly` = config.smtp_host 为空，local 协议按默认 false）。全部 7 处构造点（convert/db/hostconn/mcp/accounts/migrate 测试）补齐；convert 单测断言 login/plain + smtpUsername + 证书 + 空 SMTP 主机三元组进视图 |
+| FE-1 后端侧：`account/networkSet` 只在代理分支读 `settings.password`，前端顶层 `password` 被静默丢弃 | P2 | **B2**：`engine/network.rs` 密码指令改为顶层 `password` 优先、`settings.password` 向后兼容（顶层显式 null 也算指令）；只有密码指令、无代理补丁时带当前代理值重放照常保存；`settings` 与顶层 `password` 双缺省仍报 `-32602`。`password_directive` 提为纯函数 + 单测 |
+| SEC-002 `oauthStatus` done 载荷携带 refresh_token，前端从不消费 | P2 | **B3**：done 只回 `{status:"done"}`；claim/state 流不动（`account/add` 仍服务端取真值）。协议文档 oauthStatus 行同步 |
+| SEC-003 legacy `account/update` 无 provider/authType 一致性检查，graph/oauth2 可被改写成密码账户指向别处 | P2 | **B4**：`accounts.rs::update` 先 `db::account_get`，existing 为 graph / oauth2 / oauth2_app 且补丁改了 provider 或 authType 时拒绝（zh-CN 错误串，legacy 风格）；同类型字段级更新（tenant/clientId/userId/展示项/同步）照常放行。+3 单测（降级拒绝且库不变 / graph 同类放行 / 普通密码账户不设限） |
+| AR-3+SEC-007 SMTP 独立密码清除顺序：`let _ = delete` 在 core 编辑前，失败静默 | P2 | **B5**：清除 = 先读旧值 → 删槽（失败则整次保存中止，zh-CN 报错）→ core 编辑；编辑失败时尽力回存旧密码再报错（回存失败 eprintln 告警）。模块文档同步语义 |
+| AR-1 附带：ServerSection 无法回显当前值（同 B1 数据面） | — | 与 B1 同一修复（视图字段） |
+| SEC-006 环境变量代理可绕过 Direct 模式 | P3 | **B6**：graph.rs / oauth.rs / autodiscover.rs 三处 HTTPS 客户端在 `.proxy(client_proxy())` 前显式 `.no_proxy()`（reqwest 0.12 `no_proxy()` 清空代理列表并关 `auto_sys_proxy`，随后 `.proxy()` 只挂 core 数据面这一条）；留注释说明意图 |
+| SEC-008 死代码 `sysproxy::system_proxy_urls` 可能泄凭据进日志 | P3 | **B7**：删除该函数与 `allow(dead_code)` |
+| SEC-001 远程图片走代理后 net_guard 的本机解析校验失去权威 | P2 | **B8**：`mail_fetch_image` 客户端移除 `.proxy(client_proxy())` 改为显式 `.no_proxy()`（直连唯一，含环境变量兜底），net_guard 逐跳把关保持权威；过时注释改为真实策略（代理用户与 W6-B 之前一样直连取图）；graph/oauth/autodiscover 保持可代理（目标为固定可信/用户选择） |
+| AR-8 proxy_state 并发窗口 + 凭据读取静默 | P3 | **B9**：`refresh_with` 应用后重读一次 `network_settings`，变化则重建重放（一次重试）；凭据读取失败由 `.ok()` 改为 eprintln（按无密码继续，留排查线索）。`build_app_proxy` 提为 async 纯映射函数 |
+| AR-7 SMTP 中继任务在 `transport_for` 失败后泄漏（持隧道不放） | P3 | **B10**：`DialPlan` 拆三态 `Direct`/`Relayed`（隧道+监听就绪未派生）/`Live`；send/test 先组装 transport（失败直接丢弃 plan，隧道随关、无任务泄漏），成功后 `start_relay()`，会话结束 `abort()` |
+| AR-12 宿主绑定账户「需要密码」报错指路不明 | P3 | **B11**：改措辞「需要密码：请在「服务器设置」的「修改密码」中填入当前密码后保存」 |
+
+### 18.2 验证
+
+| 门槛 | 结果 |
+| --- | --- |
+| cargo test（backend/） | 350 通过 / 0 失败（+B1 convert 回填单测、B4 三例、B5 清除-回存集成例、B2 password_directive 单测） |
+| engine-check（重建后 `DBX_MAIL_SECRET_FILE=1 node scripts/engine-check.mjs`） | 全部通过 / 0 FAIL；新增：mock IMAP/SMTP（明文 `security:none`，Node `net` 实现，够 core 建号校验）建真实账户 → B1 视图回填断言（protocol/incomingLogin/smtpLogin/smtpUsername/receiveOnly）、B2 顶层 password 存/读/清三连 + `account/network` 回读、45 秒超时被拒（mock 账户真正跑通；原「账户深度」段落同款断言因空库长期 SKIP，且其 `.catch((e)=>e)?.code` 写法取不到 `rpc.code`，属潜伏 bug——本批次新例已用 `error?.rpc` 正确取码） |
+| 协议文档 | oauthStatus done 不带 refreshToken、networkSet 顶层 password、账户视图可选连接设置回填三条已记入 `docs/PROTOCOL_MAIL_V2.zh-CN.md`（§2 表 + §3.8 W8 补充） |
+
+### 18.3 遗留（有意延后，含理由）
+
+1. **账户级代理在 legacy 回退引擎拨号路径被忽略**：flectar 引擎由 core
+   拨号、尊重 proxy_owner；legacy 仅在 core 启动失败时兜底，账户 owner
+   贯穿 `sync.rs` 留到下一批次。
+2. **System 模式 SOCKS 系统代理不解析**（macOS `scutil SOCKSEnable`）：
+   mail scheme 仅环境变量兜底；补齐需按 core Thunderbird 语义增加
+   `socks5://` 源，另开任务。
+3. **SMTP 中继本地抢占为理论面**：回环 + 临时端口 + 单次 accept，本地同权
+   进程无增益面，暂不加握手令牌。
+
+### 18.1 W8 复审窄修复（同日第二轮）
+
+三路复审后的快速复审对修复批次逐项深验：B2/B5/B8/F1/F2/F4/F5/fileSave
+门控等确认「正确而非仅存在」，同时发现 2 High + 1 Medium + 1 测试弱点，
+已全部修复并补测试：
+
+- **B4 守卫改按「接入种类」比较**：`oauth2_app` 账户的常规编辑不带
+  clientSecret，重建时 auth_type 推导成 `oauth2`，按精确值比较会拒绝一切
+  字段编辑。现按 OAuth↔密码种类双向比较；+`update_allows_app_only_account_field_edits`。
+- **B1 receiveOnly 镜像 core `sends_mail()`**：JMAP/Gmail 恒 false
+  （EmailSubmission/Graph 发信，无 SMTP 概念），否则设置页对 JMAP 误标
+  仅收信并索要 SMTP 主机；Local 对齐 core 判 true（服务器区本就拒绝编辑，
+  展示无实际效果）；+`account_view_jmap_is_never_receive_only`。
+- **B10 超时路径不泄漏中继**：外层 timeout 早退绕过了 `plan.abort()`，
+  持有隧道的中继任务被 detach。发送/检测两条路径改为先并入结果再 abort。
+- **F15 chip 竞态用例强化**：去掉预手改（原来点击时 dirty 已为 true，
+  守卫从未被执行、断言空转）——现在直接「qq 邮箱自动回填 → 点 163 chip」，
+  守卫真实生效才可通过。
+- nit 随行：B5 清除前的槽位读取失败不再静默（中止保存）；回存也失败时
+  错误文案明示「SMTP 独立密码需重新填写」。
+
+验证：cargo test **352/0**（+2）、engine-check 全通过、render-check 四件套
+全 PASS（强化用例 ok:true）。
+
+### 18.2 收敛结论
+
+两轮评审（三路首轮 + 深验复审）发现的 4 个 P1、9 个 P2、2 个测试弱点与
+全部随行 nit 已修复并有回归用例钉住；3 项缓办（legacy 拨号账户代理、
+System SOCKS 系统源、SMTP 中继握手令牌）已在 §18 记录理由与触发条件。
+复审判定「还需一轮窄修复」的事项清零，本轮收敛。
+
+---
+
+## 19. W9 产品体验与对抗评审修复（后端，2026-11-29）
+
+第二轮对抗评审（K1–K8，另有 K9 文档项）复现证据逐条核验后修复；触及
+`backend/**`、`vendor/flectar/**`（一处补丁，见 `UPSTREAM.md`）、
+`scripts/engine-check.mjs` 与协议文档。前端只动了发件箱状态标签的 i18n
+键与 `OutboxList` 两行 switch（K7 明确允许的窄范围）。
+
+### 19.1 评审发现 → 修复对照
+
+| 发现 | 级别 | 核验与修复 |
+| --- | --- | --- |
+| K1 「毒行」：`account/localMail` 建的 local 行（email=NULL）与真实账户不能共存——vendor `find_by_mailbox`（`db/repo/accounts.rs:114`）`SELECT id, email FROM accounts` 全表扫描后 `row.get::<_, String>` 读 NULL 报 `Invalid column type`，之后任何 `account/add` / 编辑路径永久失败；该行不在 account/list（core 过滤 `mail_protocol <> 'local'`）也无法删除 | P1 | 核验属实（add 流程唯一 NULL 脆弱点就是 find_by_mailbox；`get`/`get_config`/credential_setup 均带过滤或只读 id）。**vendor 补丁**：`find_by_mailbox` 把 email 读成 `Option<String>`，NULL 永不匹配查找值（邮箱查找语义），注释说明缘由；+vendor 单测 `find_by_mailbox_tolerates_the_local_account_row`（local 行在场 → 查任意地址返回 None、真实账户仍命中）。补丁已记入 `vendor/flectar/UPSTREAM.md`。**插件侧**：`account/remove` 存在性检查按 `local_mail_account()` 兜底，local 行可按 localMail 返回的 id 删除（此前「账户不存在」） |
+| K2 local 账户必须 UI 可见 | P1 | 核验属实：core `list_accounts`/`list_account_configs` 过滤 local，上游 app 有 `local_mail_account()`。新增共享助手 `engine::append_local_account`（防重复追加）+ `convert::local_account_view(id)`（displayName「本地邮件」、`protocol:"local"`、服务器/同步字段留空，前端按 protocol=="local" 隐藏服务器编辑）；`account/list` 与 `app/bootstrap` 两个构建点统一注入，`account/list` 形状变化已记协议文档。ServerSection/network 编辑对 local 仍是服务端拒绝（§14 既有行为），回复照旧驱动前端从 account/list 拿账户 |
+| K3 `account/update {receiveOnly:false}` 在 smtp host 为空时静默无效（core 由「SMTP host 空」推导仅收信） | P2 | 核验属实（overlay 只在 `Some(true)` 清空，`Some(false)` 原样放行）。`apply_server_edit` 在碰 core 前调 `ensure_receive_only_closeable`：`Some(false)` 且结果 smtp host 为空 → `-32602「需要填写 SMTP 服务器与端口才能关闭「仅收信」」`（与前端 F13 行内校验同一文案）；host 非空照常放行。+单测 4 分支（现值有 host 放行 / 补丁换 host 放行 / 现值空拒绝 / 空白 host 拒绝、补丁给非空 host 放行） |
+| K4 add 校验在 LOGIN 后、SELECT 阶段断开时绿灯放行 | P1 | **核验与评审描述不符（评审过时）**：pinned 上游（f825d45）的 `check_imap_smtp` 已在登录后 `imap::select(&mut session, "INBOX")` 并把失败传播（lib.rs:2564-2566），断开即 `imap error: connection lost`——无需 vendor 补丁；POP3 probe 在 CAPA 未宣告时本就发 `unique_ids()`，维持不动。**补的是插件侧可读映射**：`engine::{connection_lost_text, add_error}`（`Imap` 文本含 connection lost / io: 前缀 → 「服务器在登录后断开（打开收件箱失败）：请检查服务器是否正常」），接到 4 个建号入口（account/add、createPop3、createJmap 保持 -32000 与原提示、hostconn 连接失败）与 `apply_server_edit` 的两处保存失败；engine-check 用「登录 OK 即掐断」mock 实证（K5(c)） |
+| K5 engine-check 回归扩展 | — | (a) 撤销「add 先于 localMail」的 workaround 注释并重排（localMail 在前）→ 毒行共存断言：add 成功、列表同时含两账户；(b) receiveOnly:true → false 无 host 报 -32602、带 host+port 经 core 重校验成功；(c) `startImapMock({dieAfterLogin})` 变体 → add 报可读错误；(d) add imapPort 65536/-1/"993" 与 createPop3 pop3Port 0 全报 -32602 点名参数；(e) status_for_state 走 Rust 单测，engine-check 不加。未注册方法 SKIP 语义未动 |
+| K6 创建路径端口静默钳制（`param_int().clamp(1,65535)`） | P3 | 核验属实（add smtpPort/imapPort、createPop3 smtpPort/pop3Port 四处）。新增 `server_edit::port_param`（与 `opt_port` 同语义：JSON 整数 1-65535，缺省/null 用默认；越界或字符串/小数/布尔 → -32602 点名参数；`param_int` 对字符串本就不解析（回落默认），故字符串「993」按当前容差改为显式拒绝而非接受）替换四处 clamp。+单测 12 例 |
+| K7 outbox paused/retrying 被抹成 queued | P3 | **核验与评审描述不符（部分）**：vendored core 的 `scheduled_sends` 只回 `pending`/`inflight`/`failed`/`uncertain`（重试等待=带 error 的 pending 行），`paused`/`retrying` 字符串今天不会到达；仍按评审意图把 `status_for_state` 加上直传臂（上游未来出现即透传，不再落默认臂），`attempts` 保持 0（core 不暴露尝试次数，注释保留）。前端窄改：i18n `outbox.paused`/`outbox.retrying` 七语言（compose.ts）+ `OutboxList.statusLabel` 两行 switch |
+| K8 `account/networkSet` own 代理无用户名时密码静默丢弃 | P3 | 核验属实（core 对空 user 不存密码）。`apply_account_network`（代理补丁与纯密码重放共用）在 `Own(manual)` 且 `manual.user` 空白、密码指令为 Set 时 → `-32602「代理未设置用户名时无需密码」`；App/Direct 代理与 Remove/Keep 指令不受影响 |
+
+### 19.2 验证
+
+- `backend`: `cargo check --all-targets`（仅存量 search.rs dead_code 警告）、
+  `cargo test` 全绿（含新增 server_edit::port_param_is_strict、
+  receive_only_off_requires_a_smtp_host、compose status paused/retrying）、
+  `cargo build` 成功。
+- `vendor/flectar`: `cargo test -p flectar-mail-core --lib` 全绿
+  （65 accounts 项含新 `find_by_mailbox_tolerates_the_local_account_row`）。
+- `node scripts/engine-check.mjs`（DBX_MAIL_SECRET_FILE=1）全绿，含 §19.1
+  K5 新断言；旧 workaround（mock 账户先于 localMail）已移除。
+- 前端仅加 i18n 键与两行 switch，未跑 typecheck（src/ 归并行前端批所有；
+  键名与 Record<ComposeKey, string> 七块完整覆盖，键集合以 zh 为准）。

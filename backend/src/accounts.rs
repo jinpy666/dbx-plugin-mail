@@ -16,133 +16,95 @@ const COLORS: [&str; 8] = [
     "#e8660c", "#3584e4", "#2ec27e", "#9141ac", "#e01b24", "#e5a50a", "#2190a4", "#c061cb",
 ];
 
-/// 常见服务商预设
+/// 常见服务商预设（大厂优先，覆盖国内外主流邮箱；企业邮无固定域名
+/// 后缀的条目 `domains` 为空，只在预设列表中展示、不参与域名识别）。
 pub fn presets() -> Vec<ProviderPreset> {
+    use PresetServers::{Imap, Graph};
+    #[allow(clippy::too_many_arguments)]
+    fn preset(
+        key: &str,
+        label: &str,
+        servers: PresetServers,
+        domains: &[&str],
+        pop3: Option<(&str, u16, &str)>,
+        jmap: Option<&str>,
+        hint: &str,
+    ) -> ProviderPreset {
+        let (imap_host, imap_port, imap_security, smtp_host, smtp_port, smtp_security) =
+            match servers {
+                Imap(host, port, security, smtp_host, smtp_port, smtp_security) => {
+                    (host, port, security, smtp_host, smtp_port, smtp_security)
+                }
+                Graph => ("", 0, "", "", 0, ""),
+            };
+        let (pop3_host, pop3_port, pop3_security) = pop3.unwrap_or(("", 0, ""));
+        ProviderPreset {
+            key: key.into(),
+            label: label.into(),
+            domains: domains.iter().map(|d| (*d).into()).collect(),
+            provider: match servers {
+                Graph => "graph".into(),
+                Imap(..) => "imap".into(),
+            },
+            imap_host: imap_host.into(),
+            imap_port,
+            imap_security: imap_security.into(),
+            smtp_host: smtp_host.into(),
+            smtp_port,
+            smtp_security: smtp_security.into(),
+            pop3_host: pop3_host.into(),
+            pop3_port,
+            pop3_security: pop3_security.into(),
+            jmap_url: jmap.unwrap_or("").into(),
+            hint: hint.into(),
+        }
+    }
     vec![
-        ProviderPreset {
-            key: "gmail".into(),
-            label: "Gmail".into(),
-            provider: "imap".into(),
-            domains: vec!["gmail.com".into(), "googlemail.com".into()],
-            imap_host: "imap.gmail.com".into(),
-            imap_port: 993,
-            imap_security: "tls".into(),
-            smtp_host: "smtp.gmail.com".into(),
-            smtp_port: 587,
-            smtp_security: "starttls".into(),
-            hint: "需要在 Google 账号中开启两步验证并生成「应用专用密码」".into(),
-        },
-        ProviderPreset {
-            key: "msgraph".into(),
-            label: "Microsoft 365 / Outlook.com（Graph）".into(),
-            provider: "graph".into(),
-            domains: vec![
-                "outlook.com".into(),
-                "hotmail.com".into(),
-                "live.com".into(),
-                "microsoft.com".into(),
-                "office365.com".into(),
-            ],
-            imap_host: "".into(),
-            imap_port: 0,
-            imap_security: "tls".into(),
-            smtp_host: "".into(),
-            smtp_port: 0,
-            smtp_security: "tls".into(),
-            hint: "需要先在 Azure Portal 注册应用并填入 Client ID，然后在浏览器中完成授权（企业租户可能需要管理员同意）".into(),
-        },
-        ProviderPreset {
-            key: "outlook".into(),
-            label: "Outlook / Microsoft 365".into(),
-            provider: "imap".into(),
-            domains: vec!["outlook.com".into(), "hotmail.com".into(), "live.com".into(), "office365.com".into()],
-            imap_host: "outlook.office365.com".into(),
-            imap_port: 993,
-            imap_security: "tls".into(),
-            smtp_host: "smtp.office365.com".into(),
-            smtp_port: 587,
-            smtp_security: "starttls".into(),
-            hint: "微软已停用基本认证，此预设仅适用于少数仍开启密码登录的场景；推荐改用 Microsoft 365（Graph）预设".into(),
-        },
-        ProviderPreset {
-            key: "qq".into(),
-            label: "QQ 邮箱".into(),
-            provider: "imap".into(),
-            domains: vec!["qq.com".into(), "foxmail.com".into()],
-            imap_host: "imap.qq.com".into(),
-            imap_port: 993,
-            imap_security: "tls".into(),
-            smtp_host: "smtp.qq.com".into(),
-            smtp_port: 465,
-            smtp_security: "tls".into(),
-            hint: "需要在 QQ 邮箱设置中开启 IMAP/SMTP 并使用「授权码」作为密码".into(),
-        },
-        ProviderPreset {
-            key: "exmail".into(),
-            label: "腾讯企业邮".into(),
-            provider: "imap".into(),
-            domains: vec!["exmail.qq.com".into()],
-            imap_host: "imap.exmail.qq.com".into(),
-            imap_port: 993,
-            imap_security: "tls".into(),
-            smtp_host: "smtp.exmail.qq.com".into(),
-            smtp_port: 465,
-            smtp_security: "tls".into(),
-            hint: "企业邮通常要求使用客户端专用密码".into(),
-        },
-        ProviderPreset {
-            key: "163".into(),
-            label: "网易 163 / 126".into(),
-            provider: "imap".into(),
-            domains: vec!["163.com".into(), "126.com".into(), "yeah.net".into()],
-            imap_host: "imap.163.com".into(),
-            imap_port: 993,
-            imap_security: "tls".into(),
-            smtp_host: "smtp.163.com".into(),
-            smtp_port: 465,
-            smtp_security: "tls".into(),
-            hint: "需要在网页版开启 IMAP/SMTP，并使用客户端授权码".into(),
-        },
-        ProviderPreset {
-            key: "aliyun".into(),
-            label: "阿里云邮箱".into(),
-            provider: "imap".into(),
-            domains: vec!["aliyun.com".into(), "aliyun.cn".into()],
-            imap_host: "imap.aliyun.com".into(),
-            imap_port: 993,
-            imap_security: "tls".into(),
-            smtp_host: "smtp.aliyun.com".into(),
-            smtp_port: 465,
-            smtp_security: "tls".into(),
-            hint: "使用邮箱登录密码或客户端专用密码".into(),
-        },
-        ProviderPreset {
-            key: "icloud".into(),
-            label: "iCloud 邮箱".into(),
-            provider: "imap".into(),
-            domains: vec!["icloud.com".into(), "me.com".into(), "mac.com".into()],
-            imap_host: "imap.mail.me.com".into(),
-            imap_port: 993,
-            imap_security: "tls".into(),
-            smtp_host: "smtp.mail.me.com".into(),
-            smtp_port: 587,
-            smtp_security: "starttls".into(),
-            hint: "需要 Apple ID 的 App 专用密码".into(),
-        },
-        ProviderPreset {
-            key: "yahoo".into(),
-            label: "Yahoo Mail".into(),
-            provider: "imap".into(),
-            domains: vec!["yahoo.com".into()],
-            imap_host: "imap.mail.yahoo.com".into(),
-            imap_port: 993,
-            imap_security: "tls".into(),
-            smtp_host: "smtp.mail.yahoo.com".into(),
-            smtp_port: 465,
-            smtp_security: "tls".into(),
-            hint: "需要生成 App Password".into(),
-        },
+        preset("gmail", "Gmail", Imap("imap.gmail.com", 993, "tls", "smtp.gmail.com", 465, "tls"), &["gmail.com", "googlemail.com"], Some(("pop.gmail.com", 995, "tls")), None,
+            "需要在 Google 账号中开启两步验证并生成「应用专用密码」"),
+        preset("msgraph", "Microsoft 365 / Outlook.com（Graph）", Graph, &["outlook.com", "hotmail.com", "live.com", "microsoft.com", "office365.com"], None, None,
+            "需要先在 Azure Portal 注册应用并填入 Client ID，然后在浏览器中完成授权（企业租户可能需要管理员同意）"),
+        preset("outlook", "Outlook / Microsoft 365", Imap("outlook.office365.com", 993, "tls", "smtp.office365.com", 587, "starttls"), &["outlook.com", "hotmail.com", "live.com", "office365.com"], Some(("pop-mail.outlook.com", 995, "tls")), None,
+            "微软已停用基本认证，此预设仅适用于少数仍开启密码登录的场景；推荐改用 Microsoft 365（Graph）预设"),
+        preset("qq", "QQ 邮箱", Imap("imap.qq.com", 993, "tls", "smtp.qq.com", 465, "tls"), &["qq.com", "foxmail.com"], Some(("pop.qq.com", 995, "tls")), None,
+            "需要在 QQ 邮箱设置中开启 IMAP/SMTP 并使用「授权码」作为密码"),
+        preset("exmail", "腾讯企业邮", Imap("imap.exmail.qq.com", 993, "tls", "smtp.exmail.qq.com", 465, "tls"), &["exmail.qq.com"], Some(("pop.exmail.qq.com", 995, "tls")), None,
+            "企业邮通常要求使用客户端专用密码"),
+        preset("163", "网易 163", Imap("imap.163.com", 993, "tls", "smtp.163.com", 465, "tls"), &["163.com"], Some(("pop.163.com", 995, "tls")), None,
+            "需要在网页版「POP3/SMTP/IMAP」设置中开启服务，并使用客户端授权码"),
+        preset("126", "网易 126", Imap("imap.126.com", 993, "tls", "smtp.126.com", 465, "tls"), &["126.com"], Some(("pop.126.com", 995, "tls")), None,
+            "需要在网页版「POP3/SMTP/IMAP」设置中开启服务，并使用客户端授权码"),
+        preset("yeah", "网易 yeah.net", Imap("imap.yeah.net", 993, "tls", "smtp.yeah.net", 465, "tls"), &["yeah.net"], Some(("pop.yeah.net", 995, "tls")), None,
+            "需要在网页版「POP3/SMTP/IMAP」设置中开启服务，并使用客户端授权码"),
+        preset("sina", "新浪邮箱", Imap("imap.sina.com", 993, "tls", "smtp.sina.com", 465, "tls"), &["sina.com"], Some(("pop.sina.com", 995, "tls")), None,
+            "可能需要先在网页版邮箱设置中开启 IMAP/SMTP 服务"),
+        preset("sohu", "搜狐邮箱", Imap("imap.sohu.com", 993, "tls", "smtp.sohu.com", 465, "tls"), &["sohu.com"], Some(("pop.sohu.com", 995, "tls")), None,
+            "可能需要先在网页版邮箱设置中开启 IMAP/SMTP 服务"),
+        preset("aliyun", "阿里云邮箱", Imap("imap.aliyun.com", 993, "tls", "smtp.aliyun.com", 465, "tls"), &["aliyun.com", "aliyun.cn"], Some(("pop.aliyun.com", 995, "tls")), None,
+            "使用邮箱登录密码或客户端专用密码"),
+        preset("aliexmail", "阿里企业邮箱", Imap("imap.qiye.aliyun.com", 993, "tls", "smtp.qiye.aliyun.com", 465, "tls"), &[], Some(("pop.qiye.aliyun.com", 995, "tls")), None,
+            "企业邮箱使用登录密码；管理员需开启 IMAP/SMTP 服务"),
+        preset("icloud", "iCloud 邮箱", Imap("imap.mail.me.com", 993, "tls", "smtp.mail.me.com", 587, "starttls"), &["icloud.com", "me.com", "mac.com"], None, None,
+            "需要 Apple ID 的 App 专用密码"),
+        preset("yahoo", "Yahoo Mail", Imap("imap.mail.yahoo.com", 993, "tls", "smtp.mail.yahoo.com", 465, "tls"), &["yahoo.com"], None, None,
+            "需要生成 App Password"),
+        preset("yandex", "Yandex Mail", Imap("imap.yandex.com", 993, "tls", "smtp.yandex.com", 465, "tls"), &["yandex.com", "yandex.ru"], Some(("pop.mail.yandex.com", 995, "tls")), None,
+            "需要开启 IMAP 并创建应用专用密码"),
+        preset("zoho", "Zoho Mail", Imap("imap.zoho.com", 993, "tls", "smtp.zoho.com", 465, "tls"), &["zoho.com"], Some(("pop.zoho.com", 995, "tls")), None,
+            "需要在设置中启用 IMAP 访问并生成应用专用密码"),
+        preset("fastmail", "Fastmail", Imap("imap.fastmail.com", 993, "tls", "smtp.fastmail.com", 465, "tls"), &["fastmail.com", "fastmail.fm"], None, Some("https://api.fastmail.com/jmap"),
+            "需要生成应用专用密码；也支持 JMAP（预置了端点，可在类型中选择 JMAP）"),
+        preset("gmx", "GMX Mail", Imap("imap.gmx.com", 993, "tls", "mail.gmx.com", 587, "starttls"), &["gmx.com"], Some(("pop.gmx.com", 995, "tls")), None,
+            "需要在网页版启用 POP3/IMAP 访问"),
+        preset("proton", "Proton Mail", Imap("127.0.0.1", 1143, "starttls", "127.0.0.1", 1025, "starttls"), &["proton.me", "protonmail.com"], None, None,
+            "需安装并运行 Proton Mail Bridge，密码使用 Bridge 生成的专用密码"),
     ]
+}
+
+/// 预设服务器组：imap 走 (收件,端口,加密,发件,端口,加密)，graph 只走 OAuth。
+enum PresetServers {
+    Imap(&'static str, u16, &'static str, &'static str, u16, &'static str),
+    Graph,
 }
 
 /// 按邮箱域名匹配预设
@@ -281,6 +243,13 @@ pub fn account_from_params(params: &Value, id: i64) -> Result<Account, String> {
         last_error: String::new(),
         host_bound: false,
         host_connection_id: String::new(),
+        // legacy 路径不带 v2 引擎的连接设置回填（W8-B1），一律缺省。
+        protocol: None,
+        incoming_login: None,
+        smtp_login: None,
+        smtp_username: None,
+        trusted_certificate_pem: None,
+        receive_only: None,
     })
 }
 
@@ -427,6 +396,23 @@ pub fn update(app: Arc<App>, params: &Value) -> Result<Value, String> {
         let existing = db::account_get(&conn, id)
             .map_err(|error| format!("读取账户失败：{error}"))?
             .ok_or_else(|| "账户不存在".to_string())?;
+        // W8-B4 降级保护（同 engine server_edit 的规则）：Graph/OAuth 账户
+        // 的凭据由授权流管理，这次补丁不允许把它改写成密码账户指向别处；
+        // 只放行同「接入种类」的字段级更新（tenant/clientId/userId/展示项/
+        // 同步）。注意比较 OAuth↔密码的「种类」而非 auth_type 精确值——
+        // oauth2_app 账户的常规编辑不带 clientSecret，重建时会推导成
+        // "oauth2"，按精确值比较会误伤（W8 复审）。
+        let incoming_is_oauth = account.provider == "graph"
+            || account.auth_type == "oauth2"
+            || account.auth_type == crate::model::AUTH_TYPE_APP_ONLY;
+        let existing_is_oauth = existing.provider == "graph"
+            || existing.auth_type == "oauth2"
+            || existing.auth_type == crate::model::AUTH_TYPE_APP_ONLY;
+        if incoming_is_oauth != existing_is_oauth {
+            return Err(
+                "不允许更改 Graph/OAuth 账户的接入类型：如需改为密码账户，请删除后重新添加".into(),
+            );
+        }
         if account.color.is_empty() {
             account.color = existing.color;
         }
@@ -586,4 +572,225 @@ pub fn mailbox_ids_for(conn: &rusqlite::Connection, account_id: i64, roles: &[&s
         }
     }
     ids
+}
+
+#[cfg(test)]
+mod preset_tests {
+    use super::*;
+
+    #[test]
+    fn presets_are_well_formed_and_unique() {
+        let items = presets();
+        assert!(items.len() >= 18, "预设库应有 18 家以上，实际 {}", items.len());
+        let mut keys = std::collections::BTreeSet::new();
+        for item in &items {
+            assert!(keys.insert(item.key.as_str()), "key 重复：{}", item.key);
+            assert!(!item.label.is_empty() && !item.hint.is_empty());
+            match item.provider.as_str() {
+                "graph" => {
+                    assert!(item.imap_host.is_empty() && item.smtp_port == 0, "graph 预设不应带服务器");
+                }
+                "imap" => {
+                    assert!(!item.imap_host.is_empty(), "{} 缺收件服务器", item.key);
+                    assert!(item.imap_port > 0 && item.smtp_port > 0);
+                    assert!(["tls", "starttls", "none"].contains(&item.imap_security.as_str()));
+                    // POP3 三字段要么全空要么全有
+                    let pop3_any = !item.pop3_host.is_empty() || item.pop3_port != 0;
+                    let pop3_full = !item.pop3_host.is_empty() && item.pop3_port != 0;
+                    assert_eq!(pop3_any, pop3_full, "{} 的 POP3 字段应成组", item.key);
+                    assert!(item.jmap_url.is_empty() || item.jmap_url.starts_with("https://"));
+                }
+                other => panic!("未知 provider：{other}"),
+            }
+        }
+    }
+
+    #[test]
+    fn domain_matching_hits_expanded_library() {
+        for (email, key) in [
+            ("demo@qq.com", "qq"),
+            ("demo@foxmail.com", "qq"),
+            ("demo@163.com", "163"),
+            ("demo@126.com", "126"),
+            ("demo@yeah.net", "yeah"),
+            ("demo@fastmail.com", "fastmail"),
+            ("demo@proton.me", "proton"),
+            ("demo@gmx.com", "gmx"),
+        ] {
+            assert_eq!(preset_for(email).map(|p| p.key).as_deref(), Some(key), "{email}");
+        }
+        // 无域名条目（企业邮）不参与匹配；未知域名不误伤
+        assert!(preset_for("demo@corp.example").is_none());
+    }
+}
+
+#[cfg(test)]
+mod update_guard_tests {
+    use super::*;
+    use serde_json::json;
+    use std::sync::Arc;
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "dbx-mail-update-guard-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// 最小 App：`update` 的 legacy 路径只碰 db 与 secrets，不需要引擎。
+    fn test_app(tag: &str) -> Arc<App> {
+        let dir = temp_dir(tag);
+        let conn = crate::db::open(&dir.join("dbx-mail.db")).unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let secrets = crate::secrets::SecretStore::new(&dir);
+        Arc::new(App {
+            data_dir: dir.clone(),
+            db: std::sync::Mutex::new(conn),
+            secrets,
+            rt: runtime,
+            syncing: crate::SyncRegistry::new(),
+            token_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
+            oauth_pending: std::sync::Mutex::new(std::collections::HashMap::new()),
+            host_sessions: std::sync::Mutex::new(std::collections::HashMap::new()),
+            engine_links: std::sync::Mutex::new(crate::engine::hostconn::load_links(&dir)),
+            engine_oauth: std::sync::Mutex::new(std::collections::HashMap::new()),
+            engine_migration: std::sync::Mutex::new(None),
+            engine: std::sync::Mutex::new(None),
+            engine_error: std::sync::Mutex::new(None),
+        })
+    }
+
+    fn insert_account(app: &App, provider: &str, auth_type: &str) -> i64 {
+        let account = Account {
+            id: 0,
+            email: "alice@example.com".into(),
+            display_name: "Work".into(),
+            username: "alice".into(),
+            provider: provider.into(),
+            auth_type: auth_type.into(),
+            tenant_id: "common".into(),
+            client_id: "11111111-2222-3333-4444-555555555555".into(),
+            imap_host: "graph.microsoft.com".into(),
+            imap_port: 443,
+            imap_security: "tls".into(),
+            smtp_host: "graph.microsoft.com".into(),
+            smtp_port: 0,
+            smtp_security: "tls".into(),
+            signature: String::new(),
+            color: "#e8660c".into(),
+            sync_enabled: true,
+            sync_interval: 5,
+            last_sync_at: 0,
+            last_error: String::new(),
+            host_bound: false,
+            host_connection_id: String::new(),
+            user_id: String::new(),
+            protocol: None,
+            incoming_login: None,
+            smtp_login: None,
+            smtp_username: None,
+            trusted_certificate_pem: None,
+            receive_only: None,
+        };
+        let conn = app.db();
+        crate::db::account_insert(&conn, &account, "").unwrap()
+    }
+
+    #[test]
+    fn update_rejects_graph_to_password_downgrade() {
+        // W8-B4：graph/oauth2 账户不允许被改写成密码账户指向别处。
+        let app = test_app("downgrade");
+        let id = insert_account(&app, "graph", "oauth2");
+        let error = update(
+            Arc::clone(&app),
+            &json!({
+                "id": id,
+                "email": "alice@example.com",
+                "provider": "imap",
+                "imapHost": "imap.attacker.example",
+                "smtpHost": "smtp.attacker.example",
+                "password": "stolen",
+            }),
+        )
+        .expect_err("降级改写应被拒绝");
+        assert!(error.contains("接入类型"), "错误应点名接入类型：{error}");
+        let conn = app.db();
+        let kept = crate::db::account_get(&conn, id).unwrap().unwrap();
+        assert_eq!(kept.provider, "graph");
+        assert_eq!(kept.auth_type, "oauth2");
+        assert_eq!(kept.imap_host, "graph.microsoft.com");
+    }
+
+    #[test]
+    fn update_allows_same_kind_graph_field_edits() {
+        // 同类型的字段级更新（tenant/displayName/color）照常放行。
+        let app = test_app("same-kind");
+        let id = insert_account(&app, "graph", "oauth2");
+        let result = update(
+            Arc::clone(&app),
+            &json!({
+                "id": id,
+                "email": "alice@example.com",
+                "provider": "graph",
+                "tenantId": "organizations",
+                "displayName": "Work Mail",
+            }),
+        )
+        .expect("同类型更新应放行");
+        assert_eq!(result["account"]["tenantId"], "organizations");
+        assert_eq!(result["account"]["displayName"], "Work Mail");
+    }
+
+    #[test]
+    fn update_allows_app_only_account_field_edits() {
+        // W8 复审：oauth2_app 账户的常规编辑不带 clientSecret，重建时
+        // auth_type 会推导成 "oauth2"——守卫按「OAuth↔密码种类」比较，
+        // 不得按 auth_type 精确值误伤。
+        let app = test_app("app-only");
+        let id = insert_account(&app, "graph", crate::model::AUTH_TYPE_APP_ONLY);
+        let result = update(
+            Arc::clone(&app),
+            &json!({
+                "id": id,
+                "email": "alice@example.com",
+                "provider": "graph",
+                "tenantId": "common",
+                "displayName": "App-only Mail",
+            }),
+        )
+        .expect("oauth2_app 字段级更新应放行");
+        assert_eq!(result["account"]["displayName"], "App-only Mail");
+        let conn = app.db();
+        let kept = crate::db::account_get(&conn, id).unwrap().unwrap();
+        assert_eq!(kept.auth_type, crate::model::AUTH_TYPE_APP_ONLY);
+        assert_eq!(kept.imap_host, "graph.microsoft.com");
+    }
+
+    #[test]
+    fn update_allows_plain_password_account_edits() {
+        // 普通密码账户不设限：改服务器指向是合法操作。
+        let app = test_app("plain");
+        let id = insert_account(&app, "imap", "password");
+        update(
+            Arc::clone(&app),
+            &json!({
+                "id": id,
+                "email": "alice@example.com",
+                "provider": "imap",
+                "imapHost": "imap.new.example",
+                "smtpHost": "smtp.new.example",
+            }),
+        )
+        .expect("密码账户改服务器应放行");
+        let conn = app.db();
+        let kept = crate::db::account_get(&conn, id).unwrap().unwrap();
+        assert_eq!(kept.imap_host, "imap.new.example");
+    }
 }

@@ -114,7 +114,8 @@ export const useUndo = create<UndoStore>((set, get) => ({
         const result = await undoLast()
         const undone: UndoneAction | null = result.undone ?? null
         if (!undone) {
-          toast.info(t(locale, 'undo.nothing'))
+          // UX-4：栈里已无可撤销项（被后续手势替换/窗口已过）——pill 在点击时
+          // 已同步撤掉，这里保持静默，不再弹「没有可撤销的操作」矛盾提示。
           return
         }
         toast.success(

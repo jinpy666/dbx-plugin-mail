@@ -2,7 +2,8 @@
 //!
 //! core 把这些设置放在每个账户的 `settings_json`（`AccountConfig.settings`）：
 //! 历史范围、预下载策略、检查间隔、服务器推送、已发送副本、订阅文件夹、
-//! 新邮件格式与已读回执。legacy 引擎没有对应存储，dispatch 返回 `-32004`。
+//! 新邮件格式、纯文本回复与已读回执。legacy 引擎没有对应存储，dispatch
+//! 返回 `-32004`。
 
 use std::sync::Arc;
 
@@ -37,6 +38,7 @@ fn view(settings: &flectar_mail_core::models::AccountSettings) -> Value {
         "sentCopyPolicy": settings.sent_copy_policy.as_str(),
         "subscribedFoldersOnly": settings.subscribed_folders_only,
         "messageFormat": settings.message_format.as_str(),
+        "plainTextReplies": settings.plain_text_replies,
         "requestReadReceipts": settings.request_read_receipts,
     })
 }
@@ -124,13 +126,26 @@ pub fn set(app: &Arc<App>, handle: &EngineHandle, params: &Value) -> RpcResult {
                 .await
                 .map_err(|error| core_error("保存订阅文件夹设置失败", error))?;
         }
+        // W6：messageFormat 与 plainTextReplies 落在 core 同一个存储字段，
+        // 合成一次 set_account_message_format 写入，两个键无论先后都不互相
+        // 覆盖（各自缺省时保留 core 现值）。
+        let mut message_format = current.message_format;
+        let mut plain_text_replies = current.plain_text_replies;
+        let mut message_format_dirty = false;
         if let Some(value) = patch.get("messageFormat").and_then(Value::as_str) {
             if let Some(format) = MessageFormat::from_storage(value) {
-                // 保留 core 里已有的「纯文本回复」偏好。
-                core.set_account_message_format(id, format, current.plain_text_replies)
-                    .await
-                    .map_err(|error| core_error("保存邮件格式失败", error))?;
+                message_format = format;
+                message_format_dirty = true;
             }
+        }
+        if let Some(value) = patch.get("plainTextReplies").and_then(Value::as_bool) {
+            plain_text_replies = value;
+            message_format_dirty = true;
+        }
+        if message_format_dirty {
+            core.set_account_message_format(id, message_format, plain_text_replies)
+                .await
+                .map_err(|error| core_error("保存邮件格式失败", error))?;
         }
         if let Some(value) = patch.get("requestReadReceipts").and_then(Value::as_bool) {
             core.set_account_read_receipt_requests(id, value)
@@ -178,6 +193,9 @@ mod tests {
         assert_eq!(value["sentCopyPolicy"], "client");
         assert_eq!(value["subscribedFoldersOnly"], true);
         assert_eq!(value["messageFormat"], "plainText");
+        // W6：纯文本回复进视图。serde 默认值是 true（上游语义：纯文本邮件
+        // 的回复保持纯文本），本地账户同样在视图里出现该键。
+        assert_eq!(value["plainTextReplies"], true);
         assert_eq!(value["requestReadReceipts"], true);
     }
 }

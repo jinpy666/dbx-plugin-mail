@@ -8,6 +8,7 @@ import { useEffect, useRef, useState } from 'react'
 import { Cloud, Loader2, Plus } from 'lucide-react'
 import { toast } from 'sonner'
 import { t } from '../../lib/i18n'
+import { openExternalLink } from '../../lib/workbench'
 import {
   contactAddressbooks,
   contactConnect,
@@ -88,7 +89,7 @@ export function ConnectionsPanel({ locale, accounts, onClose }: Props) {
         setPendingGoogle(accountId)
         pollCount.current = 0
         toast.info(t(locale, 'contacts.connections.authorizing'))
-        window.open(result.authorizeUrl, '_blank', 'noopener')
+        void openExternalLink(result.authorizeUrl)
         pollTimer.current = window.setInterval(() => {
           pollCount.current += 1
           if (pollCount.current > GOOGLE_POLL_MAX) {

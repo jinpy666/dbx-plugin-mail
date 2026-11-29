@@ -73,6 +73,8 @@ pub fn bootstrap(app: &Arc<App>, handle: &EngineHandle, params: &Value) -> RpcRe
             .await
             .map_err(|error| core_error("读取文件夹失败", error))?;
         let settings = core.get_settings().await.unwrap_or_default();
+        // W6：网络代理与设置视图一并返回（读取失败只回默认值，不阻断首屏）。
+        let network = core.network_settings().await.unwrap_or_default();
         let grouping = if settings.conversation_view {
             MailGrouping::Conversations
         } else {
@@ -110,10 +112,10 @@ pub fn bootstrap(app: &Arc<App>, handle: &EngineHandle, params: &Value) -> RpcRe
                 }
             }
         }
-        Ok::<_, RpcError>((accounts, configs, folders, settings, badges, sends, totals))
+        Ok::<_, RpcError>((accounts, configs, folders, settings, network, badges, sends, totals))
     })?;
 
-    let (accounts, configs, folders, settings, badges, sends, totals) = snapshot;
+    let (accounts, configs, folders, settings, network, badges, sends, totals) = snapshot;
     let in_scope = |account_id: i64| scope == 0 || account_id == scope;
 
     let accounts: Vec<_> = accounts
@@ -127,7 +129,7 @@ pub fn bootstrap(app: &Arc<App>, handle: &EngineHandle, params: &Value) -> RpcRe
         .flat_map(|counts| counts.folders.iter().copied())
         .collect();
 
-    let items: Vec<_> = accounts
+    let mut items: Vec<_> = accounts
         .iter()
         .map(|account| {
             let config = configs.iter().find(|config| config.id == account.id);
@@ -138,6 +140,8 @@ pub fn bootstrap(app: &Arc<App>, handle: &EngineHandle, params: &Value) -> RpcRe
             converted
         })
         .collect();
+    // W9-K2：「本地邮件」账户兜底可见，与 account/list 用同一助手。
+    app.rt.block_on(super::append_local_account(&mut items, core));
 
     let mailboxes: Vec<_> = folders
         .iter()
@@ -180,7 +184,7 @@ pub fn bootstrap(app: &Arc<App>, handle: &EngineHandle, params: &Value) -> RpcRe
         "platform": std::env::consts::OS,
         "accounts": items,
         "mailboxes": mailboxes,
-        "settings": super::settings::view(&app.data_dir, &settings),
+        "settings": super::settings::view(&app.data_dir, &settings, &network),
         "counts": {
             "inboxUnread": inbox_unread,
             "starred": starred,
@@ -312,7 +316,8 @@ mod tests {
         };
         let mapped = convert::settings(&source);
         assert_eq!(mapped.theme, "system");
-        assert_eq!(mapped.locale, "zh-CN");
+        // "system"（跟随系统）现在映射为 v1 哨兵 "host"（跟随 DBX 宿主）。
+        assert_eq!(mapped.locale, "host");
     }
 
     #[test]

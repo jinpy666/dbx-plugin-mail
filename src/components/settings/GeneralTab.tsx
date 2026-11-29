@@ -1,5 +1,6 @@
 /**
- * 设置 → 通用：外观、语言、密度、工作区、Profile 与阅读行为开关。
+ * 设置 → 通用：语言、密度、工作区、Profile 与阅读行为开关。
+ * （UX-8：主题三态开关移至「外观」tab 顶部，见 AppearanceSection。）
  */
 import { Plus, Trash2 } from 'lucide-react'
 import { t } from '../../lib/i18n'
@@ -28,33 +29,17 @@ export function GeneralTab() {
     <>
       <div className="setting-row">
         <div className="setting-main">
-          <div className="setting-name">{t(locale, 'settings.theme')}</div>
-        </div>
-        <div className="setting-control">
-          <div className="seg">
-            {(['system', 'light', 'dark'] as const).map((value) => (
-              <button
-                key={value}
-                className={`seg-btn ${settings.theme === value ? 'active' : ''}`}
-                onClick={() => void save({ theme: value })}
-              >
-                {t(locale, `settings.theme.${value}`)}
-              </button>
-            ))}
-          </div>
-        </div>
-      </div>
-
-      <div className="setting-row">
-        <div className="setting-main">
           <div className="setting-name">{t(locale, 'settings.language')}</div>
+          <div className="setting-desc">{t(locale, 'settings.languageFollowHint')}</div>
         </div>
         <div className="setting-control">
           <select
             className="select"
+            data-test="settings-locale"
             value={settings.locale}
             onChange={(event) => void save({ locale: event.target.value as Settings['locale'] })}
           >
+            <option value="host">{t(locale, 'settings.languageFollow')}</option>
             {LOCALES.map((item) => (
               <option key={item.key} value={item.key}>
                 {item.label}

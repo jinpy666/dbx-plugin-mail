@@ -244,7 +244,7 @@ pub fn connect(app: &Arc<App>, handle: &EngineHandle, params: &Value) -> RpcResu
             let added = app
                 .rt
                 .block_on(core.add_account_password(account_args(&spec)))
-                .map_err(|error| core_error("连接失败", error))?;
+                .map_err(|error| super::add_error("连接失败", error))?;
             (added.id, true)
         }
     };

@@ -1,10 +1,11 @@
 import { useEffect, useState } from 'react'
 import { Loader2 } from 'lucide-react'
 import { Toaster } from 'sonner'
-import { bridge, awaitHostReady, hostAppearance, watchHostAppearance, onHostInit } from './lib/bridge'
+import { bridge, awaitHostReady, hostAppearance, watchHostAppearance, onHostInit, applyHostContext } from './lib/bridge'
+import { subscribeHostEnvironment } from '../../shared/frontend/hostThemeRuntime'
 import { t } from './lib/i18n'
 import { useMail } from './stores/mail'
-import { setWorkbenchTitle } from './lib/workbench'
+import { setWorkbenchTitle, onWorkbenchClose } from './lib/workbench'
 import { useUI } from './stores/ui'
 import { useTabs } from './stores/tabs'
 import { openForward, openNewMessage, openReply } from './stores/composer'
@@ -34,6 +35,11 @@ export default function App() {
     void (async () => {
       await awaitHostReady()
       if (cancelled) return
+      // 宿主就绪后再读一次 theme.tokens：default 预设主色跟随宿主强调色（W7）
+      useUI.getState().applyHostAccentTokens()
+      // F1：bridge 注入时 locale 是硬编码 'en'，真实语言随 init 消息（晚于 iframe
+      // 加载）才到达——awaitHostReady 返回后重读一次；env 事件只覆盖后续变化。
+      useUI.getState().applyHostLocale()
       await useMail.getState().init()
       // init 里已读过一次 context；若宿主 init 尚未到达，onInit 回调兜底
       await useMail.getState().applyConnectionScope()
@@ -47,20 +53,76 @@ export default function App() {
 
   // 外观：跟随宿主 / 系统 / 手动
   useEffect(() => {
-    const apply = () => {
-      const appearance = resolveAppearance(mail.settings.theme)
-      document.documentElement.dataset.theme = appearance
-      useUI.getState().setAppearance(appearance)
-    }
-    apply()
-    const stopHost = watchHostAppearance(apply)
+    const stopHost = watchHostAppearance(applyAppearanceFromState)
     const media = window.matchMedia('(prefers-color-scheme: dark)')
-    media.addEventListener('change', apply)
+    media.addEventListener('change', applyAppearanceFromState)
     return () => {
       stopHost()
-      media.removeEventListener('change', apply)
+      media.removeEventListener('change', applyAppearanceFromState)
     }
+  }, [])
+
+  // 手动主题切换 / 初次挂载：立即按当前设置应用一次（env 路径之外的常规入口）
+  useEffect(() => {
+    applyAppearanceFromState()
   }, [mail.settings.theme])
+
+  // W7 宿主环境订阅：env 事件（locale/theme）混在后端事件流里推送。
+  // 语言仅「跟随 DBX」模式生效；theme 推送刷新宿主强调色跟随与系统外观跟随
+  // （幂等；html[data-dbx-theme] MutationObserver 保留，兜底不推 env 的老宿主）。
+  // HARM-1：context 推送（reopen/连接作用域切换）→ applyHostContext 存最新
+  // connectionId 并刷新 mail store 的连接作用域，与 ssh/files 兄弟插件一致。
+  useEffect(() => {
+    const host = bridge()
+    if (!host) return
+    // bridge 的 onEvent 收 unknown；公共运行时收结构化 env 形状——包一层适配。
+    // context 通道：真桥是 onContext/onContextChange（ssh 同款），缺了回退 onInit。
+    const hostWithContext = host as {
+      onContext?: (listener: (context: unknown) => void) => () => void
+      onContextChange?: (listener: (context: unknown) => void) => () => void
+      onInit?: (listener: () => void) => () => void
+    }
+    const api = {
+      onEvent: host.onEvent
+        ? (listener: (event: { type?: unknown; locale?: unknown; theme?: unknown }) => void) =>
+            host.onEvent!((event) => listener(event as { type?: unknown; locale?: unknown; theme?: unknown }))
+        : undefined,
+      onContext: (listener: (context: Record<string, unknown>) => void) => {
+        const push = (context: unknown) => {
+          applyHostContext(context)
+          listener(context && typeof context === 'object' ? (context as Record<string, unknown>) : {})
+        }
+        if (typeof hostWithContext.onContext === 'function') return hostWithContext.onContext(push)
+        if (typeof hostWithContext.onContextChange === 'function') return hostWithContext.onContextChange(push)
+        // 老桥：init 消息即 context 到达（bridge.onInit 已解包，不重复传参）
+        if (typeof hostWithContext.onInit === 'function') {
+          return hostWithContext.onInit(() => {
+            applyHostContext(null)
+            const context = bridge()?.context
+            listener(context && typeof context === 'object' ? (context as Record<string, unknown>) : {})
+          })
+        }
+        return () => {}
+      },
+    }
+    const off = subscribeHostEnvironment<{ appearance?: unknown }, { appearance?: unknown; tokens?: Record<string, string> }>(
+      api,
+      {
+        onLocale: (raw) => useUI.getState().applyHostLocale(raw),
+        onContext: () => {
+          // HARM-1：宿主 reopen / 连接作用域切换后重新绑定邮箱账户
+          void useMail.getState().applyConnectionScope()
+        },
+        onTheme: () => {
+          useUI.getState().applyHostAccentTokens()
+          applyAppearanceFromState()
+        },
+      },
+    )
+    return () => {
+      off()
+    }
+  }, [])
 
   useEffect(() => {
     document.documentElement.dataset.density = mail.settings.density
@@ -111,7 +173,12 @@ export default function App() {
         void useMail.getState().sync()
       }
     }, Math.max(1, mail.settings.syncInterval) * 60_000)
-    return () => window.clearInterval(interval)
+    // W7：工作台关闭即停表（宿主 optional 能力，方法缺失时 no-op）
+    const stopClose = onWorkbenchClose(() => window.clearInterval(interval))
+    return () => {
+      window.clearInterval(interval)
+      stopClose()
+    }
   }, [booted, mail.accounts.length, mail.settings.syncInterval])
 
   useEffect(() => {
@@ -362,4 +429,11 @@ function resolveAppearance(theme: string): 'light' | 'dark' {
   if (theme === 'light' || theme === 'dark') return theme
   if (bridge()) return hostAppearance()
   return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'
+}
+
+/** 按最新 state 应用外观到 root（env 推送 / MutationObserver / 主题设置共用；幂等） */
+function applyAppearanceFromState(): void {
+  const appearance = resolveAppearance(useMail.getState().settings.theme)
+  document.documentElement.dataset.theme = appearance
+  useUI.getState().setAppearance(appearance)
 }

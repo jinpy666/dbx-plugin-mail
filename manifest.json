@@ -2,8 +2,8 @@
   "$schema": "https://raw.githubusercontent.com/t8y2/dbx/plugin-sdk-v1/plugins/manifest.schema.json",
   "manifest_version": 1,
   "id": "io.dbx.mail",
-  "name": "邮箱",
-  "version": "0.1.11",
+  "name": "Mail",
+  "version": "0.1.12",
   "publisher": "jinpy",
   "description": "One local-first mail workbench for DBX: IMAP/SMTP, Microsoft 365 (Graph), JMAP, POP3 and local mail; a split inbox with bulk actions and importance badges; snooze, reminders and scheduled send with undo; rules and server-side Sieve; identities, signatures and OpenPGP; calendar and contacts with invitations and sync; AI summary and translate behind a privacy gate; a files view; and 20 permission-gated MCP tools for AI automation. Mail copies stay on your machine — offline reading and sending included.",
   "icon": "assets/plugin.svg",
@@ -16,7 +16,16 @@
     "host.events",
     "host.storage",
     "host.workbench",
-    "host.clipboard:read"
+    "host.clipboard:read",
+    "host.filesystem",
+    "host.openUrl:https://login.microsoftonline.com",
+    "host.openUrl:https://accounts.google.com",
+    "host.openUrl:https://appleid.apple.com",
+    "host.openUrl:https://app.fastmail.com",
+    "host.openUrl:https://service.mail.qq.com",
+    "host.openUrl:https://open.mail.qq.com",
+    "host.openUrl:https://mail.163.com",
+    "host.openUrl:https://mail.qq.com"
   ],
   "entrypoints": {
     "backend": {
@@ -449,6 +458,91 @@
         "io.dbx.mail.connection": {
           "label": "Mail account",
           "description": "Create IMAP/SMTP or Microsoft 365 (Graph) mail accounts from the DBX connection manager; Graph supports in-plugin browser sign-in or app-only access (client credentials with client secret and mailbox user ID)."
+        }
+      }
+    },
+    "zh-TW": {
+      "name": "信箱",
+      "description": "本地優先的多帳戶信箱：IMAP/SMTP、Microsoft 365（Graph）、JMAP、POP3 與本地郵件一站式收發；分欄收件匣（重點/其他）、重要度徽章、批次標記與移動；稍後/提醒/定時傳送與一鍵復原；規則與伺服器端 Sieve；身分、簽章與 OpenPGP；行事曆與聯絡人同步、邀請卡直答；AI 摘要/翻譯（隱私預設關閉）；20 個 MCP 工具逐工具授權。郵件副本全部保存在本機，離線可讀可寫。",
+      "contributions": {
+        "io.dbx.mail.workbench": {
+          "label": "信箱",
+          "description": "本地優先的多帳戶信箱：會話列表、閱讀器、富文本撰寫與離線寄件匣。"
+        },
+        "io.dbx.mail.mcp": {
+          "description": "面向 AI 的郵件工具：在已儲存帳戶上列出、閱讀、標記、移動與傳送郵件。"
+        },
+        "io.dbx.mail.connection": {
+          "label": "郵件帳戶",
+          "description": "在 DBX 連線管理員中建立 IMAP/SMTP 或 Microsoft 365（Graph）郵件帳戶；Graph 支援外掛內瀏覽器授權，或純後台存取（client_credentials + Client Secret + 使用者 ID）。"
+        }
+      }
+    },
+    "es": {
+      "name": "Correo",
+      "description": "Buzón multiusuario con datos locales en primer lugar: IMAP/SMTP, Microsoft 365 (Graph), JMAP, POP3 y correo local en un solo lugar; bandeja dividida (importante/otros), insignias de importancia, marcado y movimiento por lotes; posponer, recordatorios, envío programado y deshacer; reglas y Sieve del servidor; identidades, firmas y OpenPGP; calendario y contactos con sincronización e invitaciones; resumen y traducción con IA (privacidad por defecto); 20 herramientas MCP autorizadas una a una. Las copias del correo se guardan en tu equipo: lectura y envío sin conexión.",
+      "contributions": {
+        "io.dbx.mail.workbench": {
+          "label": "Correo",
+          "description": "Buzón multiusuario con datos locales en primer lugar: lista de conversaciones, lector, redacción enriquecida y bandeja de salida sin conexión."
+        },
+        "io.dbx.mail.mcp": {
+          "description": "Herramientas de correo para IA: listar, leer, marcar, mover y enviar mensajes en las cuentas del plugin."
+        },
+        "io.dbx.mail.connection": {
+          "label": "Cuenta de correo",
+          "description": "Crea cuentas de correo IMAP/SMTP o Microsoft 365 (Graph) desde el gestor de conexiones de DBX; Graph admite el inicio de sesión en el navegador dentro del plugin o el acceso solo de aplicación (client_credentials con client secret e ID de usuario del buzón)."
+        }
+      }
+    },
+    "it": {
+      "name": "Posta",
+      "description": "Casella multi-account local-first: IMAP/SMTP, Microsoft 365 (Graph), JMAP, POP3 e posta locale in un unico posto; posta in arrivo divisa (importante/altro), badge di importanza, contrassegni e spostamenti in blocco; rimandi, promemoria, invio programmato e annullamento; regole e Sieve lato server; identità, firme e OpenPGP; calendario e contatti con sincronizzazione e inviti; riepilogo e traduzione IA (privacy predefinita); 20 strumenti MCP autorizzati singolarmente. Le copie della posta restano sul tuo computer: lettura e invio offline.",
+      "contributions": {
+        "io.dbx.mail.workbench": {
+          "label": "Posta",
+          "description": "Casella multi-account local-first: elenco conversazioni, lettore, composizione avanzata e casella d'uscita offline."
+        },
+        "io.dbx.mail.mcp": {
+          "description": "Strumenti di posta per l'IA: elenca, leggi, contrassegna, sposta e invia messaggi sugli account del plugin."
+        },
+        "io.dbx.mail.connection": {
+          "label": "Account di posta",
+          "description": "Crea account di posta IMAP/SMTP o Microsoft 365 (Graph) dal gestore connessioni di DBX; Graph supporta l'accesso via browser nel plugin o l'accesso solo app (client_credentials con client secret e ID utente della casella)."
+        }
+      }
+    },
+    "ja": {
+      "name": "メール",
+      "description": "ローカルファーストのマルチアカウントメール：IMAP/SMTP、Microsoft 365（Graph）、JMAP、POP3、ローカルメールを一括管理。分割受信トレイ（重要/その他）、重要度バッジ、一括操作；スヌーズ・リマインダー・予約送信と取り消し；ルールとサーバー側 Sieve；識別情報・署名・OpenPGP；カレンダーと連絡先の同期、招待カードへの返信；AI 要約/翻訳（既定でオフ）；MCP ツール 20 本を個別許可。メールのコピーはすべて手元の PC に保存され、オフラインでも読み書きできます。",
+      "contributions": {
+        "io.dbx.mail.workbench": {
+          "label": "メール",
+          "description": "ローカルファーストのマルチアカウントメール：スレッド一覧、リーダー、リッチテキスト作成、オフライン送信トレイ。"
+        },
+        "io.dbx.mail.mcp": {
+          "description": "AI 向けメールツール：保存済みアカウントのメール一覧・閲覧・フラグ・移動・送信。"
+        },
+        "io.dbx.mail.connection": {
+          "label": "メールアカウント",
+          "description": "DBX 接続マネージャーで IMAP/SMTP または Microsoft 365（Graph）のメールアカウントを作成。Graph はプラグイン内ブラウザー認証、またはアプリ専用アクセス（client_credentials + クライアントシークレット + メールボックスのユーザー ID）に対応。"
+        }
+      }
+    },
+    "pt-BR": {
+      "name": "E-mail",
+      "description": "Caixa de correio com várias contas e dados locais em primeiro lugar: IMAP/SMTP, Microsoft 365 (Graph), JMAP, POP3 e e-mail local em um só lugar; caixa de entrada dividida (importante/outros), selos de importância, marcação e movimentação em lote; adiar, lembretes, envio agendado e desfazer; regras e Sieve do servidor; identidades, assinaturas e OpenPGP; calendário e contatos com sincronização e convites; resumo e tradução com IA (privacidade por padrão); 20 ferramentas MCP autorizadas uma a uma. As cópias dos e-mails ficam no seu computador: leitura e envio offline.",
+      "contributions": {
+        "io.dbx.mail.workbench": {
+          "label": "E-mail",
+          "description": "Caixa com várias contas e dados locais em primeiro lugar: lista de conversas, leitor, redação rica e caixa de saída offline."
+        },
+        "io.dbx.mail.mcp": {
+          "description": "Ferramentas de e-mail para IA: listar, ler, marcar, mover e enviar mensagens nas contas do plugin."
+        },
+        "io.dbx.mail.connection": {
+          "label": "Conta de e-mail",
+          "description": "Crie contas de e-mail IMAP/SMTP ou Microsoft 365 (Graph) no gerenciador de conexões do DBX; o Graph permite login no navegador dentro do plugin ou acesso somente pelo app (client_credentials com client secret e ID do usuário da caixa de correio)."
         }
       }
     }

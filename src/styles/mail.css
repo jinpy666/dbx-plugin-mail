@@ -546,6 +546,17 @@
   min-width: 0;
 }
 
+/* UX-5：统计不逐字竖排换行——窄视口由媒体查询折叠成紧凑形式 */
+.list-meta > span {
+  flex: none;
+  white-space: nowrap;
+}
+
+.list-meta > span:first-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .capsule {
   display: inline-flex;
   align-items: center;
@@ -1718,6 +1729,19 @@ html[data-theme="dark"] .mail-html {
   border-left: 1px solid rgba(255, 255, 255, 0.28);
 }
 
+/* UX-9：定时入口带文字标签——按钮放宽、文字与箭头横排 */
+.split .split-more {
+  width: auto;
+  min-width: 30px;
+  padding: 0 7px;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
 .split .split-more:hover {
   background: rgba(0, 0, 0, 0.12);
 }
@@ -1877,6 +1901,11 @@ html[data-theme="dark"] .mail-html {
   color: var(--accent);
   background: var(--accent-tint);
   border-bottom: 1px solid var(--hairline);
+  /* UX-5：窄视口不与下方内容互相挤压重叠 */
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  flex: none;
 }
 
 /* ---------------- 阅读区外壳与会话标签 ---------------- */
@@ -2300,6 +2329,20 @@ html[data-theme="dark"] .mail-html {
   }
   .reader-scroll {
     padding: 18px 18px 24px;
+  }
+  /* UX-5：320px 列表列里统计折叠为紧凑形式（未读数进 title tooltip），
+   * 按钮胶囊收紧间距，标题列保留最小可读宽度 */
+  .list-meta-unread {
+    display: none;
+  }
+  .list-head {
+    gap: 6px;
+  }
+  .capsule {
+    gap: 0;
+  }
+  .list-title-wrap {
+    min-width: 64px;
   }
 }
 

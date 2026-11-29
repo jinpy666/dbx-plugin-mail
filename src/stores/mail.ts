@@ -28,6 +28,7 @@ import { hostConnectionId } from '../lib/bridge'
 import { t } from '../lib/i18n'
 import { useUI, DEFAULT_PROFILE_ID } from './ui'
 import { useUndo } from './undo'
+import { useTabs, tabKey } from './tabs'
 
 export type ScopeKind =
   | 'all-inbox'
@@ -63,7 +64,8 @@ export interface Scope {
 
 const DEFAULT_SETTINGS: Settings = {
   theme: 'system',
-  locale: 'zh-CN',
+  // W7：全新安装默认「跟随 DBX」宿主语言；后端返回显式语言时以返回为准
+  locale: 'host',
   density: 'comfortable',
   remoteImages: false,
   markReadOnOpen: true,
@@ -189,7 +191,8 @@ interface MailState {
   scheduledCancel: (id: number, draftId?: number) => Promise<void>
   sync: (mailboxId?: number) => Promise<void>
   syncFolderIfNeeded: (mailboxId: number) => Promise<void>
-  saveSettings: (patch: Partial<Settings>) => Promise<void>
+  /** 保存设置；options.proxyPassword 不传=保留已存，''=清除，非空=改写 */
+  saveSettings: (patch: Partial<Settings>, options?: { proxyPassword?: string }) => Promise<void>
   addAccount: (payload: Record<string, unknown>) => Promise<Account>
   updateAccount: (payload: Record<string, unknown>) => Promise<void>
   removeAccount: (id: number) => Promise<void>
@@ -359,13 +362,14 @@ export const useMail = create<MailState>((set, get) => ({
   },
 
   applyConnectionScope: async () => {
-    // 幂等：宿主 init 晚于插件启动时（ready 超时路径）由 onInit 兜底再跑一次
+    // 幂等 + 可重绑（HARM-1）：宿主 init 晚于插件启动时由 onInit 兜底；
+    // context 推送（reopen/作用域切换）到达时按新 connectionId 重新绑定。
     const connectionId = hostConnectionId()
-    if (!connectionId || get().connectionAccountId) return
+    if (!connectionId) return
     try {
       const { account } = await api.accountByConnection(connectionId)
       const scoped = account?.id ?? 0
-      if (!scoped || get().connectionAccountId) return
+      if (!scoped || get().connectionAccountId === scoped) return
       const data: Bootstrap = await api.bootstrap(scoped)
       applyBootstrap(set, data)
       set({ connectionAccountId: scoped, scope: { kind: 'all-inbox', accountId: scoped } })
@@ -639,6 +643,9 @@ export const useMail = create<MailState>((set, get) => ({
   setMessageFlag: async (ids, patch) => {
     if (!ids.length) return
     await api.setFlags(ids, patch)
+    // UX-4：星标/已读同样是 core 撤销手势，会替换撤销栈——旧 pill 撤掉，
+    // 避免「pill 显示归档、撤销的却是标记」的矛盾态。
+    useUndo.getState().dismiss()
     set((state) => ({
       messages: state.messages.map((message) => (ids.includes(message.id) ? { ...message, ...patch } : message)),
       detail:
@@ -754,6 +761,7 @@ export const useMail = create<MailState>((set, get) => ({
     }
     if (threadIds) await laterApi.snoozeThreads(threadIds, wakeAt)
     else await laterApi.snoozeThreads(ids, wakeAt)
+    useUndo.getState().dismiss()
     afterLaterMutation(set, get, ids)
     toast.success(
       t(useUI.getState().locale, 'later.toast.snoozed', {
@@ -869,12 +877,12 @@ export const useMail = create<MailState>((set, get) => ({
     await get().sync(mailboxId)
   },
 
-  saveSettings: async (patch) => {
+  saveSettings: async (patch, options) => {
     const next = { ...get().settings, ...patch }
     set({ settings: next })
     if (patch.locale) useUI.getState().setLocale(patch.locale)
     try {
-      const result = await api.saveSettings(next)
+      const result = await api.saveSettings(next, options)
       set({ settings: result.settings })
     } catch (error) {
       set({ settings: get().settings })
@@ -947,6 +955,7 @@ function applyBootstrap(set: Setter, data: Bootstrap) {
     settings,
     counts: data.counts,
   })
+  // W7：'host' 哨兵 → ui store 落地为当前宿主语言并保持跟随；显式语言原样生效
   useUI.getState().setLocale(settings.locale)
 }
 
@@ -1087,8 +1096,17 @@ function afterMove(set: Setter, get: () => MailState, ids: number[]) {
     messages: state.messages.filter((message) => !ids.includes(message.id)),
     checked: [],
   })
+  // UX-4：新手势（move/archive/trash）会替换 core 的单槽撤销栈——先撤掉
+  // 旧 pill，保持「pill 存在 ⇒ 撤销可用」不变量（archive/trash 随后重新 record）。
+  useUndo.getState().dismiss()
   if (state.messages.every((message) => ids.includes(message.id))) {
     set({ thread: null, detail: null, activeId: null })
+    // UX-4：会话已归档/删除——顶部会话标签自动关闭（标签只是快捷方式，
+    // 不自动打开相邻标签；相邻标签保持为可点击的快捷入口）。
+    const tabs = useTabs.getState()
+    if (state.thread && tabs.tabs.some((tab) => tab.key === tabKey(state.thread!))) {
+      tabs.close(tabKey(state.thread!))
+    }
   }
   void refreshCounts(set)
 }

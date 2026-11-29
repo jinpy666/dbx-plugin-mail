@@ -115,20 +115,27 @@ pub fn find_by_mailbox(conn: &Connection, email: &str) -> Result<Option<Account>
     let email = email.trim();
     let key = mailbox_key(email);
     let mut statement = conn.prepare("SELECT id, email FROM accounts ORDER BY id")?;
+    // The address column is nullable: the local-mail account holds mail only
+    // on this device and has none. Read it as an Option and never match a
+    // lookup against a NULL, so an add keeps working with that row present
+    // (it scanned every account, so one NULL email used to break the whole
+    // lookup with an "Invalid column type" error).
     let accounts = statement
         .query_map([], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let id = accounts
         .iter()
+        .filter_map(|(id, stored)| stored.as_ref().map(|stored| (*id, stored)))
         .find(|(_, stored)| stored.eq_ignore_ascii_case(email))
         .or_else(|| {
             accounts
                 .iter()
+                .filter_map(|(id, stored)| stored.as_ref().map(|stored| (*id, stored)))
                 .find(|(_, stored)| mailbox_key(stored) == key)
         })
-        .map(|(id, _)| *id);
+        .map(|(id, _)| id);
     match id {
         Some(id) => get(conn, id),
         None => Ok(None),
@@ -875,6 +882,40 @@ mod tests {
             account.avatar_url.as_deref(),
             Some("https://lh3.googleusercontent.com/a/profile")
         );
+    }
+
+    /// The local-mail account (NULL email) must not break a mailbox lookup:
+    /// scanning all accounts used to error on its NULL address.
+    #[test]
+    fn find_by_mailbox_tolerates_the_local_account_row() {
+        let conn = crate::db::testutil::conn();
+        let local = crate::db::repo::local::ensure(&conn).unwrap();
+
+        assert!(find_by_mailbox(&conn, "ME@TEST.DEV").unwrap().is_none());
+
+        let added = NewAccount {
+            email: "PENDING@test.dev",
+            display_name: None,
+            avatar_url: None,
+            provider: Provider::Generic,
+            auth_kind: AuthKind::Password,
+            mail_protocol: MailProtocol::Imap,
+            username: "me",
+            jmap_url: "",
+            jmap_account_id: None,
+            incoming_host: "imap.test.dev",
+            incoming_port: 993,
+            smtp_host: "smtp.test.dev",
+            smtp_port: 465,
+        };
+        let id = insert(&conn, &added, &settings()).unwrap();
+        assert_eq!(
+            find_by_mailbox(&conn, "PENDING@test.dev").unwrap().unwrap().id,
+            id
+        );
+        // A lookup never matches the addressless row, however it is spelled.
+        assert!(find_by_mailbox(&conn, "").unwrap().is_none());
+        assert_ne!(local, id);
     }
 
     #[test]

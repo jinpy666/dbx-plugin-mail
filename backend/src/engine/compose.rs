@@ -204,10 +204,17 @@ pub(crate) fn scheduled_at(mode: &str, params: &Value, now: i64, undo_seconds: i
 }
 
 /// core 的发件状态 → v1 发件箱状态（`queued`/`sending`/`failed`/`sent`/
-/// `canceled`）。
+/// `canceled`，W9-K7 起透传 `paused`/`retrying`）。
+///
+/// 当前 vendored core 的 `scheduled_sends` 只回 `pending`/`inflight`/`failed`
+/// /`uncertain`（重试等待表现为带 `error` 的 pending）；这里仍把上游可能的
+/// `paused`/`retrying` 直接透传，避免它们被默认臂抹成 queued（前端有对应
+/// 标签，见 i18n `outbox.paused`/`outbox.retrying`）。
 pub(crate) fn status_for_state(state: &str) -> &'static str {
     match state {
         "inflight" => "sending",
+        "paused" => "paused",
+        "retrying" => "retrying",
         "failed" | "uncertain" => "failed",
         "done" => "sent",
         "canceled" | "cancelled" => "canceled",
@@ -792,6 +799,9 @@ mod tests {
         assert_eq!(status_for_state("uncertain"), "failed");
         assert_eq!(status_for_state("done"), "sent");
         assert_eq!(status_for_state("canceled"), "canceled");
+        // W9-K7：上游可能的等待/重试状态透传，不再抹成 queued。
+        assert_eq!(status_for_state("paused"), "paused");
+        assert_eq!(status_for_state("retrying"), "retrying");
     }
 
     #[test]

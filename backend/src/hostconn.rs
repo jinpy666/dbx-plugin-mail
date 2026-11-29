@@ -243,6 +243,13 @@ pub fn spec_from_lifecycle(params: &Value) -> Result<Spec, String> {
             last_error: String::new(),
             host_bound: true,
             host_connection_id: connection_id.clone(),
+            // 宿主连接账户不带 v2 引擎的连接设置回填（W8-B1），一律缺省。
+            protocol: None,
+            incoming_login: None,
+            smtp_login: None,
+            smtp_username: None,
+            trusted_certificate_pem: None,
+            receive_only: None,
         };
         return Ok(Spec {
             connection_id,
@@ -332,6 +339,13 @@ pub fn spec_from_lifecycle(params: &Value) -> Result<Spec, String> {
         last_error: String::new(),
         host_bound: true,
         host_connection_id: connection_id.clone(),
+        // 宿主连接账户不带 v2 引擎的连接设置回填（W8-B1），一律缺省。
+        protocol: None,
+        incoming_login: None,
+        smtp_login: None,
+        smtp_username: None,
+        trusted_certificate_pem: None,
+        receive_only: None,
     };
 
     Ok(Spec {
@@ -833,6 +847,12 @@ mod tests {
             last_error: String::new(),
             host_bound: true,
             host_connection_id: "conn-test".into(),
+            protocol: None,
+            incoming_login: None,
+            smtp_login: None,
+            smtp_username: None,
+            trusted_certificate_pem: None,
+            receive_only: None,
         };
         let error = runtime
             .block_on(sync::test_account(&account, "app-password"))

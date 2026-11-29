@@ -42,6 +42,8 @@ export function AppearanceSection() {
   const setMessageColors = useUI((state) => state.setMessageColors)
   const setSpellcheck = useUI((state) => state.setSpellcheck)
   const groupMailByDate = useMail((state) => state.settings.groupMailByDate)
+  // UX-8：主题三态开关跟着 settings 走（与原 GeneralTab 同一持久化路径）
+  const theme = useMail((state) => state.settings.theme)
   const save = useSaveSettings()
 
   const choosePreset = (preset: ThemePreset) => {
@@ -89,6 +91,26 @@ export function AppearanceSection() {
 
   return (
     <div className="appearance-section" data-role="appearance-panel">
+      {/* UX-8：主题（跟随系统/浅色/深色）从「通用」移到「外观」顶部 */}
+      <div className="setting-row" data-role="appearance-theme">
+        <div className="setting-main">
+          <div className="setting-name">{t(locale, 'settings.theme')}</div>
+        </div>
+        <div className="setting-control">
+          <div className="seg" data-test="appearance-theme-seg">
+            {(['system', 'light', 'dark'] as const).map((value) => (
+              <button
+                key={value}
+                className={`seg-btn ${theme === value ? 'active' : ''}`}
+                onClick={() => void save({ theme: value })}
+              >
+                {t(locale, `settings.theme.${value}`)}
+              </button>
+            ))}
+          </div>
+        </div>
+      </div>
+
       <div className="setting-row">
         <div className="setting-main">
           <div className="setting-name">{t(locale, 'appearance.themePreset')}</div>
