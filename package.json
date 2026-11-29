@@ -1,7 +1,7 @@
 {
   "name": "mail",
   "private": true,
-  "version": "0.1.13",
+  "version": "0.1.14",
   "type": "module",
   "description": "邮箱（io.dbx.mail）：本地优先的多账户邮件工作台，DBX 插件",
   "license": "AGPL-3.0-only",

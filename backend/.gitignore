@@ -1,0 +1,2 @@
+.cargo/config.toml
+# 开发者本地网络偏好：cargo 镜像源不入库（CI 走官方 crates.io）
