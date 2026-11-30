@@ -891,12 +891,24 @@ pub async fn deliver(app: Arc<App>, item: OutboxItem) -> Result<(), String> {
         graph::GraphClient::new(token, &account.user_id).send_mime(&raw).await?;
     } else {
         let password = app.load_password(account.id)?;
+        // W10：宿主连接的 SMTP 独立凭据优先（空值回落共享凭据）。
+        // 非宿主账户取不到会话凭据，行为与旧版完全一致。
+        let (session_smtp_user, session_smtp_pass) =
+            crate::hostconn::session_smtp_pair(&app, account.id).unwrap_or_default();
         let login = SmtpLogin {
             host: account.smtp_host.clone(),
             port: account.smtp_port,
             security: account.smtp_security.clone(),
-            username: account.username.clone(),
-            password: password.clone(),
+            username: if session_smtp_user.is_empty() {
+                account.username.clone()
+            } else {
+                session_smtp_user
+            },
+            password: if session_smtp_pass.is_empty() {
+                password.clone()
+            } else {
+                session_smtp_pass
+            },
         };
         let raw = smtp::send(&login, &outgoing).await?;
 
@@ -936,7 +948,15 @@ pub async fn deliver(app: Arc<App>, item: OutboxItem) -> Result<(), String> {
 
 /* ---------------- 账户检测 ---------------- */
 
-pub async fn test_account(account: &Account, password: &str) -> Result<Vec<String>, String> {
+/// 账户检测（不写库）：IMAP 登录 + LIST + INBOX STATUS + SMTP 探测。
+/// `smtp` 是宿主连接的 SMTP 独立凭据（W10）：`None` 时沿用账户共享凭据
+/// （登录用户名 + 账户密码）。`smtp_host` 为空的「仅收信」账户跳过发信
+/// 探测并在结果里注明（宿主 `connection/test` 的 message 契约）。
+pub async fn test_account(
+    account: &Account,
+    password: &str,
+    smtp: Option<(&str, &str)>,
+) -> Result<Vec<String>, String> {
     let mut lines = Vec::new();
     let login = Login {
         host: account.imap_host.clone(),
@@ -954,12 +974,21 @@ pub async fn test_account(account: &Account, password: &str) -> Result<Vec<Strin
     }
     client.logout().await;
 
+    // 仅收信账户（W10 起 SMTP 可选）：不做发信探测，结果里说清楚
+    if account.smtp_host.is_empty() {
+        lines.push("发信未测试（未配置 SMTP）".to_string());
+        return Ok(lines);
+    }
+    let (smtp_username, smtp_password) = match smtp {
+        Some((username, password)) => (username.to_string(), password.to_string()),
+        None => (account.username.clone(), password.to_string()),
+    };
     let smtp_login = SmtpLogin {
         host: account.smtp_host.clone(),
         port: account.smtp_port,
         security: account.smtp_security.clone(),
-        username: account.username.clone(),
-        password: password.to_string(),
+        username: smtp_username,
+        password: smtp_password,
     };
     smtp::test(&smtp_login).await?;
     lines.push(format!("SMTP 连接成功：{}:{}", account.smtp_host, account.smtp_port));

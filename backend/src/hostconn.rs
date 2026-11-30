@@ -2,15 +2,19 @@
 //!
 //! 宿主在连接管理器里创建的邮件连接走这里：`connection/test` 探测、
 //! `connection/connect` 幂等建会话并复用既有同步引擎、
-//! `connection/disconnect` 停会话但保留本地缓存。
+//! `connection/disconnect` 停会话但保留本地缓存、`connection/action`
+//! 处理宿主表单的自定义动作（W10：`prefill-preset` 预填）。
 //!
-//! 关键语义（详见 docs/IMPL_PLAN_CONNECTION_PROVIDER.zh-CN.md）：
+//! 关键语义（详见 docs/PROTOCOL_MAIL_V2.zh-CN.md 的 connection/*）：
 //! - Secret 只出现在生命周期请求的 `connection` 对象里，本模块把密码放进
 //!   **内存会话表**（`App::host_sessions`），绝不写入 SecretStore / SQLite；
-//!   `App::load_password` 会话优先，同步引擎因此零改动。
-//! - `runtime.host` / `runtime.port` 是宿主代理后的 IMAP 最终逻辑端点，
-//!   持久化为账户行的 `imap_host/imap_port`（同步引擎只读库）；
-//!   SMTP 由 sidecar 直接出网（宿主只代理单一端点）。
+//!   `App::load_password` 会话优先，同步引擎因此零改动。SMTP 独立凭据
+//!   （`smtp_username` config / `smtp_password` secret，W10）同样只进会话。
+//! - `runtime.host` / `runtime.port` 是宿主代理后的收信最终逻辑端点
+//!   （IMAP/POP3 共用同一对 binding host/port 字段），持久化为账户行的
+//!   `imap_host/imap_port`（同步引擎只读库）；SMTP 由 sidecar 直接出网
+//!   （宿主只代理单一端点）。JMAP 没有收信主机/端口，走 `jmap_url`
+//!   会话发现，无 SMTP 区。
 //! - Graph 双模式：`auth_mode=browser` 只建授权壳（浏览器授权仍在插件内向导
 //!   完成）；`auth_mode=app` 纯后台接入（client_credentials），client secret 走
 //!   binding:"secret" → 内存会话，连接后即可直接同步。
@@ -22,7 +26,7 @@ use serde_json::{json, Value};
 
 use crate::accounts;
 use crate::db;
-use crate::model::Account;
+use crate::model::{Account, ProviderPreset};
 use crate::sync;
 use crate::App;
 
@@ -30,20 +34,32 @@ use crate::App;
 pub struct HostSession {
     pub connection_id: String,
     pub account_id: i64,
-    /// 宿主 Secret Store 下发的密码（IMAP/SMTP 共用），不落盘
+    /// 宿主 Secret Store 下发的密码（收信与 SMTP 共用），不落盘
     pub password: String,
     /// 纯后台 Graph 账户的 client secret（binding:"secret" 下发），不落盘
     pub client_secret: String,
+    /// SMTP 独立用户名（binding:"config"，W10）：空 = 沿用账户登录用户名
+    pub smtp_username: String,
+    /// SMTP 独立密码（binding:"secret"，W10）：空 = 沿用账户密码，不落盘
+    pub smtp_password: String,
 }
 
 /// 从生命周期参数解析出的建会话所需信息
 #[derive(Debug)]
 pub struct Spec {
     pub connection_id: String,
+    /// 收信协议：imap / pop3 / jmap / graph（表单 kind 归一化后）
+    pub kind: String,
     pub account: Account,
     pub password: String,
     /// 纯后台 Graph 的 client secret（仅存内存会话）
     pub client_secret: String,
+    /// kind=jmap 的会话地址（external_config.jmap_url，https:// 开头）
+    pub jmap_url: String,
+    /// SMTP 独立用户名（空 = 沿用账户登录用户名）
+    pub smtp_username: String,
+    /// SMTP 独立密码（空 = 沿用账户密码）
+    pub smtp_password: String,
 }
 
 /* ---------------- 会话表（connect 幂等的核心，独立出来便于单测） ---------------- */
@@ -81,6 +97,19 @@ pub fn session_client_secret(app: &App, account_id: i64) -> Option<String> {
         .find(|session| session.account_id == account_id)
         .map(|session| session.client_secret.clone())
         .filter(|secret| !secret.is_empty())
+}
+
+/// 供 legacy 发送/测试路径取宿主会话的 SMTP 独立凭据（W10）：
+/// 返回会话里存的**原始** (smtp_username, smtp_password)，可能部分为空；
+/// 调用方按「空用户名回落登录用户名、空密码回落账户密码」合并。
+/// 非宿主账户 / 未填独立凭据返回 None，行为与旧版完全一致。
+pub fn session_smtp_pair(app: &App, account_id: i64) -> Option<(String, String)> {
+    let sessions = app.host_sessions.lock().unwrap_or_else(|e| e.into_inner());
+    sessions
+        .values()
+        .find(|session| session.account_id == account_id)
+        .map(|session| (session.smtp_username.clone(), session.smtp_password.clone()))
+        .filter(|(username, password)| !username.is_empty() || !password.is_empty())
 }
 
 /* ---------------- 生命周期参数解析（纯函数，可单测） ---------------- */
@@ -166,6 +195,9 @@ pub fn spec_from_lifecycle(params: &Value) -> Result<Spec, String> {
             value.to_lowercase()
         }
     };
+    if !matches!(kind.as_str(), "imap" | "pop3" | "jmap" | "graph") {
+        return Err(format!("kind 需要是 imap / pop3 / jmap / graph：{kind}"));
+    }
     if kind == "graph" {
         let client_id = config_text(connection, "client_id");
         if client_id.is_empty() {
@@ -253,15 +285,85 @@ pub fn spec_from_lifecycle(params: &Value) -> Result<Spec, String> {
         };
         return Ok(Spec {
             connection_id,
+            kind,
             account,
             password: String::new(),
             client_secret,
+            jmap_url: String::new(),
+            smtp_username: String::new(),
+            smtp_password: String::new(),
         });
     }
 
-    // IMAP 端点：runtime.*（宿主代理后的最终逻辑端点）优先，connection 兜底
+    // ---- kind=jmap：没有收信主机/端口，走 jmap_url 会话发现；发信由 JMAP ----
+    // ---- 自身的 EmailSubmission 完成，无 SMTP 区（与向导 createJmap 一致） ----
+    if kind == "jmap" {
+        let jmap_url = config_text(connection, "jmap_url");
+        if jmap_url.is_empty() {
+            return Err("请填写 JMAP 服务地址".into());
+        }
+        if !(jmap_url.starts_with("https://") || jmap_url.starts_with("http://")) {
+            return Err("JMAP 服务地址需以 http(s):// 开头".into());
+        }
+        let password = secret_text(connection, "password");
+        if password.is_empty() {
+            return Err("缺少密码".into());
+        }
+        let account = Account {
+            id: 0,
+            display_name: {
+                let value = text(connection, "name");
+                if value.is_empty() {
+                    email.split('@').next().unwrap_or("").to_string()
+                } else {
+                    value
+                }
+            },
+            email: email.clone(),
+            // JMAP 一律用邮箱地址登录（表单也不单独收集用户名）
+            username: email,
+            provider: "jmap".into(),
+            auth_type: "password".into(),
+            tenant_id: String::new(),
+            client_id: String::new(),
+            user_id: String::new(),
+            imap_host: String::new(),
+            imap_port: 0,
+            imap_security: "tls".into(),
+            smtp_host: String::new(),
+            smtp_port: 0,
+            smtp_security: "tls".into(),
+            signature: String::new(),
+            color: "#e8660c".into(),
+            sync_enabled: false,
+            sync_interval: 5,
+            last_sync_at: 0,
+            last_error: String::new(),
+            host_bound: true,
+            host_connection_id: connection_id.clone(),
+            protocol: Some("jmap".into()),
+            incoming_login: None,
+            smtp_login: None,
+            smtp_username: None,
+            trusted_certificate_pem: None,
+            receive_only: None,
+        };
+        return Ok(Spec {
+            connection_id,
+            kind,
+            account,
+            password,
+            client_secret: String::new(),
+            jmap_url,
+            smtp_username: String::new(),
+            smtp_password: String::new(),
+        });
+    }
+
+    // ---- kind=imap / pop3：收信端点共用 binding host/port 字段， ----
+    // ---- runtime.*（宿主代理后的最终逻辑端点）优先，connection 兜底 ----
     let runtime = obj(params, "runtime");
-    let imap_host = {
+    let incoming_host = {
         let value = text(runtime, "host");
         if value.is_empty() {
             text(connection, "host")
@@ -269,15 +371,26 @@ pub fn spec_from_lifecycle(params: &Value) -> Result<Spec, String> {
             value
         }
     };
-    if imap_host.is_empty() {
-        return Err("缺少 IMAP 服务器地址".into());
+    if incoming_host.is_empty() {
+        return Err(if kind == "pop3" {
+            "缺少 POP3 服务器地址".into()
+        } else {
+            "缺少 IMAP 服务器地址".into()
+        });
     }
-    let imap_port = {
-        let value = number(runtime, "port");
-        if value > 0 {
-            value
+    let incoming_port = {
+        let value = if number(runtime, "port") > 0 {
+            number(runtime, "port")
         } else {
             number(connection, "port")
+        };
+        // 缺省按协议取常规 TLS 端口（IMAP 993 / POP3 995）
+        if value > 0 {
+            value
+        } else if kind == "pop3" {
+            995
+        } else {
+            993
         }
         .clamp(1, 65535)
     } as u16;
@@ -292,10 +405,13 @@ pub fn spec_from_lifecycle(params: &Value) -> Result<Spec, String> {
         return Err("缺少密码".into());
     }
 
+    // SMTP 独立凭据（W10）：用户名走 config；密码是独立 secret，
+    // 不回落主密码——留空即「沿用账户密码」，与表单文案一致。
+    let smtp_username = config_text(connection, "smtp_username");
+    let smtp_password = text(obj(connection, "connection_secrets"), "smtp_password");
+
+    // SMTP 可选（W10）：留空 = 仅收信账户，不配置发信
     let smtp_host = config_text(connection, "smtp_host");
-    if smtp_host.is_empty() {
-        return Err("请填写 SMTP 服务器地址".into());
-    }
     let smtp_port = {
         let value = config_number(connection, "smtp_port");
         if value > 0 {
@@ -306,6 +422,11 @@ pub fn spec_from_lifecycle(params: &Value) -> Result<Spec, String> {
         .clamp(1, 65535)
     } as u16;
 
+    let (provider, protocol) = if kind == "pop3" {
+        ("pop3", Some("pop3".to_string()))
+    } else {
+        ("imap", None)
+    };
     let account = Account {
         id: 0,
         display_name: {
@@ -318,13 +439,13 @@ pub fn spec_from_lifecycle(params: &Value) -> Result<Spec, String> {
         },
         email,
         username,
-        provider: "imap".into(),
+        provider: provider.into(),
         auth_type: "password".into(),
         tenant_id: String::new(),
         client_id: String::new(),
         user_id: String::new(),
-        imap_host,
-        imap_port,
+        imap_host: incoming_host,
+        imap_port: incoming_port,
         imap_security: accounts::normalize_security(&config_text(connection, "security")),
         smtp_host,
         smtp_port,
@@ -339,8 +460,8 @@ pub fn spec_from_lifecycle(params: &Value) -> Result<Spec, String> {
         last_error: String::new(),
         host_bound: true,
         host_connection_id: connection_id.clone(),
-        // 宿主连接账户不带 v2 引擎的连接设置回填（W8-B1），一律缺省。
-        protocol: None,
+        // v1 账户行的协议回填：pop3 落 protocol，imap 保持缺省（与向导一致）
+        protocol,
         incoming_login: None,
         smtp_login: None,
         smtp_username: None,
@@ -350,13 +471,36 @@ pub fn spec_from_lifecycle(params: &Value) -> Result<Spec, String> {
 
     Ok(Spec {
         connection_id,
+        kind,
         account,
         password,
         client_secret: String::new(),
+        jmap_url: String::new(),
+        smtp_username,
+        smtp_password,
     })
 }
 
-/* ---------------- 三个生命周期方法 ---------------- */
+/* ---------------- 三个生命周期方法 + 表单动作 ---------------- */
+
+/// SMTP 独立凭据的合并语义（W10）：用户名空回落登录用户名，密码空回落
+/// 账户密码；两者都空 → None（完全共享，行为与旧版一致）。
+fn smtp_credentials(spec: &Spec) -> Option<(String, String)> {
+    if spec.smtp_username.is_empty() && spec.smtp_password.is_empty() {
+        return None;
+    }
+    let username = if spec.smtp_username.is_empty() {
+        spec.account.username.clone()
+    } else {
+        spec.smtp_username.clone()
+    };
+    let password = if spec.smtp_password.is_empty() {
+        spec.password.clone()
+    } else {
+        spec.smtp_password.clone()
+    };
+    Some((username, password))
+}
 
 /// `connection/test`：复用 `sync::test_account`（IMAP 登录 + LIST + INBOX
 /// STATUS + SMTP 探测）。按契约以 `{success, message}` 表达结果，
@@ -387,10 +531,32 @@ pub fn test(app: Arc<App>, params: &Value) -> Value {
         // 浏览器授权壳：授权与首拉都在插件内完成
         return json!({
             "success": true,
-            "message": "Graph 账户无需连接测试；请在插件内完成 Microsoft 授权",
+            "message": "Graph 账户无需连接测试；请打开邮件工作台完成 Microsoft 授权，之后即可收发",
         });
     }
-    match app.rt.block_on(sync::test_account(&spec.account, &spec.password)) {
+    // POP3 / JMAP：没有可复用的 IMAP 探测通道（legacy 无 POP3/JMAP 客户端；
+    // 默认引擎在建号/连接时完成凭据校验），诚实告知而不是拿 IMAP 探测误导
+    if spec.kind == "pop3" {
+        return json!({
+            "success": true,
+            "message": "POP3 账户：服务器与凭据将在「连接」时验证（需默认引擎）",
+        });
+    }
+    if spec.kind == "jmap" {
+        return json!({
+            "success": true,
+            "message": "JMAP 账户：会话地址与凭据将在「连接」时验证（需默认引擎）",
+        });
+    }
+    // 独立凭据先落地成具名局部量，再借成 &str（防临时值悬垂）
+    let smtp_owned = smtp_credentials(&spec);
+    let smtp = smtp_owned
+        .as_ref()
+        .map(|(username, password)| (username.as_str(), password.as_str()));
+    match app
+        .rt
+        .block_on(sync::test_account(&spec.account, &spec.password, smtp))
+    {
         Ok(lines) => json!({ "success": true, "message": lines.join("；") }),
         Err(error) => json!({ "success": false, "message": format!("连接失败：{error}") }),
     }
@@ -400,6 +566,15 @@ pub fn test(app: Arc<App>, params: &Value) -> Value {
 /// 复用文件夹发现与同步引擎；密码只进内存会话表。
 pub fn connect(app: Arc<App>, params: &Value) -> Result<Value, String> {
     let spec = spec_from_lifecycle(params)?;
+
+    // legacy 引擎只有 IMAP/Graph 同步栈；POP3/JMAP 在 legacy 模式明确降级
+    // （默认 flectar 引擎在 engine::hostconn 里全支持，建号即校验）。
+    if spec.kind == "pop3" || spec.kind == "jmap" {
+        let kind_label = if spec.kind == "pop3" { "POP3" } else { "JMAP" };
+        return Err(format!(
+            "{kind_label} 账户需要默认（flectar）引擎；当前运行在 legacy 引擎，请改用 IMAP 或切换引擎"
+        ));
+    }
 
     // 幂等：同 connection.id 已有活跃会话且账户行还在 → 直接成功返回
     if let Some(account_id) = {
@@ -424,6 +599,8 @@ pub fn connect(app: Arc<App>, params: &Value) -> Result<Value, String> {
                             account_id,
                             password: spec.password.clone(),
                             client_secret: spec.client_secret.clone(),
+                            smtp_username: spec.smtp_username.clone(),
+                            smtp_password: spec.smtp_password.clone(),
                         },
                     );
                 }
@@ -451,6 +628,8 @@ pub fn connect(app: Arc<App>, params: &Value) -> Result<Value, String> {
                 account_id,
                 password: spec.password.clone(),
                 client_secret: spec.client_secret.clone(),
+                smtp_username: spec.smtp_username.clone(),
+                smtp_password: spec.smtp_password.clone(),
             },
         );
     }
@@ -594,6 +773,139 @@ pub fn disconnect(app: Arc<App>, params: &Value) -> Result<Value, String> {
             .map_err(|error| format!("保存账户失败：{error}"))?;
     }
     Ok(json!({ "success": true }))
+}
+
+/* ---------------- connection/action（W10：prefill-preset 预填） ---------------- */
+
+/// 按 kind 从预设取收信字段 `(host, port, security)`；预设不含该协议时 None。
+/// jmap 走 jmap_url（没有主机/端口），不在此列。
+fn preset_incoming(preset: &ProviderPreset, kind: &str) -> Option<(String, u16, String)> {
+    match kind {
+        "pop3" => (!preset.pop3_host.is_empty())
+            .then(|| (preset.pop3_host.clone(), preset.pop3_port, preset.pop3_security.clone())),
+        _ => (!preset.imap_host.is_empty())
+            .then(|| (preset.imap_host.clone(), preset.imap_port, preset.imap_security.clone())),
+    }
+}
+
+/// `connection/action`：宿主连接表单的自定义动作（引擎无关，纯本地数据）。
+/// 当前只有一个 `prefill-preset`：按 provider（显式 key，manifest 的
+/// provider select）或邮箱域名（provider=custom 时 `preset_for`）找到
+/// 服务商预设，回填 `{host, port, security, smtp_*, username, jmap_url}`。
+/// 点按即覆盖——按钮本身就是明确的填入意图，label/文案已说明会覆盖原值。
+/// 响应形状对齐宿主 `plugin_connection_action_result`：
+/// `{success, message?, fieldValues?}`，fieldValues 键必须是已声明字段且
+/// 值通过字段类型校验（port 绑定字段必须 1-65535）。
+pub fn action(params: &Value) -> Result<Value, String> {
+    let action_id = text(obj(params, "action"), "id");
+    if action_id != "prefill-preset" {
+        return Err(format!("未知连接操作：{action_id}（当前仅支持 prefill-preset）"));
+    }
+    let connection = obj(params, "connection");
+    let email = config_text(connection, "email");
+    let provider_key = {
+        let value = config_text(connection, "provider");
+        if value.is_empty() {
+            "custom".to_string()
+        } else {
+            value
+        }
+    };
+    let kind = {
+        let value = config_text(connection, "kind");
+        if value.is_empty() {
+            "imap".to_string()
+        } else {
+            value.to_lowercase()
+        }
+    };
+
+    // 预设来源：显式 provider key 优先；custom/空时按邮箱域名猜
+    let preset = if provider_key == "custom" {
+        if !email.contains('@') {
+            return Ok(json!({
+                "success": true,
+                "message": "请先填写邮箱地址（或从服务商列表选择），再点「按服务商填入服务器」",
+                "fieldValues": {},
+            }));
+        }
+        accounts::preset_for(&email)
+    } else {
+        accounts::presets()
+            .into_iter()
+            .find(|preset| preset.key == provider_key)
+            // 未知 key（宿主已按 options 校验，这里只是防御）：回落域名匹配
+            .or_else(|| accounts::preset_for(&email))
+    };
+    let Some(preset) = preset else {
+        let domain = email.rsplit('@').next().unwrap_or("该邮箱");
+        return Ok(json!({
+            "success": true,
+            "message": format!("未识别 {domain} 的服务商预设；请手动填写服务器地址"),
+            "fieldValues": {},
+        }));
+    };
+
+    // Graph 预设没有服务器字段：切到 graph 类型，让表单展开 Graph 区
+    if preset.provider == "graph" {
+        return Ok(json!({
+            "success": true,
+            "message": format!(
+                "已按「{}」切换为 Graph 账户；请填写 Azure 应用的 Client ID 后连接",
+                preset.label
+            ),
+            "fieldValues": { "kind": "graph" },
+        }));
+    }
+
+    let mut field_values = serde_json::Map::new();
+    if !email.is_empty() {
+        // 登录用户名通常就是邮箱地址；预填后用户可改
+        field_values.insert("username".into(), json!(email));
+    }
+    if kind == "jmap" {
+        if preset.jmap_url.is_empty() {
+            return Ok(json!({
+                "success": true,
+                "message": format!("「{}」没有 JMAP 端点预设；Fastmail 等服务商才提供 JMAP", preset.label),
+                "fieldValues": {},
+            }));
+        }
+        field_values.insert("jmap_url".into(), json!(preset.jmap_url));
+        return Ok(json!({
+            "success": true,
+            "message": format!("已按「{}」填入服务器（已覆盖原值）", preset.label),
+            "fieldValues": Value::Object(field_values),
+        }));
+    }
+    let protocol_label = if kind == "pop3" { "POP3" } else { "IMAP" };
+    let Some((host, port, security)) = preset_incoming(&preset, &kind) else {
+        return Ok(json!({
+            "success": true,
+            "message": format!("「{}」没有 {protocol_label} 服务器预设；请改用 IMAP 或手动填写", preset.label),
+            "fieldValues": {},
+        }));
+    };
+    field_values.insert("host".into(), json!(host));
+    field_values.insert("port".into(), json!(port));
+    if !security.is_empty() {
+        field_values.insert("security".into(), json!(security));
+    }
+    // SMTP：预设无发信服务器时清空（仅收信）；port 绑定限制不适用
+    // （smtp_port 是 config number，0 即清空）
+    field_values.insert("smtp_host".into(), json!(preset.smtp_host));
+    field_values.insert(
+        "smtp_port".into(),
+        json!(if preset.smtp_host.is_empty() { 0 } else { preset.smtp_port }),
+    );
+    if !preset.smtp_security.is_empty() {
+        field_values.insert("smtp_security".into(), json!(preset.smtp_security));
+    }
+    Ok(json!({
+        "success": true,
+        "message": format!("已按「{}」填入服务器（已覆盖原值）", preset.label),
+        "fieldValues": Value::Object(field_values),
+    }))
 }
 
 /* ---------------- 单测 ---------------- */
@@ -807,8 +1119,12 @@ mod tests {
             json!({ "connection": { "id": "x", "host": "h", "port": 1, "username": "u", "external_config": { "email": "a@b.c", "smtp_host": "s" } } }),
             // 缺邮箱（用户名也不是邮箱形态）
             json!({ "connection": { "id": "x", "host": "h", "port": 1, "username": "alice", "password": "p", "external_config": { "smtp_host": "s" } } }),
-            // 缺 SMTP 服务器
-            json!({ "connection": { "id": "x", "host": "h", "port": 1, "username": "u", "password": "p", "external_config": { "email": "a@b.c" } } }),
+            // kind 越界（表单 select 不会发出，防御性拒绝）
+            json!({ "connection": { "id": "x", "host": "h", "port": 1, "username": "u", "password": "p", "external_config": { "kind": "exchange", "email": "a@b.c" } } }),
+            // jmap 缺会话地址
+            json!({ "connection": { "id": "x", "username": "u", "password": "p", "external_config": { "kind": "jmap", "email": "a@b.c" } } }),
+            // jmap 会话地址非 http(s)
+            json!({ "connection": { "id": "x", "username": "u", "password": "p", "external_config": { "kind": "jmap", "email": "a@b.c", "jmap_url": "jmap.example.com/.well-known/jmap" } } }),
         ];
         for params in cases {
             let error = spec_from_lifecycle(&params).expect_err("应拒绝不完整参数");
@@ -855,7 +1171,7 @@ mod tests {
             receive_only: None,
         };
         let error = runtime
-            .block_on(sync::test_account(&account, "app-password"))
+            .block_on(sync::test_account(&account, "app-password", None))
             .expect_err("不可达端口应失败");
         assert!(!error.contains("app-password"));
     }
@@ -868,6 +1184,8 @@ mod tests {
             account_id,
             password: password.to_string(),
             client_secret: String::new(),
+            smtp_username: String::new(),
+            smtp_password: String::new(),
         };
         // 首次 connect：新会话
         assert!(!upsert_session(&mut sessions, make("conn-1", 7, "pw-1")));
@@ -888,5 +1206,190 @@ mod tests {
         assert!(remove_session(&mut sessions, "conn-1").is_some());
         assert!(remove_session(&mut sessions, "conn-1").is_none());
         assert!(remove_session(&mut sessions, "unknown").is_none());
+    }
+
+    /* ---------- W10：kind 扩容 / SMTP 可选与独立凭据 / 预填动作 ---------- */
+
+    #[test]
+    fn pop3_kind_maps_endpoint_and_protocol() {
+        let mut params = lifecycle("conn-pop3", Value::Null);
+        params["connection"]["external_config"]["kind"] = json!("pop3");
+        let spec = spec_from_lifecycle(&params).expect("解析");
+        // runtime 代理端点优先；provider/protocol 落 POP3 语义
+        assert_eq!(spec.kind, "pop3");
+        assert_eq!(spec.account.provider, "pop3");
+        assert_eq!(spec.account.protocol.as_deref(), Some("pop3"));
+        assert_eq!(spec.account.imap_host, "127.0.0.1");
+        assert_eq!(spec.account.imap_port, 44915);
+        assert_eq!(spec.account.imap_security, "tls");
+        assert_eq!(spec.account.smtp_host, "smtp.example.com");
+        assert_eq!(spec.account.smtp_port, 1465);
+
+        // 端点缺省：POP3 默认 995
+        let bare = json!({
+            "connection": {
+                "id": "conn-pop3-bare",
+                "host": "pop.example.com",
+                "username": "bob@example.com",
+                "external_config": { "kind": "pop3", "email": "bob@example.com", "security": "starttls" },
+                "connection_secrets": { "password": "pw" }
+            },
+            "runtime": {}
+        });
+        let spec = spec_from_lifecycle(&bare).expect("解析");
+        assert_eq!(spec.account.imap_host, "pop.example.com");
+        assert_eq!(spec.account.imap_port, 995);
+    }
+
+    #[test]
+    fn jmap_kind_builds_session_url_account() {
+        let params = json!({
+            "connection": {
+                "id": "conn-jmap",
+                "name": "Fastmail",
+                "external_config": {
+                    "kind": "jmap",
+                    "email": "user@fastmail.com",
+                    "jmap_url": "https://api.fastmail.com/jmap"
+                },
+                "connection_secrets": { "password": "app-password" }
+            },
+            "runtime": { "host": "", "port": 0 }
+        });
+        let spec = spec_from_lifecycle(&params).expect("解析");
+        assert_eq!(spec.kind, "jmap");
+        assert_eq!(spec.jmap_url, "https://api.fastmail.com/jmap");
+        assert_eq!(spec.account.provider, "jmap");
+        assert_eq!(spec.account.protocol.as_deref(), Some("jmap"));
+        // JMAP 用邮箱地址登录；没有收信主机/端口，也没有 SMTP 区
+        assert_eq!(spec.account.username, "user@fastmail.com");
+        assert!(spec.account.imap_host.is_empty());
+        assert_eq!(spec.account.imap_port, 0);
+        assert!(spec.account.smtp_host.is_empty());
+        assert_eq!(spec.smtp_username, "");
+        assert_eq!(spec.smtp_password, "");
+    }
+
+    #[test]
+    fn smtp_is_optional_and_supports_independent_credentials() {
+        // 仅收信：smtp_host 留空不再拒绝（W10 起为可选）；端口值保留
+        // （host 为空即不启用发信）
+        let mut params = lifecycle("conn-readonly", Value::Null);
+        params["connection"]["external_config"]["smtp_host"] = json!("");
+        let spec = spec_from_lifecycle(&params).expect("解析");
+        assert_eq!(spec.account.smtp_host, "");
+        assert_eq!(spec.account.smtp_port, 1465);
+        assert_eq!(spec.smtp_username, "");
+        assert_eq!(spec.smtp_password, "");
+
+        // SMTP 独立凭据：username 走 config；密码是独立 secret，不回落主密码
+        let mut params = lifecycle("conn-smtp-own", Value::Null);
+        params["connection"]["external_config"]["smtp_username"] = json!("relay-user");
+        params["connection"]["connection_secrets"]["smtp_password"] = json!("relay-pass");
+        let spec = spec_from_lifecycle(&params).expect("解析");
+        assert_eq!(spec.smtp_username, "relay-user");
+        assert_eq!(spec.smtp_password, "relay-pass");
+        assert_eq!(spec.password, "app-password");
+
+        // 合并语义：只有独立用户名 → 密码回落账户密码；都空 → None
+        let mut only_user = lifecycle("conn-merge", Value::Null);
+        only_user["connection"]["external_config"]["smtp_username"] = json!("relay-user");
+        let spec = spec_from_lifecycle(&only_user).expect("解析");
+        assert_eq!(
+            smtp_credentials(&spec),
+            Some(("relay-user".to_string(), "app-password".to_string()))
+        );
+        let plain = spec_from_lifecycle(&lifecycle("conn-plain", Value::Null)).expect("解析");
+        assert_eq!(smtp_credentials(&plain), None);
+    }
+
+    #[test]
+    fn prefill_matches_domain_and_explicit_provider() {
+        // custom + QQ 邮箱域名 → QQ 预设（收信 IMAP + SMTP 一并回填）
+        let params = json!({
+            "action": { "id": "prefill-preset" },
+            "connection": {
+                "id": "conn-a",
+                "external_config": { "kind": "imap", "email": "user@qq.com", "provider": "custom" },
+                "connection_secrets": {}
+            },
+            "runtime": { "host": "", "port": 0 }
+        });
+        let result = action(&params).expect("action");
+        assert_eq!(result["success"], json!(true));
+        assert!(result["message"].as_str().unwrap_or("").contains("QQ"));
+        let values = &result["fieldValues"];
+        assert_eq!(values["host"], json!("imap.qq.com"));
+        assert_eq!(values["port"], json!(993));
+        assert_eq!(values["security"], json!("tls"));
+        assert_eq!(values["smtp_host"], json!("smtp.qq.com"));
+        assert_eq!(values["smtp_port"], json!(465));
+        assert_eq!(values["smtp_security"], json!("tls"));
+        assert_eq!(values["username"], json!("user@qq.com"));
+
+        // 显式 provider=fastmail + kind=jmap → jmap_url（Fastmail 走 JMAP）
+        let params = json!({
+            "action": { "id": "prefill-preset" },
+            "connection": {
+                "id": "conn-b",
+                "external_config": { "kind": "jmap", "email": "user@fastmail.com", "provider": "fastmail" },
+                "connection_secrets": {}
+            },
+            "runtime": { "host": "", "port": 0 }
+        });
+        let result = action(&params).expect("action");
+        assert_eq!(result["fieldValues"]["jmap_url"], json!("https://api.fastmail.com/jmap"));
+        assert_eq!(result["fieldValues"]["username"], json!("user@fastmail.com"));
+
+        // kind=pop3 + QQ：POP3 预设也有服务器，按协议取 pop3 字段
+        let params = json!({
+            "action": { "id": "prefill-preset" },
+            "connection": {
+                "id": "conn-c",
+                "external_config": { "kind": "pop3", "email": "user@qq.com", "provider": "qq" },
+                "connection_secrets": {}
+            },
+            "runtime": { "host": "", "port": 0 }
+        });
+        let result = action(&params).expect("action");
+        assert_eq!(result["fieldValues"]["host"], json!("pop.qq.com"));
+        assert_eq!(result["fieldValues"]["port"], json!(995));
+    }
+
+    #[test]
+    fn prefill_switches_to_graph_and_reports_unknown() {
+        // provider=msgraph：Graph 预设没有服务器字段 → 切 kind=graph
+        let params = json!({
+            "action": { "id": "prefill-preset" },
+            "connection": {
+                "id": "conn-d",
+                "external_config": { "kind": "imap", "provider": "msgraph" },
+                "connection_secrets": {}
+            },
+            "runtime": { "host": "", "port": 0 }
+        });
+        let result = action(&params).expect("action");
+        assert_eq!(result["fieldValues"]["kind"], json!("graph"));
+        assert!(result["message"].as_str().unwrap_or("").contains("Client ID"));
+
+        // 未知动作 id：报错（宿主已按 manifest actions 校验，这里防御）
+        let mut bad = params.clone();
+        bad["action"]["id"] = json!("nope");
+        assert!(action(&bad).is_err());
+
+        // custom + 无法识别的域名：不报错，message 引导手动填写
+        let params = json!({
+            "action": { "id": "prefill-preset" },
+            "connection": {
+                "id": "conn-e",
+                "external_config": { "kind": "imap", "email": "user@not-a-known-provider.test", "provider": "custom" },
+                "connection_secrets": {}
+            },
+            "runtime": { "host": "", "port": 0 }
+        });
+        let result = action(&params).expect("action");
+        assert_eq!(result["success"], json!(true));
+        assert_eq!(result["fieldValues"], json!({}));
+        assert!(result["message"].as_str().unwrap_or("").contains("手动填写"));
     }
 }

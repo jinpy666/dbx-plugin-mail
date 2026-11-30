@@ -308,7 +308,7 @@ pub fn add(app: Arc<App>, params: &Value) -> Result<Value, String> {
 
     if account.provider != "graph" && params.get("verify").and_then(Value::as_bool).unwrap_or(true) {
         app.rt
-            .block_on(sync::test_account(&account, &credential))
+            .block_on(sync::test_account(&account, &credential, None))
             .map_err(|error| format!("连接检测失败：{error}"))?;
     }
     // 浏览器授权的 Graph 账户：验证即授权本身（refresh_token 已到手），无需额外探测；
@@ -489,7 +489,7 @@ pub fn test(app: Arc<App>, params: &Value) -> Result<Value, String> {
     }
     let lines = app
         .rt
-        .block_on(sync::test_account(&account, &password))
+        .block_on(sync::test_account(&account, &password, None))
         .map_err(|error| format!("连接失败：{error}"))?;
     Ok(json!({ "ok": true, "lines": lines }))
 }

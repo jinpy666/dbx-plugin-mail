@@ -114,7 +114,7 @@
 | `account/oauthCancel` | `account/oauthCancel` | `cancel_oauth` | |
 | — | `account/oauthSubmitRedirect` | `broker.submit_redirect` | **新增**：远程/容器场景把回调 URL 交回侧车 |
 | `account/byConnection` | `account/byConnection` | — | 保留（hostconn 1:1） |
-| `connection/*` | `connection/*` | — | 保留（宿主连接管理器） |
+| `connection/*` | `connection/*` | — | 保留（宿主连接管理器）；**W10 起**新增 `connection/action`（`prefill-preset` 预填，§3.9），`connect` 支持 `kind=imap/pop3/jmap` 并重应用端点变更 |
 | — | `account/autodiscover` | — | **W4-D 新增**：Thunderbird autoconfig 自动发现（引擎无关的纯网络探测） |
 | — | `account/localMail` | `repo::local::ensure` | **W4-D 新增**：本地邮件账户创建/回读 |
 | — | `account/createPop3` | `add_account_password` | **W4-D 新增**：POP3 建号（`account/add` 只承诺 IMAP/Graph，不扩容）；**W6** 起同样接受连接设置透传（见 §3.8） |
@@ -303,6 +303,27 @@ core 会 `SELECT INBOX`）服务器掐断连接时返回可读中文：「服务
   `trustedCertificatePem`、`receiveOnly`（bool）。缺省/无配置时字段不出现
   （legacy 引擎与宿主连接账户保持旧形状），前端服务器设置页以此显示当前值。
 
+### 3.9 W10 DBX 连接表单（connection-provider）
+
+manifest `io.dbx.mail.connection` 的表单契约（字段 key 全部向后兼容）：
+
+- `kind` 扩为 `imap` / `pop3` / `jmap` / `graph`。imap/pop3 共用
+  `host`（binding:host）/`port`（binding:port）/`security` 字段（端口缺省
+  993/995，runtime.* 代理端点优先）；jmap 显示 `jmap_url`
+  （https:// 开头必填，Fastmail 用 `https://api.fastmail.com/jmap`）、
+  以邮箱地址登录、无 SMTP 区；graph 维持 Azure 区（`client_id` /
+  `tenant_id` / `auth_mode` / `client_secret` / `user_id`）。
+- `provider` select（19 家预设 + `custom`，默认 `custom`）本身不驱动字段，
+  是 `connection/action` `prefill-preset` 的输入。
+- SMTP 独立凭据：`smtp_username`（config）与 `smtp_password`（secret），
+  空值=沿用共享凭据；`smtp_host` 改为**可选**（留空=仅收信账户）。
+- 表单动作 `prefill-preset`（`when:"create"`，`requires_valid_form:false`）：
+  详见 §3 的 `connection/action` 行。七语字段/动作本地化齐全
+  （`scripts/manifest-lint.mjs` 做宿主校验规则的等价本地 lint）。
+- 生命周期行为：`connection/test` 见「仍走 legacy」小节；`connection/connect`
+  见 §3 表格行；legacy 引擎对 pop3/jmap 的 connect 明确降级为可读错误
+  （POP3/JMAP 账户需要默认引擎），spec 解析层两种引擎共用并由单测覆盖。
+
 ---
 
 ## 4. 错误模型
@@ -371,8 +392,9 @@ core 会 `SELECT INBOX`）服务器掐断连接时返回可读中文：「服务
 | `account/remove` | core `remove_account` + 清理 `engine:<id>:*` 固定槽位 + 宿主连接绑定；不存在返回 -32000 |
 | `account/discover` | 触发一次 core 账户同步（发现文件夹），最多等 30s，超时不报错 |
 | `account/byConnection` | `engine/host-links.json` 的 connectionId → core 账户，返回带 `hostBound`/`hostConnectionId` 的 v1 `Account` |
-| `connection/connect` | 幂等建号：按邮箱复用 core 账户（刷新凭据/显示名）或 `add_account_password`；等待文件夹出现并后台首拉 |
+| `connection/connect` | 幂等建号：按邮箱复用 core 账户（刷新凭据/显示名；W10 起端点/加密/用户名/jmap_url/SMTP 任一与 core 现值不同时走 `add_account_password` 同邮箱编辑重应用）或 `add_account_password`；等待文件夹出现并后台首拉。W10 起 `kind=imap/pop3/jmap`（端口缺省 993/995；jmap 必填 `jmap_url`、无 SMTP 区、以邮箱地址登录）；Graph 一律 `-32004`，文案改为引导打开插件工作台完成授权后重试 |
 | `connection/disconnect` | 移除内存会话、解除绑定，账户切到 `CheckInterval::Manual` 并关 push；账户与缓存保留 |
+| `connection/action` | W10 新增：宿主连接表单的自定义动作，引擎无关纯数据。当前 `prefill-preset`：读 `connection` 里的表单值（`external_config.email/kind/provider`），显式 provider 按 key 匹配、`custom` 按邮箱域名匹配 `accounts::presets()`，返回 `{success, message, fieldValues:{host,port,security,smtp_host,smtp_port,smtp_security,username,jmap_url?}}`（点按即覆盖，label/文案已说明；Graph 预设无服务器字段，返回 `kind:"graph"` 引导切换）。`fieldValues` 键必须是 manifest 已声明字段且值过字段类型校验（binding:port 需 1-65535，null=清除）。未知动作 id 报 -32000。legacy 引擎上 POP3/JMAP 的 connect/test 明确降级（`-32000`/引导文案），spec 解析层单测覆盖 |
 | `settings/get\|set` | core 全局设置 + 插件侧 `pageSize` + W6 `networkProxy`/`networkProxyPasswordSaved`（独立代理 API，顶层 `proxyPassword` 控密码，§3.8）；`locale` 值域 = 7 语种 \| `"host"`（W7：跟随 DBX 宿主界面语言，core 侧表达为 `language:"system"`，双向映射）；与 bootstrap 共用 `settings::view`，legacy 独有键按默认值降级 |
 | `mailbox/list` | core 文件夹（role `spam` 映射为 v1 的 `junk`）；默认只列可见文件夹，`includeHidden:true` 时返回全部并带 `hidden`/`synced` |
 | `mailbox/sync` / `sync/now` | 文件夹级 `check_folder` 或账户级 `sync_accounts`；30s 超时后转后台并写 `report.errors` |
@@ -483,7 +505,11 @@ W4-E 新增工具（均默认引擎专属，legacy 返回 `-32004`）：
 - `contacts/*`（联系人域不在本次范围）、`account/test`（IMAP 探测，两种模式共用）。
 - `mail/import` / `mail/export` 在 flectar 模式返回 `-32004`（直接写 legacy 表会产生
   看不见的数据；迁移走 `tools/migrate`）。
-- `connection/test` 是引擎无关的 IMAP/SMTP 探测，两种模式共用。
+- `connection/test` 是引擎无关的 IMAP/SMTP 探测，两种模式共用。W10 起
+  `smtp_host` 留空的仅收信账户跳过发信探测，并在 message 注明
+  「发信未测试（未配置 SMTP）」；SMTP 独立凭据（`smtp_username` config /
+  `smtp_password` secret）非空时用独立凭据探测发信。POP3/JMAP 没有
+  IMAP 探测通道，返回引导文案（凭据校验在 `connection/connect` 建号时完成）。
 - `connection/connect` 的 Graph 分支在 flectar 模式返回 `-32004`：宿主连接生命周期
   里没有浏览器交互；Graph 账户在插件向导里用 `account/oauthBegin` 完成授权。
 
@@ -511,6 +537,8 @@ W4-E 新增工具（均默认引擎专属，legacy 返回 `-32004`）：
 | 账户 `signature` 写入 | 写 core 签名表固定 id + 默认签名 | 多签名管理未接 |
 | `SecretStore` 槽位清理 | 只清固定槽位；`caldav_password:<id>` 交由 core 处理 | 邮件域无影响 |
 | 宿主连接凭据 | 只驻 core `CredentialStore` 的**内存覆盖层**（来源是 DBX 连接存储）；新建宿主账户会删除 add 时落下的持久化副本 | 断开即丢凭据；重启后由 `connection/connect` 重新注入。向导账户的持久化凭据不受影响 |
+| 宿主连接 SMTP 独立凭据（W10） | `smtp_username`（binding:config）/`smtp_password`（binding:secret）同「内存覆盖层」语义（core `Slot::SmtpPassword` / legacy 会话表）；空值=沿用共享凭据，且表单无法区分「未填」与「清除」——空值一律不动已存值，清除走插件内服务器设置 | 独立发信凭据不落盘；断开后回落共享凭据 |
+| 宿主连接端点重应用（W10） | 复用分支检测端点/加密/用户名/jmap_url/SMTP/协议漂移，有漂移走 `add_account_password` 同邮箱编辑；宿主来源账户（`host-links` 命中）编辑后删除重落的持久化密码副本维持「凭据只在内存」，向导复用账户保留持久化副本（编辑已把它更新为宿主当前值，断开仍可用） | 宿主在表单改服务器/端口后重连即生效，不再需要删号重建 |
 | 宿主连接断开 | 置 `CheckInterval::Manual` + `push=false`，丢弃内存凭据，账户/缓存保留 | 重连即恢复自动检查 |
 | 旧库迁移失败 | 留在 `engine/migration.failed`，不阻断启动；修复旧库后重启会重试 | 纯后台/机密客户端 Graph 账户需重新授权 |
 | 宿主 Graph 连接 | `connection/connect` 返回 `-32004`（生命周期无浏览器交互） | Graph 账户在插件向导里完成授权 |

@@ -141,10 +141,30 @@ fn security(value: &str) -> ConnectionSecurity {
     ConnectionSecurity::parse(value).unwrap_or(ConnectionSecurity::Tls)
 }
 
+/// spec.kind → core 协议与 JMAP 会话地址（W10：pop3/jmap 落各自语义）。
+fn protocol_of(spec: &crate::hostconn::Spec) -> (MailProtocol, String) {
+    match spec.kind.as_str() {
+        "pop3" => (MailProtocol::Pop3, String::new()),
+        "jmap" => (MailProtocol::Jmap, spec.jmap_url.clone()),
+        _ => (MailProtocol::Imap, String::new()),
+    }
+}
+
 /// 宿主连接参数 → core 建号参数。`spec` 已经把 runtime 端点、security 与
-/// SMTP 配置归一化，这里只做类型映射。
+/// SMTP 配置归一化，这里只做类型映射。W10 起 kind=pop3/jmap 分别建
+/// POP3/JMAP 账户（JMAP 无收信主机/端口，走 jmap_url 会话发现，与向导
+/// createJmap 同款）；SMTP 独立凭据透传（smtp_username 走连接设置，
+/// smtp_password 走 add 的独立密码位，空 = 沿用账户密码）。
 fn account_args(spec: &crate::hostconn::Spec) -> AddPasswordAccountArgs {
     let account = &spec.account;
+    let (mail_protocol, jmap_url) = protocol_of(spec);
+    let mut connection = MailConnectionSettings::new(
+        security(&account.imap_security),
+        security(&account.smtp_security),
+    );
+    // SMTP 独立用户名：空 = 沿用账户用户名（core 语义 None）
+    connection.smtp_username =
+        (!spec.smtp_username.is_empty()).then(|| spec.smtp_username.clone());
     AddPasswordAccountArgs {
         email: account.email.clone(),
         display_name: {
@@ -153,8 +173,8 @@ fn account_args(spec: &crate::hostconn::Spec) -> AddPasswordAccountArgs {
         },
         username: account.username.clone(),
         password: spec.password.clone(),
-        mail_protocol: MailProtocol::Imap,
-        jmap_url: String::new(),
+        mail_protocol,
+        jmap_url,
         incoming_host: account.imap_host.clone(),
         incoming_port: account.imap_port,
         smtp_host: account.smtp_host.clone(),
@@ -163,12 +183,38 @@ fn account_args(spec: &crate::hostconn::Spec) -> AddPasswordAccountArgs {
         } else {
             account.smtp_port
         },
-        smtp_password: None,
-        connection: MailConnectionSettings::new(
-            security(&account.imap_security),
-            security(&account.smtp_security),
-        ),
+        // SMTP 独立密码：Some=设置（随后进内存覆盖层）；None=保留/沿用账户密码
+        smtp_password: (!spec.smtp_password.is_empty()).then(|| spec.smtp_password.clone()),
+        connection,
     }
+}
+
+/// 宿主连接的端点变更判定（W10）：spec 与 core 现值在协议 / jmap_url /
+/// 收发端点 / 加密方式 / 用户名 / SMTP 独立用户名任一不同 → 需要走
+/// `add_account_password` 的同邮箱编辑。只对密码账户有意义（Graph 在
+/// connect 入口已拒；向导 OAuth 账户不会被宿主连接复用成密码编辑对象）。
+fn endpoint_changed(
+    spec: &crate::hostconn::Spec,
+    config: &flectar_mail_core::models::AccountConfig,
+) -> bool {
+    let account = &spec.account;
+    let (protocol, jmap_url) = protocol_of(spec);
+    let smtp_port = if account.smtp_host.is_empty() {
+        0
+    } else {
+        account.smtp_port
+    };
+    let smtp_username = (!spec.smtp_username.is_empty()).then(|| spec.smtp_username.clone());
+    config.mail_protocol != protocol
+        || config.jmap_url != jmap_url
+        || config.incoming_host != account.imap_host
+        || config.incoming_port != account.imap_port
+        || config.settings.connection.incoming_security != security(&account.imap_security)
+        || config.username != account.username
+        || config.smtp_host != account.smtp_host
+        || config.smtp_port != smtp_port
+        || config.settings.connection.smtp_security != security(&account.smtp_security)
+        || config.settings.connection.smtp_username != smtp_username
 }
 
 /// 同邮箱的 core 账户（忽略大小写；本地账户邮箱为空，不参与匹配）。
@@ -214,7 +260,7 @@ pub fn connect(app: &Arc<App>, handle: &EngineHandle, params: &Value) -> RpcResu
     if spec.account.provider == "graph" {
         return Err(RpcError::new(
             -32004,
-            "unsupported：Graph 账户需要浏览器授权，请在插件内「添加账户」完成 Microsoft 登录",
+            "unsupported：Graph 账户需要浏览器授权，请打开邮件工作台完成 Microsoft 登录后重试连接",
         ));
     }
 
@@ -238,7 +284,29 @@ pub fn connect(app: &Arc<App>, handle: &EngineHandle, params: &Value) -> RpcResu
                 .rt
                 .block_on(core.set_account_check_interval(account_id, CheckInterval::App));
             let _ = app.rt.block_on(core.set_account_push(account_id, true));
-            (account_id, false)
+            // W10：宿主编辑表单后会对同一连接重发 connect。端点 / 加密方式 /
+            // 用户名 / jmap_url 任一与 core 现值不同时，走与新建同款的
+            // `add_account_password`（同邮箱 = 编辑：保留 id 与账户代理，
+            // 重新连接校验——`server_edit` 同款语义）；完全一致时维持轻刷。
+            let configs = app
+                .rt
+                .block_on(core.list_account_configs())
+                .map_err(|error| core_error("读取账户失败", error))?;
+            let endpoint_changed = configs
+                .iter()
+                .find(|config| config.id == account_id)
+                .is_some_and(|config| endpoint_changed(&spec, config));
+            if endpoint_changed {
+                app.rt
+                    .block_on(core.add_account_password(account_args(&spec)))
+                    .map_err(|error| super::add_error("连接失败", error))?;
+            }
+            // 编辑路径会把密码重新落进持久化保管。宿主来源的账户要保持
+            // 「凭据只在内存」不变式：编辑后删除持久化副本（同新建）。
+            // 复用向导账户时不动持久化凭据（编辑已把它更新为宿主当前值，
+            // 断开后回落这份，账户不至于失联）。
+            let host_linked = linked_account(app, &spec.connection_id) == Some(account_id);
+            (account_id, endpoint_changed && host_linked)
         }
         None => {
             let added = app
@@ -256,6 +324,17 @@ pub fn connect(app: &Arc<App>, handle: &EngineHandle, params: &Value) -> RpcResu
         &spec.password,
         created,
     );
+    // SMTP 独立密码（W10）：非空进内存覆盖层（forget 语义同主密码——宿主
+    // 来源的账户编辑/新建后删除持久化副本）；空则不动已存值——宿主表单
+    // 无法区分「没填」与「清除」，清除请在插件内服务器设置操作。
+    if !spec.smtp_password.is_empty() {
+        handle.credentials().adopt_host(
+            account_id,
+            Slot::SmtpPassword,
+            &spec.smtp_password,
+            created,
+        );
+    }
 
     // 内存会话仍保留：legacy 兼容查询（`App::load_password`）与
     // disconnect 的幂等语义都依赖它。
@@ -271,6 +350,9 @@ pub fn connect(app: &Arc<App>, handle: &EngineHandle, params: &Value) -> RpcResu
                 account_id,
                 password: spec.password.clone(),
                 client_secret: String::new(),
+                // W10：SMTP 独立凭据同会话语义（legacy 兼容查询用）
+                smtp_username: spec.smtp_username.clone(),
+                smtp_password: spec.smtp_password.clone(),
             },
         );
     }
@@ -421,6 +503,126 @@ mod tests {
         assert_eq!(args.smtp_port, 1465);
         assert_eq!(args.connection.incoming_security, ConnectionSecurity::None);
         assert_eq!(args.connection.smtp_security, ConnectionSecurity::None);
+    }
+
+    #[test]
+    fn account_args_map_pop3_jmap_and_smtp_credentials() {
+        // POP3：协议落 POP3，端点/security 沿 spec（端口默认在 spec 层完成）
+        let mut value = lifecycle("conn-pop3");
+        value["connection"]["external_config"]["kind"] = json!("pop3");
+        let spec = crate::hostconn::spec_from_lifecycle(&value).unwrap();
+        let args = account_args(&spec);
+        assert_eq!(args.mail_protocol, MailProtocol::Pop3);
+        assert_eq!(args.jmap_url, "");
+        assert_eq!(args.incoming_host, "127.0.0.1");
+        assert_eq!(args.incoming_port, 44915);
+        assert_eq!(args.smtp_host, "smtp.example.com");
+        assert_eq!(args.smtp_port, 1465);
+        assert_eq!(args.smtp_password, None);
+        assert_eq!(args.connection.smtp_username, None);
+
+        // JMAP：协议落 JMAP + jmap_url 透传；无收发主机（与向导 createJmap 同款）
+        let params = json!({
+            "connection": {
+                "id": "conn-jmap",
+                "external_config": {
+                    "kind": "jmap",
+                    "email": "user@fastmail.com",
+                    "jmap_url": "https://api.fastmail.com/jmap"
+                },
+                "connection_secrets": { "password": "app-password" }
+            },
+            "runtime": { "host": "", "port": 0 }
+        });
+        let spec = crate::hostconn::spec_from_lifecycle(&params).unwrap();
+        let args = account_args(&spec);
+        assert_eq!(args.mail_protocol, MailProtocol::Jmap);
+        assert_eq!(args.jmap_url, "https://api.fastmail.com/jmap");
+        assert_eq!(args.incoming_host, "");
+        assert_eq!(args.incoming_port, 0);
+        assert_eq!(args.smtp_host, "");
+        assert_eq!(args.smtp_port, 0);
+
+        // SMTP 独立凭据：用户名进连接设置、密码进 add 的独立位
+        let mut value = lifecycle("conn-smtp-own");
+        value["connection"]["external_config"]["smtp_username"] = json!("relay-user");
+        value["connection"]["connection_secrets"]["smtp_password"] = json!("relay-pass");
+        let spec = crate::hostconn::spec_from_lifecycle(&value).unwrap();
+        let args = account_args(&spec);
+        assert_eq!(args.connection.smtp_username.as_deref(), Some("relay-user"));
+        assert_eq!(args.smtp_password.as_deref(), Some("relay-pass"));
+    }
+
+    #[test]
+    fn endpoint_changed_detects_drift_only_when_relevant() {
+        use flectar_mail_core::models::{AccountConfig, AccountSettings, AuthKind, Provider};
+        // lifecycle("conn-1")：runtime 127.0.0.1:44915，security=starttls，
+        // SMTP smtp.example.com:1465/none，smtp_username 空
+        let spec = crate::hostconn::spec_from_lifecycle(&lifecycle("conn-1")).unwrap();
+        let config_of = |mutator: &dyn Fn(&mut AccountConfig)| {
+            let settings: AccountSettings =
+                serde_json::from_value(json!({
+                    "connection": {
+                        "incomingSecurity": "starttls",
+                        "smtpSecurity": "none",
+                        "incomingLogin": "automatic",
+                        "smtpLogin": "automatic"
+                    }
+                }))
+                .expect("默认账户设置应可反序列化");
+            let mut config = AccountConfig {
+                id: 1,
+                email: "alice@example.com".into(),
+                display_name: None,
+                name: None,
+                avatar_url: None,
+                provider: Provider::Generic,
+                auth_kind: AuthKind::Password,
+                mail_protocol: MailProtocol::Imap,
+                username: "alice@example.com".into(),
+                jmap_url: String::new(),
+                jmap_account_id: None,
+                incoming_host: "127.0.0.1".into(),
+                incoming_port: 44915,
+                smtp_host: "smtp.example.com".into(),
+                smtp_port: 1465,
+                settings,
+            };
+            mutator(&mut config);
+            config
+        };
+
+        // 与 spec 完全一致：不需要编辑（轻刷即可）
+        let same = config_of(&|_| {});
+        assert!(!endpoint_changed(&spec, &same));
+
+        // 收信端口漂移
+        let port_drift = config_of(&|config| config.incoming_port = 9993);
+        assert!(endpoint_changed(&spec, &port_drift));
+
+        // 用户名漂移
+        let user_drift = config_of(&|config| config.username = "relay@".into());
+        assert!(endpoint_changed(&spec, &user_drift));
+
+        // SMTP 区清空（仅收信）也是变更
+        let smtp_cleared = config_of(&|config| {
+            config.smtp_host = String::new();
+            config.smtp_port = 0;
+        });
+        assert!(endpoint_changed(&spec, &smtp_cleared));
+
+        // SMTP 独立用户名出现
+        let mut relay = config_of(&|_| {});
+        relay.settings.connection.smtp_username = Some("relay-user".into());
+        assert!(endpoint_changed(&spec, &relay));
+
+        // 协议漂移（core 是 IMAP，spec 落 JMAP）
+        let mut value = lifecycle("conn-jmap");
+        value["connection"]["external_config"]["kind"] = json!("jmap");
+        value["connection"]["external_config"]["jmap_url"] =
+            json!("https://api.fastmail.com/jmap");
+        let jmap_spec = crate::hostconn::spec_from_lifecycle(&value).unwrap();
+        assert!(endpoint_changed(&jmap_spec, &same));
     }
 
     #[test]

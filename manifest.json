@@ -152,7 +152,7 @@
       "label": "Mail account",
       "icon": "assets/plugin.svg",
       "database_type": "mail",
-      "description": "Mail account managed from the DBX connection manager: IMAP/SMTP servers, or Microsoft 365 / Outlook.com (Graph) with browser sign-in inside the plugin, or app-only access (client credentials).",
+      "description": "Connect a mailbox from the DBX connection manager: fill in the email address, pick a provider and press \"Apply provider servers\" to prefill host, port and encryption, then test. IMAP and POP3 pair with an optional SMTP server (leave it empty for receive-only), JMAP signs in at its session URL, and Microsoft 365 / Outlook.com (Graph) authorizes inside the plugin.",
       "capabilities": [
         "test",
         "connect",
@@ -172,17 +172,28 @@
               "value": "imap"
             },
             {
+              "label": "POP3 / SMTP",
+              "value": "pop3"
+            },
+            {
+              "label": "JMAP",
+              "value": "jmap"
+            },
+            {
               "label": "Microsoft 365 / Outlook.com (Graph)",
               "value": "graph"
             }
-          ]
+          ],
+          "description": "How the mailbox is read. IMAP keeps mail on the server and syncs folders; POP3 downloads messages and may remove them from the server; JMAP is the modern protocol (Fastmail and others); Graph covers Microsoft 365 / Outlook.com with sign-in inside the plugin."
         },
         {
           "key": "display_name",
           "label": "Connection name",
           "type": "text",
           "binding": "name",
-          "default": "Mail account"
+          "default": "Mail account",
+          "placeholder": "Work mailbox",
+          "description": "Shown in the DBX connection manager and the account list; defaults to the part before the @ of the email address."
         },
         {
           "key": "email",
@@ -190,14 +201,306 @@
           "type": "text",
           "binding": "config",
           "required": true,
-          "description": "Unique identifier of this account inside the plugin."
+          "placeholder": "name@example.com",
+          "description": "The mailbox address. It identifies the account locally and, with the provider set to \"Manual\", guesses the provider from the domain."
         },
         {
-          "key": "client_id",
-          "label": "Azure client ID",
+          "key": "provider",
+          "label": "Provider",
+          "type": "select",
+          "binding": "config",
+          "default": "custom",
+          "visible_when": {
+            "field": "kind",
+            "one_of": [
+              "imap",
+              "pop3",
+              "jmap"
+            ]
+          },
+          "options": [
+            {
+              "label": "Manual (fill in below)",
+              "value": "custom"
+            },
+            {
+              "label": "Gmail",
+              "value": "gmail"
+            },
+            {
+              "label": "Microsoft 365 / Outlook.com (Graph)",
+              "value": "msgraph"
+            },
+            {
+              "label": "Outlook / Microsoft 365",
+              "value": "outlook"
+            },
+            {
+              "label": "QQ Mail",
+              "value": "qq"
+            },
+            {
+              "label": "Tencent Exmail",
+              "value": "exmail"
+            },
+            {
+              "label": "NetEase 163",
+              "value": "163"
+            },
+            {
+              "label": "NetEase 126",
+              "value": "126"
+            },
+            {
+              "label": "NetEase yeah.net",
+              "value": "yeah"
+            },
+            {
+              "label": "Sina Mail",
+              "value": "sina"
+            },
+            {
+              "label": "Sohu Mail",
+              "value": "sohu"
+            },
+            {
+              "label": "Aliyun Mail",
+              "value": "aliyun"
+            },
+            {
+              "label": "Alibaba Enterprise Mail",
+              "value": "aliexmail"
+            },
+            {
+              "label": "iCloud",
+              "value": "icloud"
+            },
+            {
+              "label": "Yahoo",
+              "value": "yahoo"
+            },
+            {
+              "label": "Yandex",
+              "value": "yandex"
+            },
+            {
+              "label": "Zoho",
+              "value": "zoho"
+            },
+            {
+              "label": "Fastmail",
+              "value": "fastmail"
+            },
+            {
+              "label": "GMX",
+              "value": "gmx"
+            },
+            {
+              "label": "Proton Mail",
+              "value": "proton"
+            }
+          ],
+          "description": "Pick your provider, then press \"Apply provider servers\" to fill in host, port and encryption. \"Manual\" never prefills on its own; it guesses from your email domain instead."
+        },
+        {
+          "key": "host",
+          "label": "Incoming server",
+          "type": "text",
+          "binding": "host",
+          "required": true,
+          "placeholder": "imap.example.com",
+          "visible_when": {
+            "field": "kind",
+            "one_of": [
+              "imap",
+              "pop3"
+            ]
+          },
+          "description": "imap.example.com for IMAP, pop.example.com for POP3. DBX proxies this endpoint and the plugin connects through it."
+        },
+        {
+          "key": "port",
+          "label": "Incoming port",
+          "type": "number",
+          "binding": "port",
+          "default": 993,
+          "visible_when": {
+            "field": "kind",
+            "one_of": [
+              "imap",
+              "pop3"
+            ]
+          },
+          "description": "IMAP: 993 with TLS, 143 with STARTTLS. POP3: 995 with TLS, 110 with STARTTLS."
+        },
+        {
+          "key": "security",
+          "label": "Incoming encryption",
+          "type": "select",
+          "binding": "config",
+          "default": "tls",
+          "visible_when": {
+            "field": "kind",
+            "one_of": [
+              "imap",
+              "pop3"
+            ]
+          },
+          "options": [
+            {
+              "label": "TLS",
+              "value": "tls"
+            },
+            {
+              "label": "STARTTLS",
+              "value": "starttls"
+            },
+            {
+              "label": "None",
+              "value": "none"
+            }
+          ],
+          "description": "TLS encrypts from the start (usual on 993/995). STARTTLS starts plain and upgrades. None sends everything unencrypted (testing only)."
+        },
+        {
+          "key": "jmap_url",
+          "label": "JMAP session URL",
           "type": "text",
           "binding": "config",
           "required": true,
+          "placeholder": "https://jmap.example.com/.well-known/jmap",
+          "visible_when": {
+            "field": "kind",
+            "one_of": [
+              "jmap"
+            ]
+          },
+          "description": "HTTPS endpoint of the JMAP session resource; Fastmail uses https://api.fastmail.com/jmap. Sending goes through JMAP itself, so no SMTP server is needed."
+        },
+        {
+          "key": "username",
+          "label": "Login username",
+          "type": "text",
+          "binding": "username",
+          "required": true,
+          "placeholder": "name@example.com",
+          "visible_when": {
+            "field": "kind",
+            "one_of": [
+              "imap",
+              "pop3"
+            ]
+          },
+          "description": "Usually the full email address; a few providers use a separate login name. JMAP and Graph accounts always sign in with the email address."
+        },
+        {
+          "key": "password",
+          "label": "Password / app password",
+          "type": "password",
+          "binding": "secret",
+          "required": true,
+          "visible_when": {
+            "field": "kind",
+            "one_of": [
+              "imap",
+              "pop3",
+              "jmap"
+            ]
+          },
+          "description": "Kept in the host secret store; the plugin holds it in memory only while connected. QQ, NetEase and similar need an authorization code from their web settings instead of the login password."
+        },
+        {
+          "key": "smtp_username",
+          "label": "SMTP username",
+          "type": "text",
+          "binding": "config",
+          "visible_when": {
+            "field": "kind",
+            "one_of": [
+              "imap",
+              "pop3"
+            ]
+          },
+          "description": "Only when the SMTP server signs in with its own username; empty uses the login username above."
+        },
+        {
+          "key": "smtp_password",
+          "label": "SMTP password",
+          "type": "password",
+          "binding": "secret",
+          "visible_when": {
+            "field": "kind",
+            "one_of": [
+              "imap",
+              "pop3"
+            ]
+          },
+          "description": "Only when the SMTP server has its own password; empty uses the account password. Kept in the host secret store, memory-only in the plugin."
+        },
+        {
+          "key": "smtp_host",
+          "label": "SMTP server",
+          "type": "text",
+          "binding": "config",
+          "placeholder": "smtp.example.com",
+          "visible_when": {
+            "field": "kind",
+            "one_of": [
+              "imap",
+              "pop3"
+            ]
+          },
+          "description": "Optional: leave empty for a receive-only account that cannot send mail."
+        },
+        {
+          "key": "smtp_port",
+          "label": "SMTP port",
+          "type": "number",
+          "binding": "config",
+          "default": 465,
+          "visible_when": {
+            "field": "kind",
+            "one_of": [
+              "imap",
+              "pop3"
+            ]
+          },
+          "description": "465 with TLS, 587 with STARTTLS, 25 unencrypted."
+        },
+        {
+          "key": "smtp_security",
+          "label": "SMTP encryption",
+          "type": "select",
+          "binding": "config",
+          "default": "tls",
+          "visible_when": {
+            "field": "kind",
+            "one_of": [
+              "imap",
+              "pop3"
+            ]
+          },
+          "options": [
+            {
+              "label": "TLS",
+              "value": "tls"
+            },
+            {
+              "label": "STARTTLS",
+              "value": "starttls"
+            },
+            {
+              "label": "None",
+              "value": "none"
+            }
+          ],
+          "description": "TLS encrypts from the start (usual on 465). STARTTLS starts plain and upgrades (587). None sends unencrypted (not recommended)."
+        },
+        {
+          "key": "client_id",
+          "label": "Azure app Client ID",
+          "type": "text",
+          "binding": "config",
           "visible_when": {
             "field": "kind",
             "one_of": [
@@ -265,11 +568,11 @@
               }
             ]
           },
-          "description": "Client secret from the Azure Portal app registration (app-only mode). Kept in the host secret store; the plugin holds it in memory only while connected."
+          "description": "Kept in the host secret store; the plugin holds it in memory only while connected."
         },
         {
           "key": "user_id",
-          "label": "Mailbox user ID",
+          "label": "Target mailbox (app-only)",
           "type": "text",
           "binding": "config",
           "visible_when": {
@@ -289,139 +592,17 @@
             ]
           },
           "description": "Object ID or UPN of the mailbox this app permission grants access to (app-only mode). Leave empty to use the email address above."
-        },
+        }
+      ],
+      "actions": [
         {
-          "key": "host",
-          "label": "IMAP server",
-          "type": "text",
-          "binding": "host",
-          "required": true,
-          "visible_when": {
-            "field": "kind",
-            "one_of": [
-              "imap"
-            ]
-          }
-        },
-        {
-          "key": "port",
-          "label": "IMAP port",
-          "type": "number",
-          "binding": "port",
-          "default": 993,
-          "visible_when": {
-            "field": "kind",
-            "one_of": [
-              "imap"
-            ]
-          }
-        },
-        {
-          "key": "security",
-          "label": "IMAP encryption",
-          "type": "select",
-          "binding": "config",
-          "default": "tls",
-          "visible_when": {
-            "field": "kind",
-            "one_of": [
-              "imap"
-            ]
-          },
-          "options": [
-            {
-              "label": "TLS",
-              "value": "tls"
-            },
-            {
-              "label": "STARTTLS",
-              "value": "starttls"
-            },
-            {
-              "label": "None",
-              "value": "none"
-            }
-          ]
-        },
-        {
-          "key": "username",
-          "label": "Username",
-          "type": "text",
-          "binding": "username",
-          "required": true,
-          "visible_when": {
-            "field": "kind",
-            "one_of": [
-              "imap"
-            ]
-          }
-        },
-        {
-          "key": "password",
-          "label": "Password",
-          "type": "password",
-          "binding": "secret",
-          "required": true,
-          "visible_when": {
-            "field": "kind",
-            "one_of": [
-              "imap"
-            ]
-          },
-          "description": "Kept in the host secret store; the plugin holds it in memory only while connected."
-        },
-        {
-          "key": "smtp_host",
-          "label": "SMTP server",
-          "type": "text",
-          "binding": "config",
-          "required": true,
-          "visible_when": {
-            "field": "kind",
-            "one_of": [
-              "imap"
-            ]
-          }
-        },
-        {
-          "key": "smtp_port",
-          "label": "SMTP port",
-          "type": "number",
-          "binding": "config",
-          "default": 465,
-          "visible_when": {
-            "field": "kind",
-            "one_of": [
-              "imap"
-            ]
-          }
-        },
-        {
-          "key": "smtp_security",
-          "label": "SMTP encryption",
-          "type": "select",
-          "binding": "config",
-          "default": "tls",
-          "visible_when": {
-            "field": "kind",
-            "one_of": [
-              "imap"
-            ]
-          },
-          "options": [
-            {
-              "label": "TLS",
-              "value": "tls"
-            },
-            {
-              "label": "STARTTLS",
-              "value": "starttls"
-            },
-            {
-              "label": "None",
-              "value": "none"
-            }
-          ]
+          "id": "prefill-preset",
+          "label": "Apply provider servers",
+          "description": "Prefill the incoming and SMTP host, port and encryption for the selected provider (with \"Manual\", from your email domain). Clicking overwrites the current values.",
+          "variant": "outline",
+          "when": "create",
+          "requires_valid_form": false,
+          "timeout_ms": 15000
         }
       ]
     }
@@ -439,8 +620,144 @@
           "description": "面向 AI 的邮件工具：在已保存账户上列出、阅读、标记、移动与发送邮件。"
         },
         "io.dbx.mail.connection": {
-          "label": "邮件账户",
-          "description": "在 DBX 连接管理器中创建 IMAP/SMTP 或 Microsoft 365（Graph）邮件账户；Graph 支持插件内浏览器授权，或纯后台接入（client_credentials + Client Secret + 用户 ID）。"
+          "label": "邮箱账户",
+          "description": "在 DBX 连接管理器里添加邮箱：先填邮箱地址 → 选服务商并点「按服务商填入服务器」自动预填 → 测试连接。IMAP / POP3 搭配可选 SMTP（留空即仅收信），JMAP 用会话地址登录，Microsoft 365 / Outlook.com（Graph）在插件内完成授权。",
+          "fields": {
+            "kind": {
+              "label": "账户类型",
+              "description": "选择收信方式：IMAP 同步文件夹、POP3 下载收信、JMAP 现代协议（如 Fastmail）、Graph 覆盖 Microsoft 365 / Outlook.com（插件内授权）。",
+              "options": {
+                "imap": "IMAP / SMTP",
+                "pop3": "POP3 / SMTP",
+                "jmap": "JMAP",
+                "graph": "Microsoft 365 / Outlook.com（Graph）"
+              }
+            },
+            "display_name": {
+              "label": "连接名称",
+              "description": "显示在 DBX 连接管理器与账户列表；留空时取邮箱 @ 前部分。",
+              "placeholder": "工作邮箱"
+            },
+            "email": {
+              "label": "邮箱地址",
+              "description": "本地账户的唯一标识；服务商选「手动填写」时按此域名猜服务商。",
+              "placeholder": "name@example.com"
+            },
+            "provider": {
+              "label": "服务商",
+              "description": "选好服务商后点「按服务商填入服务器」自动填主机/端口/加密方式；「手动填写」不主动预填，改按邮箱域名猜测。",
+              "options": {
+                "custom": "手动填写",
+                "gmail": "Gmail",
+                "msgraph": "Microsoft 365 / Outlook.com（Graph）",
+                "outlook": "Outlook / Microsoft 365",
+                "qq": "QQ 邮箱",
+                "exmail": "腾讯企业邮",
+                "163": "网易 163",
+                "126": "网易 126",
+                "yeah": "网易 yeah.net",
+                "sina": "新浪邮箱",
+                "sohu": "搜狐邮箱",
+                "aliyun": "阿里云邮箱",
+                "aliexmail": "阿里企业邮箱",
+                "icloud": "iCloud 邮箱",
+                "yahoo": "Yahoo 邮箱",
+                "yandex": "Yandex",
+                "zoho": "Zoho 邮箱",
+                "fastmail": "Fastmail",
+                "gmx": "GMX",
+                "proton": "Proton Mail"
+              }
+            },
+            "host": {
+              "label": "收信服务器",
+              "description": "IMAP 填 imap.example.com、POP3 填 pop.example.com；DBX 会代理该端口。",
+              "placeholder": "imap.example.com"
+            },
+            "port": {
+              "label": "收信端口",
+              "description": "IMAP：TLS=993、STARTTLS=143；POP3：TLS=995、STARTTLS=110。"
+            },
+            "security": {
+              "label": "收信加密",
+              "description": "TLS=993 端口常规加密；STARTTLS=明文起连后升级；None=不加密（仅测试用）。",
+              "options": {
+                "tls": "TLS",
+                "starttls": "STARTTLS",
+                "none": "不加密"
+              }
+            },
+            "jmap_url": {
+              "label": "JMAP 服务地址",
+              "description": "JMAP 会话端点（https:// 开头）；Fastmail 用 https://api.fastmail.com/jmap。发信走 JMAP 本身，无需 SMTP。",
+              "placeholder": "https://jmap.example.com/.well-known/jmap"
+            },
+            "username": {
+              "label": "登录用户名",
+              "description": "通常填完整邮箱地址；个别服务商用独立登录名。JMAP / Graph 一律用邮箱地址登录。",
+              "placeholder": "name@example.com"
+            },
+            "password": {
+              "label": "邮箱密码 / 授权码",
+              "description": "由宿主 Secret Store 保管，插件只在连接期间存于内存。QQ、网易等请在网页版开启 IMAP/POP3 并使用「授权码」。"
+            },
+            "smtp_username": {
+              "label": "SMTP 独立用户名",
+              "description": "仅当发信服务器使用与收信不同的用户名时填写；留空用上方登录用户名。"
+            },
+            "smtp_password": {
+              "label": "SMTP 独立密码",
+              "description": "仅当发信服务器使用与收信不同的密码时填写；留空用账户密码。由宿主 Secret Store 保管。"
+            },
+            "smtp_host": {
+              "label": "SMTP 服务器",
+              "description": "可选：留空=仅收信账户，不配置发信。",
+              "placeholder": "smtp.example.com"
+            },
+            "smtp_port": {
+              "label": "SMTP 端口",
+              "description": "TLS=465、STARTTLS=587、明文=25。"
+            },
+            "smtp_security": {
+              "label": "SMTP 加密",
+              "description": "TLS=465 常规加密；STARTTLS=587 起连升级；None=不加密（不推荐）。",
+              "options": {
+                "tls": "TLS",
+                "starttls": "STARTTLS",
+                "none": "不加密"
+              }
+            },
+            "client_id": {
+              "label": "Azure 应用 Client ID",
+              "description": "Azure Portal 应用注册的 Application (client) ID；浏览器授权在连接后的插件内完成。"
+            },
+            "tenant_id": {
+              "label": "Azure 租户",
+              "description": "个人或多租户应用填 common，企业填组织租户 ID / 域名。"
+            },
+            "auth_mode": {
+              "label": "授权方式",
+              "description": "浏览器授权在插件工作台内交互完成；纯后台（client credentials）无需浏览器即可访问邮箱。",
+              "options": {
+                "browser": "浏览器授权（插件内）",
+                "app": "纯后台（client credentials）"
+              }
+            },
+            "client_secret": {
+              "label": "Azure Client Secret",
+              "description": "由宿主 Secret Store 保管，插件只在连接期间存于内存。"
+            },
+            "user_id": {
+              "label": "目标邮箱（纯后台）",
+              "description": "应用权限授予访问的邮箱（Object ID 或 UPN）；留空用上方邮箱地址。"
+            }
+          },
+          "actions": {
+            "prefill-preset": {
+              "label": "按服务商填入服务器",
+              "description": "按所选服务商（或邮箱域名）自动填入收信/发信服务器、端口与加密方式；点击会覆盖已填的值。"
+            }
+          }
         }
       }
     },
@@ -457,7 +774,143 @@
         },
         "io.dbx.mail.connection": {
           "label": "Mail account",
-          "description": "Create IMAP/SMTP or Microsoft 365 (Graph) mail accounts from the DBX connection manager; Graph supports in-plugin browser sign-in or app-only access (client credentials with client secret and mailbox user ID)."
+          "description": "Connect a mailbox from the DBX connection manager: fill in the email address, pick a provider and press \"Apply provider servers\" to prefill host, port and encryption, then test. IMAP and POP3 pair with an optional SMTP server (leave it empty for receive-only), JMAP signs in at its session URL, and Microsoft 365 / Outlook.com (Graph) authorizes inside the plugin.",
+          "fields": {
+            "kind": {
+              "label": "Account type",
+              "description": "How the mailbox is read. IMAP keeps mail on the server and syncs folders; POP3 downloads messages and may remove them from the server; JMAP is the modern protocol (Fastmail and others); Graph covers Microsoft 365 / Outlook.com with sign-in inside the plugin.",
+              "options": {
+                "imap": "IMAP / SMTP",
+                "pop3": "POP3 / SMTP",
+                "jmap": "JMAP",
+                "graph": "Microsoft 365 / Outlook.com (Graph)"
+              }
+            },
+            "display_name": {
+              "label": "Connection name",
+              "description": "Shown in the DBX connection manager and the account list; defaults to the part before the @ of the email address.",
+              "placeholder": "Work mailbox"
+            },
+            "email": {
+              "label": "Email address",
+              "description": "The mailbox address. It identifies the account locally and, with the provider set to \"Manual\", guesses the provider from the domain.",
+              "placeholder": "name@example.com"
+            },
+            "provider": {
+              "label": "Provider",
+              "description": "Pick your provider, then press \"Apply provider servers\" to fill in host, port and encryption. \"Manual\" never prefills on its own; it guesses from your email domain instead.",
+              "options": {
+                "custom": "Manual (fill in below)",
+                "gmail": "Gmail",
+                "msgraph": "Microsoft 365 / Outlook.com (Graph)",
+                "outlook": "Outlook / Microsoft 365",
+                "qq": "QQ Mail",
+                "exmail": "Tencent Exmail",
+                "163": "NetEase 163",
+                "126": "NetEase 126",
+                "yeah": "NetEase yeah.net",
+                "sina": "Sina Mail",
+                "sohu": "Sohu Mail",
+                "aliyun": "Aliyun Mail",
+                "aliexmail": "Alibaba Enterprise Mail",
+                "icloud": "iCloud",
+                "yahoo": "Yahoo",
+                "yandex": "Yandex",
+                "zoho": "Zoho",
+                "fastmail": "Fastmail",
+                "gmx": "GMX",
+                "proton": "Proton Mail"
+              }
+            },
+            "host": {
+              "label": "Incoming server",
+              "description": "imap.example.com for IMAP, pop.example.com for POP3. DBX proxies this endpoint and the plugin connects through it.",
+              "placeholder": "imap.example.com"
+            },
+            "port": {
+              "label": "Incoming port",
+              "description": "IMAP: 993 with TLS, 143 with STARTTLS. POP3: 995 with TLS, 110 with STARTTLS."
+            },
+            "security": {
+              "label": "Incoming encryption",
+              "description": "TLS encrypts from the start (usual on 993/995). STARTTLS starts plain and upgrades. None sends everything unencrypted (testing only).",
+              "options": {
+                "tls": "TLS",
+                "starttls": "STARTTLS",
+                "none": "None"
+              }
+            },
+            "jmap_url": {
+              "label": "JMAP session URL",
+              "description": "HTTPS endpoint of the JMAP session resource; Fastmail uses https://api.fastmail.com/jmap. Sending goes through JMAP itself, so no SMTP server is needed.",
+              "placeholder": "https://jmap.example.com/.well-known/jmap"
+            },
+            "username": {
+              "label": "Login username",
+              "description": "Usually the full email address; a few providers use a separate login name. JMAP and Graph accounts always sign in with the email address.",
+              "placeholder": "name@example.com"
+            },
+            "password": {
+              "label": "Password / app password",
+              "description": "Kept in the host secret store; the plugin holds it in memory only while connected. QQ, NetEase and similar need an authorization code from their web settings instead of the login password."
+            },
+            "smtp_username": {
+              "label": "SMTP username",
+              "description": "Only when the SMTP server signs in with its own username; empty uses the login username above."
+            },
+            "smtp_password": {
+              "label": "SMTP password",
+              "description": "Only when the SMTP server has its own password; empty uses the account password. Kept in the host secret store, memory-only in the plugin."
+            },
+            "smtp_host": {
+              "label": "SMTP server",
+              "description": "Optional: leave empty for a receive-only account that cannot send mail.",
+              "placeholder": "smtp.example.com"
+            },
+            "smtp_port": {
+              "label": "SMTP port",
+              "description": "465 with TLS, 587 with STARTTLS, 25 unencrypted."
+            },
+            "smtp_security": {
+              "label": "SMTP encryption",
+              "description": "TLS encrypts from the start (usual on 465). STARTTLS starts plain and upgrades (587). None sends unencrypted (not recommended).",
+              "options": {
+                "tls": "TLS",
+                "starttls": "STARTTLS",
+                "none": "None"
+              }
+            },
+            "client_id": {
+              "label": "Azure app Client ID",
+              "description": "Application (client) ID from the Azure Portal app registration. The browser authorization happens inside the plugin after connecting."
+            },
+            "tenant_id": {
+              "label": "Azure tenant",
+              "description": "\"common\" for personal or multi-tenant apps, or your organization tenant ID / domain."
+            },
+            "auth_mode": {
+              "label": "Authorization",
+              "description": "Browser sign-in authorizes interactively inside the plugin workbench. App-only uses client credentials to access the mailbox in the background without any browser interaction.",
+              "options": {
+                "browser": "Browser sign-in (inside the plugin)",
+                "app": "App-only (client credentials, background)"
+              }
+            },
+            "client_secret": {
+              "label": "Azure client secret",
+              "description": "Kept in the host secret store; the plugin holds it in memory only while connected."
+            },
+            "user_id": {
+              "label": "Target mailbox (app-only)",
+              "description": "Object ID or UPN of the mailbox this app permission grants access to (app-only mode). Leave empty to use the email address above."
+            }
+          },
+          "actions": {
+            "prefill-preset": {
+              "label": "Apply provider servers",
+              "description": "Prefill the incoming and SMTP host, port and encryption for the selected provider (with \"Manual\", from your email domain). Clicking overwrites the current values."
+            }
+          }
         }
       }
     },
@@ -473,8 +926,144 @@
           "description": "面向 AI 的郵件工具：在已儲存帳戶上列出、閱讀、標記、移動與傳送郵件。"
         },
         "io.dbx.mail.connection": {
-          "label": "郵件帳戶",
-          "description": "在 DBX 連線管理員中建立 IMAP/SMTP 或 Microsoft 365（Graph）郵件帳戶；Graph 支援外掛內瀏覽器授權，或純後台存取（client_credentials + Client Secret + 使用者 ID）。"
+          "label": "信箱帳戶",
+          "description": "在 DBX 連線管理器裡新增信箱：先填電子郵件地址 → 選服務商並點「依服務商填入伺服器」自動預填 → 測試連線。IMAP / POP3 搭配可選 SMTP（留空即僅收信），JMAP 以工作階段網址登入，Microsoft 365 / Outlook.com（Graph）在插件內完成授權。",
+          "fields": {
+            "kind": {
+              "label": "帳戶類型",
+              "description": "選擇收信方式：IMAP 同步資料夾、POP3 下載收信、JMAP 現代協定（如 Fastmail）、Graph 涵蓋 Microsoft 365 / Outlook.com（插件內授權）。",
+              "options": {
+                "imap": "IMAP / SMTP",
+                "pop3": "POP3 / SMTP",
+                "jmap": "JMAP",
+                "graph": "Microsoft 365 / Outlook.com（Graph）"
+              }
+            },
+            "display_name": {
+              "label": "連線名稱",
+              "description": "顯示在 DBX 連線管理器與帳戶列表；留空時取電子郵件 @ 前部分。",
+              "placeholder": "工作信箱"
+            },
+            "email": {
+              "label": "電子郵件地址",
+              "description": "本機帳戶的唯一識別；服務商選「手動填寫」時依此網域猜測服務商。",
+              "placeholder": "name@example.com"
+            },
+            "provider": {
+              "label": "服務商",
+              "description": "選好服務商後點「依服務商填入伺服器」自動填主機/連接埠/加密方式；「手動填寫」不自動預填，改依電子郵件網域猜測。",
+              "options": {
+                "custom": "手動填寫",
+                "gmail": "Gmail",
+                "msgraph": "Microsoft 365 / Outlook.com（Graph）",
+                "outlook": "Outlook / Microsoft 365",
+                "qq": "QQ 郵箱",
+                "exmail": "騰訊企業郵",
+                "163": "網易 163",
+                "126": "網易 126",
+                "yeah": "網易 yeah.net",
+                "sina": "新浪郵箱",
+                "sohu": "搜狐郵箱",
+                "aliyun": "阿里雲郵箱",
+                "aliexmail": "阿里企業郵箱",
+                "icloud": "iCloud 郵箱",
+                "yahoo": "Yahoo 郵箱",
+                "yandex": "Yandex",
+                "zoho": "Zoho 郵箱",
+                "fastmail": "Fastmail",
+                "gmx": "GMX",
+                "proton": "Proton Mail"
+              }
+            },
+            "host": {
+              "label": "收信伺服器",
+              "description": "IMAP 填 imap.example.com、POP3 填 pop.example.com；DBX 會代理該連接埠。",
+              "placeholder": "imap.example.com"
+            },
+            "port": {
+              "label": "收信連接埠",
+              "description": "IMAP：TLS=993、STARTTLS=143；POP3：TLS=995、STARTTLS=110。"
+            },
+            "security": {
+              "label": "收信加密",
+              "description": "TLS=993 常規加密；STARTTLS=明文起連後升級；None=不加密（僅測試用）。",
+              "options": {
+                "tls": "TLS",
+                "starttls": "STARTTLS",
+                "none": "不加密"
+              }
+            },
+            "jmap_url": {
+              "label": "JMAP 工作階段網址",
+              "description": "JMAP 工作階段端點（https:// 開頭）；Fastmail 用 https://api.fastmail.com/jmap。寄信走 JMAP 本身，無需 SMTP。",
+              "placeholder": "https://jmap.example.com/.well-known/jmap"
+            },
+            "username": {
+              "label": "登入使用者名稱",
+              "description": "通常填完整電子郵件地址；少數服務商另用獨立登入名。JMAP / Graph 一律以電子郵件地址登入。",
+              "placeholder": "name@example.com"
+            },
+            "password": {
+              "label": "信箱密碼 / 授權碼",
+              "description": "由宿主 Secret Store 保管，插件只在連線期間存於記憶體。QQ、網易等請在網頁版開啟 IMAP/POP3 並使用「授權碼」。"
+            },
+            "smtp_username": {
+              "label": "SMTP 獨立使用者名稱",
+              "description": "僅當寄信伺服器使用與收信不同的使用者名稱時填寫；留空用上方登入使用者名稱。"
+            },
+            "smtp_password": {
+              "label": "SMTP 獨立密碼",
+              "description": "僅當寄信伺服器使用與收信不同的密碼時填寫；留空用帳戶密碼。由宿主 Secret Store 保管。"
+            },
+            "smtp_host": {
+              "label": "SMTP 伺服器",
+              "description": "可選：留空=僅收信帳戶，不設定寄信。",
+              "placeholder": "smtp.example.com"
+            },
+            "smtp_port": {
+              "label": "SMTP 連接埠",
+              "description": "TLS=465、STARTTLS=587、明文=25。"
+            },
+            "smtp_security": {
+              "label": "SMTP 加密",
+              "description": "TLS=465 常規加密；STARTTLS=587 起連升級；None=不加密（不建議）。",
+              "options": {
+                "tls": "TLS",
+                "starttls": "STARTTLS",
+                "none": "不加密"
+              }
+            },
+            "client_id": {
+              "label": "Azure 應用 Client ID",
+              "description": "Azure Portal 應用註冊的 Application (client) ID；瀏覽器授權在連線後的插件內完成。"
+            },
+            "tenant_id": {
+              "label": "Azure 租戶",
+              "description": "個人或跨租戶應用填 common，企業填組織租戶 ID / 網域。"
+            },
+            "auth_mode": {
+              "label": "授權方式",
+              "description": "瀏覽器授權在插件工作台內互動完成；純後台（client credentials）無需瀏覽器即可存取信箱。",
+              "options": {
+                "browser": "瀏覽器授權（插件內）",
+                "app": "純後台（client credentials）"
+              }
+            },
+            "client_secret": {
+              "label": "Azure 用戶端密碼",
+              "description": "由宿主 Secret Store 保管，插件只在連線期間存於記憶體。"
+            },
+            "user_id": {
+              "label": "目標信箱（純後台）",
+              "description": "應用權限授予存取的信箱（Object ID 或 UPN）；留空用上方電子郵件地址。"
+            }
+          },
+          "actions": {
+            "prefill-preset": {
+              "label": "依服務商填入伺服器",
+              "description": "依所選服務商（或電子郵件網域）自動填入收信/寄信伺服器、連接埠與加密方式；點擊會覆蓋已填的值。"
+            }
+          }
         }
       }
     },
@@ -491,7 +1080,143 @@
         },
         "io.dbx.mail.connection": {
           "label": "Cuenta de correo",
-          "description": "Crea cuentas de correo IMAP/SMTP o Microsoft 365 (Graph) desde el gestor de conexiones de DBX; Graph admite el inicio de sesión en el navegador dentro del plugin o el acceso solo de aplicación (client_credentials con client secret e ID de usuario del buzón)."
+          "description": "Conecte un buzón desde el gestor de conexiones de DBX: escriba la dirección de correo, elija un proveedor y pulse «Aplicar servidores del proveedor» para rellenar host, puerto y cifrado, y luego pruebe. IMAP y POP3 se combinan con un SMTP opcional (déjelo vacío para solo recibir); JMAP inicia sesión en su URL de sesión y Microsoft 365 / Outlook.com (Graph) se autoriza dentro del plugin.",
+          "fields": {
+            "kind": {
+              "label": "Tipo de cuenta",
+              "description": "Cómo se lee el buzón. IMAP deja el correo en el servidor y sincroniza carpetas; POP3 descarga los mensajes y puede borrarlos del servidor; JMAP es el protocolo moderno (Fastmail y otros); Graph cubre Microsoft 365 / Outlook.com con inicio de sesión dentro del plugin.",
+              "options": {
+                "imap": "IMAP / SMTP",
+                "pop3": "POP3 / SMTP",
+                "jmap": "JMAP",
+                "graph": "Microsoft 365 / Outlook.com (Graph)"
+              }
+            },
+            "display_name": {
+              "label": "Nombre de la conexión",
+              "description": "Se muestra en el gestor de conexiones de DBX y en la lista de cuentas; por defecto, la parte antes de la @ del correo.",
+              "placeholder": "Buzón de trabajo"
+            },
+            "email": {
+              "label": "Dirección de correo",
+              "description": "La dirección del buzón. Identifica la cuenta localmente y, con el proveedor en «Manual», deduce el proveedor por el dominio.",
+              "placeholder": "nombre@ejemplo.com"
+            },
+            "provider": {
+              "label": "Proveedor",
+              "description": "Elija su proveedor y pulse «Aplicar servidores del proveedor» para rellenar host, puerto y cifrado. «Manual» no rellena por sí solo: deduce el proveedor por su dominio.",
+              "options": {
+                "custom": "Manual (rellenar abajo)",
+                "gmail": "Gmail",
+                "msgraph": "Microsoft 365 / Outlook.com (Graph)",
+                "outlook": "Outlook / Microsoft 365",
+                "qq": "QQ Mail",
+                "exmail": "Correo corporativo de Tencent",
+                "163": "NetEase 163",
+                "126": "NetEase 126",
+                "yeah": "NetEase yeah.net",
+                "sina": "Sina Mail",
+                "sohu": "Sohu Mail",
+                "aliyun": "Aliyun Mail",
+                "aliexmail": "Correo corporativo de Alibaba",
+                "icloud": "iCloud",
+                "yahoo": "Yahoo",
+                "yandex": "Yandex",
+                "zoho": "Zoho",
+                "fastmail": "Fastmail",
+                "gmx": "GMX",
+                "proton": "Proton Mail"
+              }
+            },
+            "host": {
+              "label": "Servidor de entrada",
+              "description": "imap.ejemplo.com para IMAP, pop.ejemplo.com para POP3. DBX redirige este punto y el plugin se conecta a través de él.",
+              "placeholder": "imap.ejemplo.com"
+            },
+            "port": {
+              "label": "Puerto de entrada",
+              "description": "IMAP: 993 con TLS, 143 con STARTTLS. POP3: 995 con TLS, 110 con STARTTLS."
+            },
+            "security": {
+              "label": "Cifrado de entrada",
+              "description": "TLS cifra desde el inicio (habitual en 993/995). STARTTLS empieza en claro y luego mejora. None envía todo sin cifrar (solo para pruebas).",
+              "options": {
+                "tls": "TLS",
+                "starttls": "STARTTLS",
+                "none": "Ninguno"
+              }
+            },
+            "jmap_url": {
+              "label": "URL de sesión JMAP",
+              "description": "Punto HTTPS del recurso de sesión JMAP; Fastmail usa https://api.fastmail.com/jmap. El envío se hace vía JMAP, sin servidor SMTP.",
+              "placeholder": "https://jmap.ejemplo.com/.well-known/jmap"
+            },
+            "username": {
+              "label": "Usuario de inicio de sesión",
+              "description": "Normalmente el correo completo; algunos proveedores usan un usuario aparte. JMAP y Graph siempre inician sesión con la dirección de correo.",
+              "placeholder": "nombre@ejemplo.com"
+            },
+            "password": {
+              "label": "Contraseña / contraseña de aplicación",
+              "description": "La guarda el almacén de secretos del host; el plugin solo la mantiene en memoria mientras dura la conexión. QQ, NetEase y similares requieren un código de autorización activado en su configuración web."
+            },
+            "smtp_username": {
+              "label": "Usuario SMTP",
+              "description": "Solo si el SMTP inicia sesión con su propio usuario; vacío usa el usuario de arriba."
+            },
+            "smtp_password": {
+              "label": "Contraseña SMTP",
+              "description": "Solo si el SMTP tiene su propia contraseña; vacío usa la contraseña de la cuenta. La guarda el almacén de secretos del host."
+            },
+            "smtp_host": {
+              "label": "Servidor SMTP",
+              "description": "Opcional: déjelo vacío para una cuenta de solo recepción que no puede enviar correo.",
+              "placeholder": "smtp.ejemplo.com"
+            },
+            "smtp_port": {
+              "label": "Puerto SMTP",
+              "description": "465 con TLS, 587 con STARTTLS, 25 sin cifrar."
+            },
+            "smtp_security": {
+              "label": "Cifrado SMTP",
+              "description": "TLS cifra desde el inicio (habitual en 465). STARTTLS empieza en claro y luego mejora (587). None envía sin cifrar (no recomendado).",
+              "options": {
+                "tls": "TLS",
+                "starttls": "STARTTLS",
+                "none": "Ninguno"
+              }
+            },
+            "client_id": {
+              "label": "Client ID de la app de Azure",
+              "description": "Application (client) ID del registro de apps de Azure Portal. La autorización por navegador se completa dentro del plugin tras conectar."
+            },
+            "tenant_id": {
+              "label": "Tenant de Azure",
+              "description": "\"common\" para apps personales o multiinquilino, o el ID / dominio del tenant de su organización."
+            },
+            "auth_mode": {
+              "label": "Autorización",
+              "description": "El inicio de sesión por navegador se hace de forma interactiva dentro de la ventana del plugin. El modo solo app usa client credentials para acceder al buzón en segundo plano, sin navegador.",
+              "options": {
+                "browser": "Inicio de sesión en el navegador (dentro del plugin)",
+                "app": "Solo app (client credentials, en segundo plano)"
+              }
+            },
+            "client_secret": {
+              "label": "Secreto de cliente de Azure",
+              "description": "Lo guarda el almacén de secretos del host; el plugin solo lo mantiene en memoria mientras dura la conexión."
+            },
+            "user_id": {
+              "label": "Buzón de destino (solo app)",
+              "description": "Object ID o UPN del buzón al que concede acceso este permiso de app (modo solo app). Vacío usa la dirección de arriba."
+            }
+          },
+          "actions": {
+            "prefill-preset": {
+              "label": "Aplicar servidores del proveedor",
+              "description": "Rellena el host y el puerto de entrada y SMTP del proveedor elegido (con «Manual», según su dominio). Al pulsar se sobrescriben los valores actuales."
+            }
+          }
         }
       }
     },
@@ -508,7 +1233,143 @@
         },
         "io.dbx.mail.connection": {
           "label": "Account di posta",
-          "description": "Crea account di posta IMAP/SMTP o Microsoft 365 (Graph) dal gestore connessioni di DBX; Graph supporta l'accesso via browser nel plugin o l'accesso solo app (client_credentials con client secret e ID utente della casella)."
+          "description": "Collega una casella dal gestore connessioni di DBX: inserisci l'indirizzo email, scegli un provider e premi \"Applica i server del provider\" per precompilare host, porta e cifratura, poi prova. IMAP e POP3 si abbinano a un SMTP facoltativo (lascialo vuoto per la sola ricezione); JMAP accede al suo URL di sessione e Microsoft 365 / Outlook.com (Graph) si autorizza dentro il plugin.",
+          "fields": {
+            "kind": {
+              "label": "Tipo di account",
+              "description": "Come viene letta la casella. IMAP lascia la posta sul server e sincronizza le cartelle; POP3 scarica i messaggi e può rimuoverli dal server; JMAP è il protocollo moderno (Fastmail e altri); Graph copre Microsoft 365 / Outlook.com con l'accesso dentro il plugin.",
+              "options": {
+                "imap": "IMAP / SMTP",
+                "pop3": "POP3 / SMTP",
+                "jmap": "JMAP",
+                "graph": "Microsoft 365 / Outlook.com (Graph)"
+              }
+            },
+            "display_name": {
+              "label": "Nome della connessione",
+              "description": "Mostrato nel gestore connessioni di DBX e nell'elenco account; predefinito alla parte prima della @ dell'email.",
+              "placeholder": "Casella di lavoro"
+            },
+            "email": {
+              "label": "Indirizzo email",
+              "description": "L'indirizzo della casella. Identifica l'account localmente e, con provider su \"Manuale\", deduce il provider dal dominio.",
+              "placeholder": "nome@esempio.com"
+            },
+            "provider": {
+              "label": "Provider",
+              "description": "Scegli il provider e premi \"Applica i server del provider\" per riempire host, porta e cifratura. \"Manuale\" non precompila da solo: deduce il provider dal tuo dominio.",
+              "options": {
+                "custom": "Manuale (compila sotto)",
+                "gmail": "Gmail",
+                "msgraph": "Microsoft 365 / Outlook.com (Graph)",
+                "outlook": "Outlook / Microsoft 365",
+                "qq": "QQ Mail",
+                "exmail": "Posta aziendale Tencent",
+                "163": "NetEase 163",
+                "126": "NetEase 126",
+                "yeah": "NetEase yeah.net",
+                "sina": "Sina Mail",
+                "sohu": "Sohu Mail",
+                "aliyun": "Aliyun Mail",
+                "aliexmail": "Posta aziendale Alibaba",
+                "icloud": "iCloud",
+                "yahoo": "Yahoo",
+                "yandex": "Yandex",
+                "zoho": "Zoho",
+                "fastmail": "Fastmail",
+                "gmx": "GMX",
+                "proton": "Proton Mail"
+              }
+            },
+            "host": {
+              "label": "Server in entrata",
+              "description": "imap.esempio.com per IMAP, pop.esempio.com per POP3. DBX inoltra questo endpoint e il plugin si collega tramite esso.",
+              "placeholder": "imap.esempio.com"
+            },
+            "port": {
+              "label": "Porta in entrata",
+              "description": "IMAP: 993 con TLS, 143 con STARTTLS. POP3: 995 con TLS, 110 con STARTTLS."
+            },
+            "security": {
+              "label": "Cifratura in entrata",
+              "description": "TLS cifra dall'inizio (consueto su 993/995). STARTTLS parte in chiaro e poi si attiva. None invia tutto non cifrato (solo per test).",
+              "options": {
+                "tls": "TLS",
+                "starttls": "STARTTLS",
+                "none": "Nessuno"
+              }
+            },
+            "jmap_url": {
+              "label": "URL di sessione JMAP",
+              "description": "Endpoint HTTPS della risorsa di sessione JMAP; Fastmail usa https://api.fastmail.com/jmap. L'invio avviene via JMAP, senza server SMTP.",
+              "placeholder": "https://jmap.esempio.com/.well-known/jmap"
+            },
+            "username": {
+              "label": "Nome utente di accesso",
+              "description": "Di solito l'email completa; alcuni provider usano un nome utente separato. JMAP e Graph accedono sempre con l'indirizzo email.",
+              "placeholder": "nome@esempio.com"
+            },
+            "password": {
+              "label": "Password / password per app",
+              "description": "Conservata nell'archivio segreti dell'host; il plugin la tiene in memoria solo durante la connessione. QQ, NetEase e simili richiedono un codice di autorizzazione attivato nelle impostazioni web."
+            },
+            "smtp_username": {
+              "label": "Nome utente SMTP",
+              "description": "Solo se l'SMTP accede con un proprio nome utente; vuoto usa quello di sopra."
+            },
+            "smtp_password": {
+              "label": "Password SMTP",
+              "description": "Solo se l'SMTP ha una propria password; vuoto usa la password dell'account. Conservata nell'archivio segreti dell'host."
+            },
+            "smtp_host": {
+              "label": "Server SMTP",
+              "description": "Facoltativo: lascia vuoto per un account di sola ricezione che non può inviare posta.",
+              "placeholder": "smtp.esempio.com"
+            },
+            "smtp_port": {
+              "label": "Porta SMTP",
+              "description": "465 con TLS, 587 con STARTTLS, 25 in chiaro."
+            },
+            "smtp_security": {
+              "label": "Cifratura SMTP",
+              "description": "TLS cifra dall'inizio (consueto su 465). STARTTLS parte in chiaro e poi si attiva (587). None invia non cifrato (sconsigliato).",
+              "options": {
+                "tls": "TLS",
+                "starttls": "STARTTLS",
+                "none": "Nessuno"
+              }
+            },
+            "client_id": {
+              "label": "Client ID dell'app Azure",
+              "description": "Application (client) ID della registrazione app nel Portale di Azure. L'autorizzazione via browser avviene dentro il plugin dopo la connessione."
+            },
+            "tenant_id": {
+              "label": "Tenant di Azure",
+              "description": "\"common\" per app personali o multi-tenant, oppure l'ID / dominio del tenant della tua organizzazione."
+            },
+            "auth_mode": {
+              "label": "Autorizzazione",
+              "description": "L'accesso via browser avviene in modo interattivo dentro la finestra del plugin. Il modo solo app usa client credentials per accedere alla casella in background, senza browser.",
+              "options": {
+                "browser": "Accesso dal browser (dentro il plugin)",
+                "app": "Solo app (client credentials, in background)"
+              }
+            },
+            "client_secret": {
+              "label": "Segreto client di Azure",
+              "description": "Conservato nell'archivio segreti dell'host; il plugin lo tiene in memoria solo durante la connessione."
+            },
+            "user_id": {
+              "label": "Casella di destinazione (solo app)",
+              "description": "Object ID o UPN della casella a cui questo permesso dell'app concede l'accesso (modo solo app). Vuoto usa l'indirizzo di sopra."
+            }
+          },
+          "actions": {
+            "prefill-preset": {
+              "label": "Applica i server del provider",
+              "description": "Precompila host, porta e cifratura in entrata e SMTP del provider scelto (con \"Manuale\", dal tuo dominio email). Il clic sovrascrive i valori attuali."
+            }
+          }
         }
       }
     },
@@ -525,7 +1386,143 @@
         },
         "io.dbx.mail.connection": {
           "label": "メールアカウント",
-          "description": "DBX 接続マネージャーで IMAP/SMTP または Microsoft 365（Graph）のメールアカウントを作成。Graph はプラグイン内ブラウザー認証、またはアプリ専用アクセス（client_credentials + クライアントシークレット + メールボックスのユーザー ID）に対応。"
+          "description": "DBX の接続マネージャーからメールボックスを追加します：メールアドレスを入力し、プロバイダーを選んで「プロバイダーのサーバーを適用」でホスト・ポート・暗号化を自動入力してからテストします。IMAP / POP3 では SMTP を省略でき（空欄で受信専用）、JMAP はセッション URL でログイン、Microsoft 365 / Outlook.com（Graph）はプラグイン内で認可します。",
+          "fields": {
+            "kind": {
+              "label": "アカウントタイプ",
+              "description": "メールボックスの読み取り方法。IMAP はサーバー上にメールを残してフォルダーを同期、POP3 はダウンロードしてサーバーから削除する場合もあります、JMAP は新しいプロトコル（Fastmail など）、Graph は Microsoft 365 / Outlook.com をプラグイン内サインインでカバーします。",
+              "options": {
+                "imap": "IMAP / SMTP",
+                "pop3": "POP3 / SMTP",
+                "jmap": "JMAP",
+                "graph": "Microsoft 365 / Outlook.com（Graph）"
+              }
+            },
+            "display_name": {
+              "label": "接続名",
+              "description": "DBX の接続マネージャーとアカウント一覧に表示されます。空欄ならメールアドレスの @ より前の部分を使います。",
+              "placeholder": "仕事用メールボックス"
+            },
+            "email": {
+              "label": "メールアドレス",
+              "description": "ローカルでのアカウント識別子です。プロバイダーが「手動入力」のときは、このドメインからプロバイダーを推測します。",
+              "placeholder": "name@example.com"
+            },
+            "provider": {
+              "label": "プロバイダー",
+              "description": "プロバイダーを選び「プロバイダーのサーバーを適用」を押すとホスト・ポート・暗号化を自動入力します。「手動入力」は自動入力せず、メールドメインから推測します。",
+              "options": {
+                "custom": "手動入力（下記を記入）",
+                "gmail": "Gmail",
+                "msgraph": "Microsoft 365 / Outlook.com（Graph）",
+                "outlook": "Outlook / Microsoft 365",
+                "qq": "QQメール",
+                "exmail": "テンセント企業メール",
+                "163": "網易（NetEase）163",
+                "126": "網易（NetEase）126",
+                "yeah": "網易 yeah.net",
+                "sina": "Sinaメール",
+                "sohu": "Sohuメール",
+                "aliyun": "Aliyunメール",
+                "aliexmail": "アリババ企業メール",
+                "icloud": "iCloudメール",
+                "yahoo": "Yahoo!メール",
+                "yandex": "Yandex",
+                "zoho": "Zohoメール",
+                "fastmail": "Fastmail",
+                "gmx": "GMX",
+                "proton": "Proton Mail"
+              }
+            },
+            "host": {
+              "label": "受信サーバー",
+              "description": "IMAP は imap.example.com、POP3 は pop.example.com。DBX がこのエンドポイントを中継し、プラグインはそこへ接続します。",
+              "placeholder": "imap.example.com"
+            },
+            "port": {
+              "label": "受信ポート",
+              "description": "IMAP：TLS=993、STARTTLS=143。POP3：TLS=995、STARTTLS=110。"
+            },
+            "security": {
+              "label": "受信の暗号化",
+              "description": "TLS は最初から暗号化（993/995 が標準）。STARTTLS は平文で開始後にアップグレード。None は暗号化なし（テスト用）。",
+              "options": {
+                "tls": "TLS",
+                "starttls": "STARTTLS",
+                "none": "なし"
+              }
+            },
+            "jmap_url": {
+              "label": "JMAP セッション URL",
+              "description": "JMAP セッションリソースの HTTPS エンドポイント。Fastmail は https://api.fastmail.com/jmap。送信は JMAP 自身が行うため SMTP サーバーは不要です。",
+              "placeholder": "https://jmap.example.com/.well-known/jmap"
+            },
+            "username": {
+              "label": "ログインユーザー名",
+              "description": "通常はメールアドレス全体。一部プロバイダーは別のログイン名を使います。JMAP / Graph は常にメールアドレスでサインインします。",
+              "placeholder": "name@example.com"
+            },
+            "password": {
+              "label": "パスワード / アプリパスワード",
+              "description": "ホストのシークレットストアに保存され、プラグインは接続中のみメモリ上に保持します。QQ・網易などはウェブ設定で IMAP/POP3 を有効化し「認証コード」を使ってください。"
+            },
+            "smtp_username": {
+              "label": "SMTP ユーザー名",
+              "description": "SMTP サーバーが独自のユーザー名でログインする場合のみ入力。空欄なら上のログインユーザー名を使います。"
+            },
+            "smtp_password": {
+              "label": "SMTP パスワード",
+              "description": "SMTP サーバーが独自のパスワードを持つ場合のみ入力。空欄ならアカウントのパスワードを使います。ホストのシークレットストアに保存されます。"
+            },
+            "smtp_host": {
+              "label": "SMTP サーバー",
+              "description": "任意：空欄にすると送信できない受信専用アカウントになります。",
+              "placeholder": "smtp.example.com"
+            },
+            "smtp_port": {
+              "label": "SMTP ポート",
+              "description": "TLS=465、STARTTLS=587、平文=25。"
+            },
+            "smtp_security": {
+              "label": "SMTP の暗号化",
+              "description": "TLS は最初から暗号化（465 が標準）。STARTTLS は平文で開始後にアップグレード（587）。None は暗号化なし（非推奨）。",
+              "options": {
+                "tls": "TLS",
+                "starttls": "STARTTLS",
+                "none": "なし"
+              }
+            },
+            "client_id": {
+              "label": "Azure アプリの Client ID",
+              "description": "Azure ポータルのアプリ登録の Application (client) ID。ブラウザ認可は接続後にプラグイン内で行われます。"
+            },
+            "tenant_id": {
+              "label": "Azure テナント",
+              "description": "個人またはマルチテナントアプリは common、組織はテナント ID / ドメインを入力。"
+            },
+            "auth_mode": {
+              "label": "認可方式",
+              "description": "ブラウザサインインはプラグインのワークベンチ内で対話的に認可します。アプリのみは client credentials でブラウザなしにバックグラウンドからメールボックスへアクセスします。",
+              "options": {
+                "browser": "ブラウザでサインイン（プラグイン内）",
+                "app": "アプリのみ（client credentials・バックグラウンド）"
+              }
+            },
+            "client_secret": {
+              "label": "Azure クライアントシークレット",
+              "description": "ホストのシークレットストアに保存され、プラグインは接続中のみメモリ上に保持します。"
+            },
+            "user_id": {
+              "label": "対象メールボックス（アプリのみ）",
+              "description": "このアプリ権限がアクセスを許可されたメールボックス（Object ID または UPN）。空欄なら上のメールアドレスを使います。"
+            }
+          },
+          "actions": {
+            "prefill-preset": {
+              "label": "プロバイダーのサーバーを適用",
+              "description": "選択したプロバイダー（「手動入力」の場合はメールドメイン）から受信・SMTP サーバー、ポート、暗号化を自動入力します。クリックすると現在の値を上書きします。"
+            }
+          }
         }
       }
     },
@@ -542,7 +1539,143 @@
         },
         "io.dbx.mail.connection": {
           "label": "Conta de e-mail",
-          "description": "Crie contas de e-mail IMAP/SMTP ou Microsoft 365 (Graph) no gerenciador de conexões do DBX; o Graph permite login no navegador dentro do plugin ou acesso somente pelo app (client_credentials com client secret e ID do usuário da caixa de correio)."
+          "description": "Conecte uma caixa de correio pelo gerenciador de conexões do DBX: preencha o endereço de e-mail, escolha um provedor e clique em \"Aplicar servidores do provedor\" para preencher host, porta e criptografia, e teste. IMAP e POP3 combinam com um SMTP opcional (deixe vazio para somente receber); JMAP entra pela URL de sessão e o Microsoft 365 / Outlook.com (Graph) autoriza dentro do plugin.",
+          "fields": {
+            "kind": {
+              "label": "Tipo de conta",
+              "description": "Como a caixa é lida. IMAP mantém o e-mail no servidor e sincroniza pastas; POP3 baixa as mensagens e pode removê-las do servidor; JMAP é o protocolo moderno (Fastmail e outros); Graph cobre Microsoft 365 / Outlook.com com login dentro do plugin.",
+              "options": {
+                "imap": "IMAP / SMTP",
+                "pop3": "POP3 / SMTP",
+                "jmap": "JMAP",
+                "graph": "Microsoft 365 / Outlook.com (Graph)"
+              }
+            },
+            "display_name": {
+              "label": "Nome da conexão",
+              "description": "Aparece no gerenciador de conexões do DBX e na lista de contas; padrão é a parte antes do @ do e-mail.",
+              "placeholder": "Caixa de trabalho"
+            },
+            "email": {
+              "label": "Endereço de e-mail",
+              "description": "O endereço da caixa. Identifica a conta localmente e, com o provedor em \"Manual\", deduz o provedor pelo domínio.",
+              "placeholder": "nome@exemplo.com"
+            },
+            "provider": {
+              "label": "Provedor",
+              "description": "Escolha o provedor e clique em \"Aplicar servidores do provedor\" para preencher host, porta e criptografia. \"Manual\" não preenche sozinho: deduz pelo seu domínio de e-mail.",
+              "options": {
+                "custom": "Manual (preencha abaixo)",
+                "gmail": "Gmail",
+                "msgraph": "Microsoft 365 / Outlook.com (Graph)",
+                "outlook": "Outlook / Microsoft 365",
+                "qq": "QQ Mail",
+                "exmail": "Tencent Exmail",
+                "163": "NetEase 163",
+                "126": "NetEase 126",
+                "yeah": "NetEase yeah.net",
+                "sina": "Sina Mail",
+                "sohu": "Sohu Mail",
+                "aliyun": "Aliyun Mail",
+                "aliexmail": "Alibaba Enterprise Mail",
+                "icloud": "iCloud",
+                "yahoo": "Yahoo",
+                "yandex": "Yandex",
+                "zoho": "Zoho",
+                "fastmail": "Fastmail",
+                "gmx": "GMX",
+                "proton": "Proton Mail"
+              }
+            },
+            "host": {
+              "label": "Servidor de entrada",
+              "description": "imap.exemplo.com para IMAP, pop.exemplo.com para POP3. O DBX faz o proxy deste endpoint e o plugin se conecta por ele.",
+              "placeholder": "imap.exemplo.com"
+            },
+            "port": {
+              "label": "Porta de entrada",
+              "description": "IMAP: 993 com TLS, 143 com STARTTLS. POP3: 995 com TLS, 110 com STARTTLS."
+            },
+            "security": {
+              "label": "Criptografia de entrada",
+              "description": "TLS criptografa desde o início (comum em 993/995). STARTTLS começa em claro e depois melhora. None envia tudo sem criptografia (somente para testes).",
+              "options": {
+                "tls": "TLS",
+                "starttls": "STARTTLS",
+                "none": "Nenhum"
+              }
+            },
+            "jmap_url": {
+              "label": "URL de sessão JMAP",
+              "description": "Endpoint HTTPS do recurso de sessão JMAP; o Fastmail usa https://api.fastmail.com/jmap. O envio é feito pelo próprio JMAP, sem servidor SMTP.",
+              "placeholder": "https://jmap.exemplo.com/.well-known/jmap"
+            },
+            "username": {
+              "label": "Usuário de login",
+              "description": "Normalmente o e-mail completo; alguns provedores usam um login separado. JMAP e Graph sempre entram com o endereço de e-mail.",
+              "placeholder": "nome@exemplo.com"
+            },
+            "password": {
+              "label": "Senha / senha de app",
+              "description": "Fica no cofre de segredos do host; o plugin mantém em memória apenas enquanto conectado. QQ, NetEase e afins exigem um código de autorização ativado nas configurações web."
+            },
+            "smtp_username": {
+              "label": "Usuário SMTP",
+              "description": "Somente quando o SMTP entra com usuário próprio; vazio usa o usuário de login acima."
+            },
+            "smtp_password": {
+              "label": "Senha SMTP",
+              "description": "Somente quando o SMTP tem senha própria; vazio usa a senha da conta. Fica no cofre de segredos do host, só em memória no plugin."
+            },
+            "smtp_host": {
+              "label": "Servidor SMTP",
+              "description": "Opcional: deixe vazio para uma conta somente de recebimento, sem envio de e-mail.",
+              "placeholder": "smtp.exemplo.com"
+            },
+            "smtp_port": {
+              "label": "Porta SMTP",
+              "description": "465 com TLS, 587 com STARTTLS, 25 sem criptografia."
+            },
+            "smtp_security": {
+              "label": "Criptografia SMTP",
+              "description": "TLS criptografa desde o início (comum em 465). STARTTLS começa em claro e depois melhora (587). None envia sem criptografia (não recomendado).",
+              "options": {
+                "tls": "TLS",
+                "starttls": "STARTTLS",
+                "none": "Nenhum"
+              }
+            },
+            "client_id": {
+              "label": "Client ID do app do Azure",
+              "description": "Application (client) ID do registro de app no Portal do Azure. A autorização por navegador acontece dentro do plugin após conectar."
+            },
+            "tenant_id": {
+              "label": "Tenant do Azure",
+              "description": "\"common\" para apps pessoais ou multi-tenant, ou o ID / domínio do tenant da sua organização."
+            },
+            "auth_mode": {
+              "label": "Autorização",
+              "description": "O login pelo navegador é interativo, dentro da janela do plugin. O modo somente app usa client credentials para acessar a caixa em segundo plano, sem navegador.",
+              "options": {
+                "browser": "Login pelo navegador (dentro do plugin)",
+                "app": "Somente app (client credentials, em segundo plano)"
+              }
+            },
+            "client_secret": {
+              "label": "Segredo do cliente do Azure",
+              "description": "Fica no cofre de segredos do host; o plugin mantém em memória apenas enquanto conectado."
+            },
+            "user_id": {
+              "label": "Caixa de destino (somente app)",
+              "description": "Object ID ou UPN da caixa que esta permissão de app concede acesso (modo somente app). Vazio usa o endereço de e-mail acima."
+            }
+          },
+          "actions": {
+            "prefill-preset": {
+              "label": "Aplicar servidores do provedor",
+              "description": "Preenche host, porta e criptografia de entrada e SMTP do provedor escolhido (com \"Manual\", a partir do seu domínio). Ao clicar, os valores atuais são sobrescritos."
+            }
+          }
         }
       }
     }

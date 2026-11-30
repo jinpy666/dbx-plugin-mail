@@ -659,3 +659,57 @@ System SOCKS 系统源、SMTP 中继握手令牌）已在 §18 记录理由与�
   K5 新断言；旧 workaround（mock 账户先于 localMail）已移除。
 - 前端仅加 i18n 键与两行 switch，未跑 typecheck（src/ 归并行前端批所有；
   键名与 Record<ComposeKey, string> 七块完整覆盖，键集合以 zh 为准）。
+
+## 20. W10 富 DBX 连接表单（connection-provider，2026-11-30）
+
+DBX 宿主连接管理器里的邮件账户表单从「IMAP/Graph 二选一 + SMTP 必填」扩成
+引导式富表单：kind 四值（imap/pop3/jmap/graph）、服务商预填动作、SMTP
+可选与独立凭据、复用账户的端点重应用。字段 key 全部向后兼容（旧连接值
+原样可读），前端 src/ 未动（表单由宿主按 manifest 渲染）。
+
+### 20.1 交付清单
+
+| 模块 | 变更 |
+| --- | --- |
+| `manifest.json` | 贡献重写：`kind` 四值 select；新增 `provider` select（19 家预设 + `custom`，`visible_when` imap/pop3/jmap）；新增 `jmap_url`（必填、https:// 提示 Fastmail 端点）；新增 `smtp_username`/`smtp_password`（独立凭据，空=沿用共享）；`smtp_host` 改可选（留空=仅收信）；`username` 不再向 jmap/graph 显示；`password` 覆盖到 jmap；每字段补 description/placeholder（security 文案讲清 TLS/STARTTLS/None 端口语义）；新增 actions `prefill-preset`（`when:"create"`、`requires_valid_form:false`、`timeout_ms:15000`，ssh import-sessions 同款 shape）；贡献级 description 重写为「填邮箱 → 选服务商 → 点预填 → 测试」引导。localizations 七语 × 全部 20 字段 label/description/placeholder/options + 动作文案，全部新增 |
+| `backend/src/hostconn.rs` | `Spec` 扩 `kind/jmap_url/smtp_username/smtp_password`；`HostSession` 扩 SMTP 独立凭据（`session_smtp_pair` 供 legacy 发送路径合并回落）；`spec_from_lifecycle` 支持 pop3（host/port 同字段、端口缺省 995、provider/protocol 落 pop3）与 jmap（jmap_url 必填 http(s) 校验、邮箱即用户名、无 SMTP 区），kind 越界显式拒绝；smtp_host 可选；`connection/test` 仅收信跳过发信探测并注明「发信未测试（未配置 SMTP）」、独立凭据参与 SMTP 探测、pop3/jmap 返回引导文案；legacy connect 对 pop3/jmap 明确降级；新增 `connection/action`（`prefill-preset`：显式 provider 按键、custom 按邮箱域名、Graph 预设切 kind、清空式回填 + 覆盖语义）；单测 +7（pop3/jmap spec、SMTP 可选与独立凭据合并、预填四场景、kind/jmap 校验入 incomplete 拒绝集） |
+| `backend/src/dispatch/account.rs` | 路由 `connection/action`（引擎无关纯数据，与 `connection/test` 同定位） |
+| `backend/src/engine/hostconn.rs` | `account_args` 按 kind 映射 `MailProtocol`（Pop3/Jmap）+ `jmap_url` + `smtp_password`（add 独立位）+ `smtp_username`（连接设置）；复用分支新增 `endpoint_changed` 漂移检测（协议/jmap_url/收发端点/加密/用户名/SMTP 独立用户名），有漂移走 `add_account_password` 同邮箱编辑（server_edit 同款）；宿主来源账户（host-links 命中）编辑后删除重落的持久化密码副本维持「凭据只在内存」，向导复用账户保留；`Slot::SmtpPassword` 进内存覆盖层（空值不动已存值）；Graph 拒绝文案改为「打开邮件工作台完成 Microsoft 登录后重试」；单测 +2（pop3/jmap/独立凭据 args 映射、endpoint_changed 六分支漂移） |
+| `backend/src/sync.rs` | `test_account` 第三参 SMTP 独立凭据（None=共享凭据）+ 仅收信跳过发信探测；legacy 投递路径的 `SmtpLogin` 合并宿主会话独立凭据（空值回落） |
+| `scripts/manifest-lint.mjs` | 新增：宿主 manifest.rs 校验规则的等价 lint（13 键 deny_unknown、类型枚举、select default∈options、binding/when/variant 枚举、visible_when/required_when 形状与已声明字段引用、七语字段/动作本地化完整性与 options 键核对）。当前 manifest 全绿 |
+| `scripts/engine-check.mjs` | W10 断言 +8：prefill custom 域名匹配 QQ（imap.qq.com/993/tls + smtp.qq.com/465/tls + username 预填）、fastmail+jmap→jmap_url、未知动作 -32000、test 无 SMTP（「发信未测试（未配置 SMTP）」）、connect 仅收信成功、byConnection 首端点、端点变更重连后 core 收信端口已更新；`startImapMock` 死亡分支加 `dead` 门、K4 块前移至首个建号验证（vendor 侧 0 文件夹旁路，见 20.3） |
+| `docs/PROTOCOL_MAIL_V2.zh-CN.md` | §3 `connection/*` 行更新、`connection/action` 新行、「仍走 legacy」test 条目扩 W10 语义、降级表 +2 行（SMTP 独立凭据、端点重应用）、新增 §3.9「W10 DBX 连接表单」 |
+
+### 20.2 设计决策
+
+- **预填覆盖语义**：点按钮即明确意图，host/port/security/smtp_*/username
+  直接回填覆盖（label 与 description 已说明）；预设缺该协议字段时不清空，
+  message 引导改用 IMAP/手动填写；Graph 预设返回 `kind:"graph"` 让表单
+  展开 Azure 区。
+- **fieldValues 契约**：键必须是已声明字段、值过宿主类型校验
+  （`binding:port` 必须 1-65535）；预设无发信服务器时 `smtp_host:""` +
+  `smtp_port:0` 清空（config number 可为 0），其余清空用空串。
+- **SMTP 独立密码不回落主密码**（secret 落点独立于 `password`）；
+  「清除」宿主表单表达不了，走插件内服务器设置（协议文档降级表已记）。
+- **复用账户端点重应用**：漂移才编辑（同邮箱 = core 语义「保留 id 与
+  账户代理，重新连接校验」），无漂移维持轻刷。宿主来源账户编辑后
+  forget 持久化副本，向导复用账户保留（编辑已把持久化副本更新为宿主
+  当前值，断开仍可用，账户不失联）。
+- **legacy 引擎**：pop3/jmap 的 spec 解析两种引擎共用（单测覆盖），
+  legacy connect/test 给出「需要默认引擎」的明确降级，不硬闯 IMAP 栈。
+
+### 20.3 验证
+
+- `backend`: `cargo test` 全绿（361 项，含 W10 新增 9 项）；`cargo build` 成功。
+- `node scripts/manifest-lint.mjs` 全绿（13 键/枚举/条件引用/七语完整性）。
+- `node scripts/engine-check.mjs`（DBX_MAIL_SECRET_FILE=1）全绿（含 W10 新
+  8 断言）。
+- **存量竞态与重排（K4）**：复验发现 W9 的 K4「登录后断开」存在顺序
+  敏感的存量问题，且根因在 vendor：进程内已有过一次建号/编辑验证后，
+  死亡端点的后续 `add_account_password` 可**绕过 SELECT 检查绿灯放行**
+  （复现脚本实证：建出 0 文件夹账户——正是 K5(a) 当年修掉的回归形态，
+  未改动 HEAD 的 engine-check 也会复现，与本批无关；vendor/flectar 超
+  出本批所有权，建议 vendor 侧跟进）。插件侧处置：`startImapMock` 死亡
+  分支加 `dead` 门（登录 OK 后一律不应答，防 mock 侧竞态），并把 K4
+  块**前移到 W8 建号之前**——保持进程内第一个建号验证，语义与参数
+  不变，重排后连续 3 次全绿。

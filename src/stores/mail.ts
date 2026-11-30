@@ -258,6 +258,10 @@ export const useMail = create<MailState>((set, get) => ({
         } catch {
           /* 解析失败按未作用域打开（多账户 UI） */
         }
+        if (!scopedAccountId) {
+          // 宿主连接尚未绑定账户：给出可行动路径而不是静默多账户视图（W10）
+          toast.info(t(useUI.getState().locale, 'scope.unbound'))
+        }
       }
       const data: Bootstrap = await api.bootstrap(scopedAccountId || undefined)
       applyBootstrap(set, data)
@@ -369,7 +373,12 @@ export const useMail = create<MailState>((set, get) => ({
     try {
       const { account } = await api.accountByConnection(connectionId)
       const scoped = account?.id ?? 0
-      if (!scoped || get().connectionAccountId === scoped) return
+      if (!scoped) {
+        // 宿主连接尚未绑定账户：提示用户路径而不是静默回落多账户视图（W10）
+        toast.info(t(useUI.getState().locale, 'scope.unbound'))
+        return
+      }
+      if (get().connectionAccountId === scoped) return
       const data: Bootstrap = await api.bootstrap(scoped)
       applyBootstrap(set, data)
       set({ connectionAccountId: scoped, scope: { kind: 'all-inbox', accountId: scoped } })

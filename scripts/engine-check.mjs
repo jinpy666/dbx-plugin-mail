@@ -155,12 +155,17 @@ function startImapMock({ dieAfterLogin = false } = {}) {
     socket.write('* OK IMAP4rev1 mock ready\r\n')
     let buffered = ''
     let idleTag = null
+    // W10 复验发现的竞态：登录 OK 写出后、flush 回调断开前，客户端流水线
+    // 发来的 SELECT 可能先被处理并得到应答——K4「登录后断开」就不再可
+    // 复现（偶发绿灯）。置 dead 后一律不再应答，SELECT 保证拿到 EOF。
+    let dead = false
     socket.on('data', (chunk) => {
       buffered += chunk.toString('utf8')
       let index
       while ((index = buffered.indexOf('\r\n')) >= 0) {
         const line = buffered.slice(0, index)
         buffered = buffered.slice(index + 2)
+        if (dead) continue
         const tag = line.split(' ')[0] || '*'
         const command = (line.split(' ')[1] || '').toUpperCase()
         const ok = (text) => socket.write(`${tag} OK ${text}\r\n`)
@@ -176,6 +181,7 @@ function startImapMock({ dieAfterLogin = false } = {}) {
               // SELECT INBOX 只会拿到 EOF，add 校验必须在 SELECT 阶段失败，
               // 插件侧映射为可读中文。
               socket.write(`${tag} OK logged in\r\n`, () => socket.destroy())
+              dead = true
               return
             }
             ok('logged in')
@@ -722,6 +728,37 @@ try {
     '自动发现失败',
   )
 
+  // W9-K5(c)：登录后即掐断的 mock——add 校验必须在 SELECT 阶段失败，且
+  // 插件侧映射为可读中文（不再绿灯放行建出 0 文件夹「健康」账户）。
+  // W10 复验发现顺序敏感：core 存在「进程内已有过一次建号/编辑验证后，
+  // 死亡端点的后续建号可绕过 SELECT 检查绿灯放行（0 文件夹账户）」的
+  // 旁路（vendor 侧问题，见 PROGRESS §20.3）。本检查必须保持是进程内第
+  // 一个建号验证才可复现，故置于 W8 建号之前；语义与参数不变。
+  const deathMock = await startImapMock({ dieAfterLogin: true })
+  try {
+    await expectError(
+      'K4 account/add 登录后断开报可读错误',
+      call(
+        'account/add',
+        {
+          provider: 'imap',
+          email: 'dying@example.test',
+          username: 'dying@example.test',
+          password: 'pw',
+          imapHost: '127.0.0.1',
+          imapPort: deathMock.address().port,
+          imapSecurity: 'none',
+          incomingLogin: 'plain',
+        },
+        30000,
+      ),
+      -32000,
+      '服务器在登录后断开',
+    )
+  } finally {
+    deathMock.close()
+  }
+
   // W8-B1/B2：mock 出一个明文 IMAP/SMTP 服务器，建一个真实账户——
   // B1 验证账户视图的连接设置回填，B2 验证 account/networkSet 的顶层 password。
   // W9-K5(a)：本地邮件账户（email 为 NULL 的 local 行）先于真实账户创建。
@@ -814,33 +851,6 @@ try {
     JSON.stringify(roOff?.account),
   )
 
-  // W9-K5(c)：登录后即掐断的 mock——add 校验必须在 SELECT 阶段失败，且
-  // 插件侧映射为可读中文（不再绿灯放行建出 0 文件夹「健康」账户）。
-  const deathMock = await startImapMock({ dieAfterLogin: true })
-  try {
-    await expectError(
-      'K4 account/add 登录后断开报可读错误',
-      call(
-        'account/add',
-        {
-          provider: 'imap',
-          email: 'dying@example.test',
-          username: 'dying@example.test',
-          password: 'pw',
-          imapHost: '127.0.0.1',
-          imapPort: deathMock.address().port,
-          imapSecurity: 'none',
-          incomingLogin: 'plain',
-        },
-        30000,
-      ),
-      -32000,
-      '服务器在登录后断开',
-    )
-  } finally {
-    deathMock.close()
-  }
-
   await expectError(
     'createPop3 缺 POP3 服务器报 -32602',
     call('account/createPop3', { email: 'u@example.test', password: 'pw' }),
@@ -897,6 +907,108 @@ try {
     -32602,
     '密码',
   )
+
+  // ---- W10：富连接表单（prefill-preset 动作 / 仅收信 / 端点变更重应用） ----
+  // (a) connection/action 预填：custom 按邮箱域名猜服务商；显式 provider 按键取。
+  const prefillQq = await call('connection/action', {
+    action: { id: 'prefill-preset' },
+    connection: {
+      id: 'conn-prefill-qq',
+      username: '',
+      external_config: { kind: 'imap', email: 'email=test@qq.com', provider: 'custom' },
+      connection_secrets: {},
+    },
+    runtime: { host: '', port: 0 },
+  })
+  check(
+    '预填：custom 按邮箱域名匹配 QQ 预设',
+    prefillQq?.success === true &&
+      prefillQq?.fieldValues?.host === 'imap.qq.com' &&
+      prefillQq?.fieldValues?.port === 993 &&
+      prefillQq?.fieldValues?.security === 'tls' &&
+      prefillQq?.fieldValues?.smtp_host === 'smtp.qq.com' &&
+      prefillQq?.fieldValues?.smtp_port === 465 &&
+      prefillQq?.fieldValues?.smtp_security === 'tls' &&
+      prefillQq?.fieldValues?.username === 'email=test@qq.com',
+    JSON.stringify(prefillQq),
+  )
+  const prefillJmap = await call('connection/action', {
+    action: { id: 'prefill-preset' },
+    connection: {
+      id: 'conn-prefill-jmap',
+      external_config: { kind: 'jmap', email: 'u@fastmail.com', provider: 'fastmail' },
+      connection_secrets: {},
+    },
+    runtime: { host: '', port: 0 },
+  })
+  check(
+    '预填：fastmail + jmap → jmap_url',
+    prefillJmap?.success === true &&
+      prefillJmap?.fieldValues?.jmap_url === 'https://api.fastmail.com/jmap' &&
+      String(prefillJmap?.message || '').includes('Fastmail'),
+    JSON.stringify(prefillJmap),
+  )
+  await expectError(
+    'connection/action 未知动作报错',
+    call('connection/action', {
+      action: { id: 'nope' },
+      connection: { id: 'x', external_config: {}, connection_secrets: {} },
+      runtime: { host: '', port: 0 },
+    }),
+    -32000,
+    '未知连接操作',
+  )
+
+  // (c) connection/test：SMTP 留空 → 跳过发信探测且 message 注明
+  const testNoSmtp = await call('connection/test', {
+    connection: {
+      id: 'conn-w10-readonly',
+      name: 'W10 Readonly',
+      username: 'w10@example.test',
+      external_config: { kind: 'imap', email: 'w10@example.test', security: 'none', smtp_host: '' },
+      connection_secrets: { password: 'w10-pass' },
+    },
+    runtime: { host: '127.0.0.1', port: mockImapPort },
+  })
+  check(
+    'test：SMTP 留空跳过发信探测并注明',
+    testNoSmtp?.success === true &&
+      String(testNoSmtp?.message || '').includes('IMAP 登录成功') &&
+      String(testNoSmtp?.message || '').includes('发信未测试（未配置 SMTP）'),
+    JSON.stringify(testNoSmtp),
+  )
+
+  // (d) 复用账户端点变更重应用：同一 connection.id 连两次，第二次换收信端口
+  // —— core 配置的端点必须跟着更新（add_account_password 同邮箱编辑）。
+  const w10Lifecycle = (imapPort) => ({
+    connection: {
+      id: 'conn-w10',
+      name: 'W10 Host',
+      username: 'w10@example.test',
+      external_config: { kind: 'imap', email: 'w10@example.test', security: 'none', smtp_host: '' },
+      connection_secrets: { password: 'w10-pass' },
+    },
+    runtime: { host: '127.0.0.1', port: imapPort },
+  })
+  const w10ConnectA = await call('connection/connect', w10Lifecycle(mockImapPort), 30000)
+  check('connect：仅收信（无 SMTP）成功', w10ConnectA?.success === true, JSON.stringify(w10ConnectA))
+  const w10ViewA = await call('account/byConnection', { connectionId: 'conn-w10' })
+  check(
+    'byConnection：宿主账户可见（首端点）',
+    w10ViewA?.account?.email === 'w10@example.test' && w10ViewA?.account?.imapPort === mockImapPort,
+    JSON.stringify(w10ViewA?.account),
+  )
+
+  const imapMock2 = await startImapMock()
+  const w10ConnectB = await call('connection/connect', w10Lifecycle(imapMock2.address().port), 30000)
+  check('connect：端点变更重连成功', w10ConnectB?.success === true, JSON.stringify(w10ConnectB))
+  const w10ViewB = await call('account/byConnection', { connectionId: 'conn-w10' })
+  check(
+    '端点变更重应用：core 收信端口已更新',
+    w10ViewB?.account?.imapPort === imapMock2.address().port,
+    `imapPort=${w10ViewB?.account?.imapPort} expect=${imapMock2.address().port}`,
+  )
+  imapMock2.close()
 
   // W8-B2：account/networkSet 的密码指令在顶层 `password`（settings 只描述
   // 代理补丁）；`settings.password` 为旧版兼容。

@@ -67,6 +67,9 @@ pub fn route(app: &Arc<App>, method: &str, params: &Value) -> Option<RpcResult> 
         "connection/test" => Some(Ok(hostconn::test(Arc::clone(app), params))),
         "connection/connect" => Some(connection_connect(app, params)),
         "connection/disconnect" => Some(connection_disconnect(app, params)),
+        // W10：宿主连接表单的自定义动作（当前 prefill-preset）。引擎无关的
+        // 纯本地数据查找，与 connection/test 同一定位，legacy/flectar 共用。
+        "connection/action" => Some(connection_action(params)),
         _ => None,
     }
 }
@@ -225,6 +228,11 @@ fn connection_disconnect(app: &Arc<App>, params: &Value) -> RpcResult {
     } else {
         Ok(hostconn::disconnect(Arc::clone(app), params)?)
     }
+}
+
+/// `connection/action`：纯数据动作（prefill-preset），不依赖引擎与 app 状态。
+fn connection_action(params: &Value) -> RpcResult {
+    Ok(hostconn::action(params)?)
 }
 
 /* ---------------- B6：账户深度与存储/导入 ---------------- */
