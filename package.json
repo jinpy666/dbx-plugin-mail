@@ -1,7 +1,7 @@
 {
   "name": "mail",
   "private": true,
-  "version": "0.1.16",
+  "version": "0.1.17",
   "type": "module",
   "description": "邮箱（io.dbx.mail）：本地优先的多账户邮件工作台，DBX 插件",
   "license": "AGPL-3.0-only",
@@ -10,6 +10,9 @@
     "build": "vite build",
     "preview": "vite preview",
     "typecheck": "tsc --noEmit",
+    "lint:manifest": "node scripts/manifest-lint.mjs",
+    "test": "cargo test --manifest-path backend/Cargo.toml",
+    "check": "npm run typecheck && npm run lint:manifest && npm run test",
     "backend:dev": "cargo build --manifest-path backend/Cargo.toml",
     "backend": "cargo build --release --manifest-path backend/Cargo.toml",
     "sidecar-check": "node scripts/sidecar-check.mjs",
