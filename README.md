@@ -26,7 +26,7 @@
 从 [Releases](https://github.com/jinpy666/dbx-plugin-mail/releases) 下载对应平台的
 `io.dbx.mail-<版本>-<平台>.dbxp`（`windows-x64` / `linux-x64` / `linux-arm64` / `darwin-x64` / `darwin-arm64`，
 由 CI 在各自原生 runner 上构建），或在 DBX 的插件商店里搜索「邮件 / DBX Mail」。
-当前版本 **0.1.5**（五平台未签名包）。
+最新版本与更新说明见 Releases 页（五平台未签名包）。
 
 ![三栏工作台](screenshots/01-inbox.png)
 

@@ -2,7 +2,7 @@
 
 日期：2026-11-28
 分支基线：`feat/flectar-engine-p1`
-上游：`flectar/mail @ f62d700b627ee195a29674cf7c02b4a8dc25c202`
+上游：`flectar/mail @ f825d45cd422284e9ed9dad3e20662157f57f107`（与 `vendor/flectar/UPSTREAM.md` 一致；本文早期版本写的 `f62d700…` 在上游不存在，已更正）
 核心：`flectar-mail-core 0.2.29`（+ 补丁 `jmap-client 0.4.2`）
 
 对标证据：

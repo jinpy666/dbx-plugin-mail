@@ -2,9 +2,9 @@
 name = "dbx-mail-migrate"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.88"
+rust-version = "1.89"
 description = "DBX Mail legacy SQLite reader and migration report generator (P1: read-only)"
-license = "GPL-3.0-or-later"
+license = "AGPL-3.0-only"
 publish = false
 
 [[bin]]

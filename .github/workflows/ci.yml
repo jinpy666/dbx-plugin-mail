@@ -1,0 +1,61 @@
+# 仓库门禁：push / PR 上跑类型检查、manifest 七语检查与后端测试。
+# 发布仍走 plugin-release.yml（只在 Release published 时触发，不含任何测试）。
+name: Mail plugin CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+# 同一分支/PR 只留一条：被新提交取代的 PR 运行直接取消，main 上的运行保留。
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    name: Typecheck, manifest lint, backend tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: npm
+      # 依赖（flectar-mail-sync-*）要求 rustc ≥ 1.92，所以不固定到更旧的版本；
+      # backend/Cargo.toml 的 rust-version 与此一致。
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: backend
+      # keyring 的 sync-secret-service 后端要链接 libdbus（与 plugin-release.yml 一致）
+      - name: Install Linux system libraries
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libdbus-1-dev pkg-config
+      - run: npm ci --no-audit --no-fund
+      - run: npm run typecheck
+      - run: npm run lint:manifest
+      # --locked：Cargo.lock 与清单不一致就失败，而不是悄悄改锁文件。
+      - run: cargo test --manifest-path backend/Cargo.toml --locked
+
+  # 邮件正文净化的 XSS 回归（恶意邮件载荷必须不执行）。单独成 job：它依赖浏览器，
+  # 环境问题不应遮住上面的类型/后端结果。ubuntu-24.04 runner 自带 google-chrome-stable。
+  xss-regression:
+    name: Mail body sanitizer (XSS) regression
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      CHROMIUM_PATH: /usr/bin/google-chrome-stable
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: npm
+      - run: npm ci --no-audit --no-fund
+      - run: npm run build
+      - run: npm run sanitize-check
