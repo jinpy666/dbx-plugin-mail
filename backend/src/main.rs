@@ -311,7 +311,10 @@ fn main() {
         engine_error: Mutex::new(engine_error),
     });
 
-    start_workers(app.clone());
+    // 引擎在跑时旧库里的账户已由引擎接管（迁移后旧行仍留在 legacy 库），
+    // legacy 同步循环若继续跑会对同一邮箱重复连接；引擎没起来（回退 legacy）才需要它。
+    let legacy_sync = app.engine.lock().map(|engine| engine.is_none()).unwrap_or(true);
+    start_workers(app.clone(), legacy_sync);
     // 默认引擎启动后把旧库账户与授权迁进 core（后台，不阻塞首包）。
     engine::migrate::spawn(Arc::clone(&app));
     // 代理配置兜底 tick：每 60s 从 core 重放全局代理配置（值不变零开销）。
@@ -336,7 +339,9 @@ fn resolve_data_dir() -> PathBuf {
 
 /* ---------------- 后台任务 ---------------- */
 
-fn start_workers(app: Arc<App>) {
+/// `legacy_sync` 为 false（flectar 引擎在跑）时只保留发件箱投递——旧库里迁移前排
+/// 队的邮件仍要发出去，但旧库账户的同步归引擎管，不能再跑一遍。
+fn start_workers(app: Arc<App>, legacy_sync: bool) {
     // 发件箱投递
     {
         let app = Arc::clone(&app);
@@ -344,6 +349,10 @@ fn start_workers(app: Arc<App>) {
             compose::process_due(Arc::clone(&app));
             std::thread::sleep(Duration::from_secs(2));
         });
+    }
+
+    if !legacy_sync {
+        return;
     }
 
     // 定时同步：启动先立即跑一轮（打开即同步），之后每 45s 检查、按间隔触发；
@@ -446,18 +455,40 @@ fn serve(app: Arc<App>) {
         }
 
         let app = Arc::clone(&app);
-        workers.push(std::thread::spawn(move || match dispatch(&app, &method, &params) {
-            Ok(result) => write_message(&json!({ "jsonrpc": "2.0", "id": id, "result": result })),
-            Err(error) => write_message(&json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "error": { "code": error.code, "message": error.message }
-            })),
+        // 已结束的线程句柄及时回收，否则长会话里 workers 会随请求数无限增长。
+        workers.retain(|worker: &std::thread::JoinHandle<()>| !worker.is_finished());
+        workers.push(std::thread::spawn(move || {
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                dispatch(&app, &method, &params)
+            }));
+            write_message(&outcome_message(id, &method, outcome));
         }));
     }
 
     for worker in workers {
         let _ = worker.join();
+    }
+}
+
+/// 把一次分发的结果（含 panic）装成 JSON-RPC 响应。handler panic 也必须回包：
+/// 线程悄悄死掉的话，宿主只能干等到请求超时，用户看到的是「卡住」而不是错误。
+fn outcome_message(id: Value, method: &str, outcome: std::thread::Result<RpcResult>) -> Value {
+    match outcome {
+        Ok(Ok(result)) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+        Ok(Err(error)) => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": { "code": error.code, "message": error.message }
+        }),
+        Err(_) => {
+            eprintln!("[dbx-mail] 方法 {method} 处理时 panic（已回包为内部错误）");
+            let error = RpcError::internal(format!("内部错误：{method} 异常终止，请重试"));
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": error.code, "message": error.message }
+            })
+        }
     }
 }
 
@@ -1225,12 +1256,23 @@ mod engine_routing_tests {
         assert_eq!(missing.code, -32602);
 
         // 合法 GUID：core 建好回环监听并给出 common 授权 URL。
-        let begin = dispatch(
-            &app,
-            "account/oauthBegin",
-            &json!({ "tenantId": "common", "clientId": "11111111-2222-3333-4444-555555555555" }),
-        )
-        .unwrap();
+        let begin_params =
+            json!({ "tenantId": "common", "clientId": "11111111-2222-3333-4444-555555555555" });
+        let mut attempts = 0;
+        let begin = loop {
+            match dispatch(&app, "account/oauthBegin", &begin_params) {
+                Ok(value) => break value,
+                // core 的 OAuth 应用凭据是进程级全局：同进程并行的其它测试启动引擎或保存
+                // 设置时会把它覆盖成空值（生产里一个进程只有一个引擎，没有这个竞争）。
+                // begin 每次都会重新登记 client id，有限次重试即可越过这个窗口；真正的
+                // 回归（始终登记不上）会把重试耗尽并让测试失败。
+                Err(error) if error.message.contains("no app keys") && attempts < 50 => {
+                    attempts += 1;
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(error) => panic!("account/oauthBegin 失败：{error:?}"),
+            }
+        };
         let url = begin["authorizeUrl"].as_str().unwrap_or_default();
         let state = begin["state"].as_str().unwrap_or_default();
         assert!(url.contains("login.microsoftonline.com/common/oauth2/v2.0/authorize"), "{url}");
@@ -1355,5 +1397,34 @@ mod engine_routing_tests {
         assert_eq!(status["started"], false);
         assert_eq!(status["events"], false);
         assert_eq!(status["accounts"], 0);
+    }
+}
+
+#[cfg(test)]
+mod outcome_message_tests {
+    use super::*;
+
+    #[test]
+    fn success_and_rpc_error_keep_their_shape() {
+        let ok = outcome_message(json!(7), "mail/list", Ok(Ok(json!({ "n": 1 }))));
+        assert_eq!(ok["id"], 7);
+        assert_eq!(ok["result"]["n"], 1);
+        assert!(ok.get("error").is_none());
+
+        let err = outcome_message(json!("a"), "mail/list", Ok(Err(RpcError::invalid("bad"))));
+        assert_eq!(err["id"], "a");
+        assert_eq!(err["error"]["code"], -32602);
+        assert_eq!(err["error"]["message"], "bad");
+    }
+
+    #[test]
+    fn a_panicking_handler_still_gets_an_error_reply() {
+        let outcome = std::panic::catch_unwind(|| -> RpcResult { panic!("boom") });
+        let message = outcome_message(json!(9), "mail/get", outcome);
+        // 回包必须带上原请求 id，宿主才能把它配对到挂起的调用上。
+        assert_eq!(message["id"], 9);
+        assert_eq!(message["error"]["code"], -32000);
+        assert!(message["error"]["message"].as_str().unwrap().contains("mail/get"));
+        assert!(message.get("result").is_none());
     }
 }

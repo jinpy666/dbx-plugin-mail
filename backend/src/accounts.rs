@@ -479,6 +479,35 @@ pub fn remove(app: Arc<App>, params: &Value) -> Result<Value, String> {
     Ok(json!({ "deleted": true }))
 }
 
+/// 按邮箱清掉 legacy 库里的同名账户（行、凭据、原始邮件缓存），返回清掉的个数。
+///
+/// flectar 引擎删账户时调用：迁移只复制、不删 legacy 行，而 `migrate::run` 靠
+/// 「core 里没有这个邮箱」判断要不要导入——旧行留着，已删除的账户下次启动就会连同
+/// 旧凭据被重新导入。
+pub fn remove_by_email(app: &Arc<App>, email: &str) -> usize {
+    let wanted = email.trim();
+    if wanted.is_empty() {
+        return 0;
+    }
+    let ids: Vec<i64> = {
+        let conn = app.db();
+        db::account_list(&conn)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|account| account.email.trim().eq_ignore_ascii_case(wanted))
+            .map(|account| account.id)
+            .collect()
+    };
+    let mut removed = 0;
+    for id in ids {
+        match remove(Arc::clone(app), &json!({ "id": id })) {
+            Ok(_) => removed += 1,
+            Err(error) => eprintln!("[dbx-mail] 清理旧库账户 {id} 失败：{error}"),
+        }
+    }
+    removed
+}
+
 /// 连接检测（不写库）
 pub fn test(app: Arc<App>, params: &Value) -> Result<Value, String> {
     let account = account_from_params(params, 0)?;
@@ -706,6 +735,38 @@ mod update_guard_tests {
         };
         let conn = app.db();
         crate::db::account_insert(&conn, &account, "").unwrap()
+    }
+
+    #[test]
+    fn remove_by_email_purges_row_secrets_and_raw_cache() {
+        // 引擎删账户时必须同步清掉 legacy 同名账户：否则 migrate::run 看到「core 里没有这个
+        // 邮箱」就会在下次启动把已删除的账户连同凭据重新导入。
+        std::env::set_var("DBX_MAIL_SECRET_FILE", "1");
+        let app = test_app("purge-by-email");
+        let id = insert_account(&app, "imap", "password");
+        app.secrets.save("mail:alice@example.com", "pw").unwrap();
+        let raw = app.data_dir.join("raw").join(id.to_string());
+        std::fs::create_dir_all(&raw).unwrap();
+        std::fs::write(raw.join("1.eml"), "x").unwrap();
+
+        // 邮箱比较不分大小写、忽略首尾空白（core 与 legacy 的大小写写法可能不同）。
+        assert_eq!(remove_by_email(&app, "  ALICE@example.com "), 1);
+
+        assert!(crate::db::account_get(&app.db(), id).unwrap().is_none());
+        assert_eq!(app.secrets.load("mail:alice@example.com").unwrap(), "");
+        assert!(!raw.exists(), "原始邮件缓存目录应一并删除");
+        // 幂等：第二次什么都不剩，也不报错。
+        assert_eq!(remove_by_email(&app, "alice@example.com"), 0);
+    }
+
+    #[test]
+    fn remove_by_email_leaves_other_addresses_alone() {
+        std::env::set_var("DBX_MAIL_SECRET_FILE", "1");
+        let app = test_app("purge-other");
+        let id = insert_account(&app, "imap", "password");
+        assert_eq!(remove_by_email(&app, "bob@example.com"), 0);
+        assert_eq!(remove_by_email(&app, "   "), 0);
+        assert!(crate::db::account_get(&app.db(), id).unwrap().is_some());
     }
 
     #[test]

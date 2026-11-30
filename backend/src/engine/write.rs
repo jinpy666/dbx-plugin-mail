@@ -331,20 +331,23 @@ pub fn account_update(app: &Arc<App>, handle: &EngineHandle, params: &Value) -> 
 }
 
 /// `account/remove`：core 删账户 + 清掉 SecretStore 里该账户的 `engine:`
-/// 固定槽位（带连接 id 的 CalDAV 槽位 core 删连接时自行处理）。
+/// 固定槽位（带连接 id 的 CalDAV 槽位 core 删连接时自行处理）。同邮箱的 legacy
+/// 旧行/旧凭据也要一并清，否则下次启动 `migrate::run` 会把已删除的账户导回来。
 pub fn account_remove(app: &Arc<App>, handle: &EngineHandle, params: &Value) -> RpcResult {
     let id = param_int(params, "id", 0);
     if id <= 0 {
         return Err(RpcError::invalid("缺少账户 ID"));
     }
     let core = handle.core();
-    app.rt.block_on(async {
-        let exists = core
+    let removed_email = app.rt.block_on(async {
+        let listed_email = core
             .list_accounts()
             .await
             .map_err(|error| core_error("读取账户失败", error))?
             .iter()
-            .any(|account| account.id == id)
+            .find(|account| account.id == id)
+            .map(|account| account.email.clone());
+        let exists = listed_email.is_some()
             // 「本地邮件」不在账户列表里（core 过滤 local 行），按 id 兜底：
             // K1 评审的毒行（local 与真实账户共存）要能按 localMail 返回的
             // id 删除。
@@ -354,10 +357,14 @@ pub fn account_remove(app: &Arc<App>, handle: &EngineHandle, params: &Value) -> 
         }
         core.remove_account(id)
             .await
-            .map_err(|error| core_error("删除账户失败", error))
+            .map_err(|error| core_error("删除账户失败", error))?;
+        Ok::<_, RpcError>(listed_email)
     })?;
     for slot in credentials::fixed_slots() {
         app.secrets.delete(&credentials::reference(id, slot));
+    }
+    if let Some(email) = removed_email {
+        crate::accounts::remove_by_email(app, &email);
     }
     // 账户没了，宿主连接绑定也不能留着（否则 byConnection 会指向空号）。
     super::hostconn::forget_account(app, id);
