@@ -713,3 +713,67 @@ DBX 宿主连接管理器里的邮件账户表单从「IMAP/Graph 二选一 + SM
   分支加 `dead` 门（登录 OK 后一律不应答，防 mock 侧竞态），并把 K4
   块**前移到 W8 建号之前**——保持进程内第一个建号验证，语义与参数
   不变，重排后连续 3 次全绿。
+
+## 21. W11：服务商预制即免填服务器（连接表单字段隐藏 + 后端派生）
+
+### 21.1 问题
+
+W10 把连接表单扩到四协议 + 19 家预制，但「选厂商」只是给
+`prefill-preset` 动作提供输入：服务器字段仍全部可见、仍需点按钮或手填。
+用户实测反馈：**选了厂商没有默认填充，预制就不该再手填，应该隐藏**。
+
+### 21.2 方案（后端权威派生 + 表单条件隐藏）
+
+- **后端派生（权威）**：`hostconn::spec_from_lifecycle` 新增预制分支——
+  `provider` 为具体厂商 key（非空、非 `custom`）时，收信主机/端口/加密、
+  SMTP 主机/端口/加密、登录名（= 完整邮箱）全部由
+  `accounts::preset_by_key`（新增）取预制决定，**忽略**宿主表单里同名
+  config 的旧值/默认值；独立 SMTP 凭据强制置空（回落账户凭据）。
+  Manual（`custom`）路径语义完全不变（runtime 端点优先、端口按协议兜底）。
+  `connection/test`、legacy `connection/connect`、引擎
+  `engine/hostconn.rs::connect` 三处共用同一解析，一次改动双引擎生效。
+- **预制缺协议的引导**：Graph 预制 + IMAP/POP3/JMAP → 明确提示切到
+  Graph 类型在插件内授权；无 POP3（Fastmail/Yahoo/iCloud/Proton）→
+  提示改 IMAP 或 Manual；无公开 JMAP（除 Fastmail）→ 提示改 IMAP/Manual；
+  未知 provider key → 提示从列表选或选 Manual。
+- **表单隐藏（体验）**：`host`/`port`/`security`/`username`/`smtp_username`/
+  `smtp_password`/`smtp_host`/`smtp_port`/`smtp_security` 的 `visible_when`
+  改为 `all_of(kind ∈ {imap,pop3}, provider == custom)`；`jmap_url` 改为
+  `all_of(kind == jmap, provider == custom)`。预制模式下表单只剩
+  名称/类型/邮箱地址/服务商/密码，`保存并连接` 直接可用。
+  宿主语义已核实：隐藏字段不参与必填校验（`ConnectionDialog.vue`
+  `pluginVisible && pluginRequired`），编辑旧连接时字段值读取带
+  `field.default` 回退，不会被误隐藏。
+- **文案**：contribution 描述、provider 字段描述、`prefill-preset` 动作
+  （改名「自动填入服务器/Autofill servers」，说明仅 Manual 有用）七语重写，
+  `en` 语言包镜像顶层文案。
+- **保留 prefill 动作**：Manual 模式下按邮箱域名猜服务商仍有用；预制模式
+  下服务器自动配置，该按钮无副作用（值相同）。
+
+### 21.3 验证
+
+- `backend`: `cargo test` **364 项全绿**（新增 4 项：预制派生 imap/pop3/jmap、
+  缺协议与未知 key 的可操作报错、预制模式忽略手填旧值 + Manual 不受影响）。
+- `npm run typecheck`、`npm run engine-check` 全绿；`manifest-lint` 全绿
+  （组合条件形状 + 引用字段 + 七语完整性）。
+- **宿主真实求值器**：用 `host/apps/desktop/src/lib/plugins/
+  pluginFieldConditions.ts`（tsx 直跑）对 manifest 断言 14 项全过：
+  imap/gmail 与 pop3/qq 服务器字段全隐藏、必填只剩 email/password、
+  jmap/fastmail 隐藏 jmap_url、Manual 全可见且必填、graph 隐藏 provider
+  与服务器区。
+- **宿主真机（隔离 app-data）**：`shared/host-e2e/install.sh dbx-mail
+  --reinstall` + `launch.sh`，新建连接 → 插件 → 邮箱账户：新文案渲染、
+  Manual 模式服务器字段全可见、服务商下拉 19 项、切到 Gmail 后
+  **收信服务器/端口/加密/登录用户名/SMTP 区全部消失**，只剩「邮箱密码 /
+  授权码」，保存按钮可用。
+- e2e 环境注记：测试 bundle 的 `CFBundleShortVersionString` 需与宿主
+  checkout 对齐（0.6.76），否则 `>=0.6.59` 兼容门拦截安装；bundle 外壳
+  被外部清理后按 `host/target/debug/dbx` + Info.plist 重建即可。
+  宿主 headless 下拉在后台键盘操作下「选中后浮层不自动收起」是宿主
+  webview 组件的既有行为，不影响选中值与本插件逻辑。
+
+### 21.4 未做 / 后续
+
+- 版本未升（仍 0.1.15）；下一版发 v0.1.16 时随正式发布带出。
+- 预制模式下「仅收信」不可选（预制一律带官方 SMTP）；需要仅收信请选
+  Manual 并留空 SMTP——文案已写明。

@@ -118,6 +118,11 @@ pub fn preset_for(email: &str) -> Option<ProviderPreset> {
     })
 }
 
+/// 按预制 key 精确查找（宿主连接表单 provider 字段的取值即这里的 key）
+pub fn preset_by_key(key: &str) -> Option<ProviderPreset> {
+    presets().into_iter().find(|preset| preset.key == key)
+}
+
 /// 从请求参数构造账户（不含密码）
 pub fn account_from_params(params: &Value, id: i64) -> Result<Account, String> {
     let email = crate::param_str(params, "email").trim().to_string();

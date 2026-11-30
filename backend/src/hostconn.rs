@@ -298,10 +298,28 @@ pub fn spec_from_lifecycle(params: &Value) -> Result<Spec, String> {
     // ---- kind=jmap：没有收信主机/端口，走 jmap_url 会话发现；发信由 JMAP ----
     // ---- 自身的 EmailSubmission 完成，无 SMTP 区（与向导 createJmap 一致） ----
     if kind == "jmap" {
-        let jmap_url = config_text(connection, "jmap_url");
-        if jmap_url.is_empty() {
-            return Err("请填写 JMAP 服务地址".into());
-        }
+        // 服务商预制（W11）：选了具体厂商时端点由预制决定（表单在预制
+        // 模式下隐藏 jmap_url），没有公开 JMAP 的厂商给出可操作指引。
+        let provider_key = config_text(connection, "provider");
+        let jmap_url = if provider_key.is_empty() || provider_key == "custom" {
+            let value = config_text(connection, "jmap_url");
+            if value.is_empty() {
+                return Err("请填写 JMAP 服务地址".into());
+            }
+            value
+        } else {
+            let preset = accounts::preset_by_key(&provider_key).ok_or_else(|| {
+                format!("未知服务商：{provider_key}，请从列表选择厂商或选「Manual」手动填写")
+            })?;
+            let url = preset.jmap_url.clone();
+            if url.is_empty() {
+                return Err(format!(
+                    "{} 未提供公开 JMAP 服务，请把账户类型改回 IMAP 或选「Manual」手动填写",
+                    preset.label
+                ));
+            }
+            url
+        };
         if !(jmap_url.starts_with("https://") || jmap_url.starts_with("http://")) {
             return Err("JMAP 服务地址需以 http(s):// 开头".into());
         }
@@ -363,12 +381,49 @@ pub fn spec_from_lifecycle(params: &Value) -> Result<Spec, String> {
     // ---- kind=imap / pop3：收信端点共用 binding host/port 字段， ----
     // ---- runtime.*（宿主代理后的最终逻辑端点）优先，connection 兜底 ----
     let runtime = obj(params, "runtime");
-    let incoming_host = {
-        let value = text(runtime, "host");
-        if value.is_empty() {
-            text(connection, "host")
+    // 服务商预制（W11）：provider 选了具体厂商（非 Manual）时，服务器
+    // 拓扑全部由预制决定——预制模式下表单隐藏了这些字段，邮箱 + 密码即
+    // 完整录入；Manual（custom）保持完全手动。预制一律用完整邮箱登录、
+    // 发信沿用账户密码；需要「仅收信」请选 Manual 并把 SMTP 留空。
+    let preset = {
+        let provider_key = config_text(connection, "provider");
+        if provider_key.is_empty() || provider_key == "custom" {
+            None
         } else {
-            value
+            let preset = accounts::preset_by_key(&provider_key).ok_or_else(|| {
+                format!("未知服务商：{provider_key}，请从列表选择厂商或选「Manual」手动填写")
+            })?;
+            if preset.provider == "graph" {
+                return Err(format!(
+                    "{} 走 Graph 授权：请把账户类型切换到「Microsoft 365 / Outlook.com (Graph)」，在插件内完成授权",
+                    preset.label
+                ));
+            }
+            Some(preset)
+        }
+    };
+    let incoming_host = match &preset {
+        Some(preset) => {
+            let host = if kind == "pop3" {
+                preset.pop3_host.clone()
+            } else {
+                preset.imap_host.clone()
+            };
+            if host.is_empty() {
+                return Err(format!(
+                    "{} 未提供 POP3 服务，请把账户类型改回 IMAP 或选「Manual」手动填写",
+                    preset.label
+                ));
+            }
+            host
+        }
+        None => {
+            let value = text(runtime, "host");
+            if value.is_empty() {
+                text(connection, "host")
+            } else {
+                value
+            }
         }
     };
     if incoming_host.is_empty() {
@@ -378,28 +433,51 @@ pub fn spec_from_lifecycle(params: &Value) -> Result<Spec, String> {
             "缺少 IMAP 服务器地址".into()
         });
     }
-    let incoming_port = {
-        let value = if number(runtime, "port") > 0 {
-            number(runtime, "port")
-        } else {
-            number(connection, "port")
-        };
-        // 缺省按协议取常规 TLS 端口（IMAP 993 / POP3 995）
-        if value > 0 {
-            value
-        } else if kind == "pop3" {
-            995
-        } else {
-            993
+    let incoming_port = match &preset {
+        Some(preset) => {
+            let port = if kind == "pop3" {
+                preset.pop3_port
+            } else {
+                preset.imap_port
+            };
+            if port > 0 {
+                port
+            } else if kind == "pop3" {
+                995
+            } else {
+                993
+            }
         }
-        .clamp(1, 65535)
-    } as u16;
+        None => {
+            let value = if number(runtime, "port") > 0 {
+                number(runtime, "port")
+            } else {
+                number(connection, "port")
+            };
+            // 缺省按协议取常规 TLS 端口（IMAP 993 / POP3 995）
+            if value > 0 {
+                value
+            } else if kind == "pop3" {
+                995
+            } else {
+                993
+            }
+            .clamp(1, 65535) as u16
+        }
+    };
 
-    let username = text(connection, "username");
+    let username = match &preset {
+        // 预制一律用完整邮箱地址登录（与向导预设行为一致）
+        Some(_) => email.clone(),
+        None => {
+            let value = text(connection, "username");
+            if value.is_empty() {
+                return Err("请填写登录用户名".into());
+            }
+            value
+        }
+    };
 
-    if username.is_empty() {
-        return Err("请填写登录用户名".into());
-    }
     let password = secret_text(connection, "password");
     if password.is_empty() {
         return Err("缺少密码".into());
@@ -407,20 +485,42 @@ pub fn spec_from_lifecycle(params: &Value) -> Result<Spec, String> {
 
     // SMTP 独立凭据（W10）：用户名走 config；密码是独立 secret，
     // 不回落主密码——留空即「沿用账户密码」，与表单文案一致。
-    let smtp_username = config_text(connection, "smtp_username");
-    let smtp_password = text(obj(connection, "connection_secrets"), "smtp_password");
+    // 预制（W11）：凭据完全沿用账户（用户名=邮箱、密码=账户密码），
+    // 表单在预制模式下隐藏了独立凭据字段，这里强制置空走合并回落。
+    let smtp_username = if preset.is_some() {
+        String::new()
+    } else {
+        config_text(connection, "smtp_username")
+    };
+    let smtp_password = if preset.is_some() {
+        String::new()
+    } else {
+        text(obj(connection, "connection_secrets"), "smtp_password")
+    };
 
-    // SMTP 可选（W10）：留空 = 仅收信账户，不配置发信
-    let smtp_host = config_text(connection, "smtp_host");
-    let smtp_port = {
-        let value = config_number(connection, "smtp_port");
-        if value > 0 {
-            value
-        } else {
-            465
+    // SMTP 可选（W10）：留空 = 仅收信账户，不配置发信；预制模式下由
+    // 预制给出官方发信服务器（做仅收信账户请选 Manual 并留空 SMTP）。
+    let (smtp_host, smtp_port, smtp_security) = match &preset {
+        Some(preset) => (
+            preset.smtp_host.clone(),
+            preset.smtp_port,
+            preset.smtp_security.clone(),
+        ),
+        None => {
+            let host = config_text(connection, "smtp_host");
+            let port = {
+                let value = config_number(connection, "smtp_port");
+                if value > 0 {
+                    value
+                } else {
+                    465
+                }
+                .clamp(1, 65535)
+            } as u16;
+            let security = config_text(connection, "smtp_security");
+            (host, port, security)
         }
-        .clamp(1, 65535)
-    } as u16;
+    };
 
     let (provider, protocol) = if kind == "pop3" {
         ("pop3", Some("pop3".to_string()))
@@ -446,10 +546,13 @@ pub fn spec_from_lifecycle(params: &Value) -> Result<Spec, String> {
         user_id: String::new(),
         imap_host: incoming_host,
         imap_port: incoming_port,
-        imap_security: accounts::normalize_security(&config_text(connection, "security")),
+        imap_security: accounts::normalize_security(&match &preset {
+            Some(preset) => preset.imap_security.clone(),
+            None => config_text(connection, "security"),
+        }),
         smtp_host,
         smtp_port,
-        smtp_security: accounts::normalize_security(&config_text(connection, "smtp_security")),
+        smtp_security: accounts::normalize_security(&smtp_security),
         signature: String::new(),
         color: "#e8660c".into(),
         // 周期巡检不感知内存会话，host 账户一律关掉自动同步；
@@ -1391,5 +1494,96 @@ mod tests {
         assert_eq!(result["success"], json!(true));
         assert_eq!(result["fieldValues"], json!({}));
         assert!(result["message"].as_str().unwrap_or("").contains("手动填写"));
+    }
+
+    /* ---------------- W11：服务商预制派生（选厂商即免填服务器） ---------------- */
+
+    /// 预制模式基础参数：只给 kind/provider/email/password，服务器字段全空
+    fn preset_lifecycle(kind: &str, provider: &str) -> Value {
+        json!({
+            "provider": { "id": "io.dbx.mail.connection", "databaseType": "mail" },
+            "connection": {
+                "id": "conn-preset",
+                "name": "",
+                "db_type": "plugin",
+                "host": "",
+                "port": 0,
+                "username": "",
+                "external_config": { "kind": kind, "provider": provider, "email": "alice@example.com" },
+                "connection_secrets": { "password": "app-password" }
+            },
+            "runtime": { "host": "", "port": 0 }
+        })
+    }
+
+    #[test]
+    fn spec_derives_servers_from_provider_preset() {
+        // IMAP + Gmail：host/port/security/smtp 全由预制给出，登录名=邮箱
+        let spec = spec_from_lifecycle(&preset_lifecycle("imap", "gmail")).expect("解析");
+        assert_eq!(spec.account.imap_host, "imap.gmail.com");
+        assert_eq!(spec.account.imap_port, 993);
+        assert_eq!(spec.account.imap_security, "tls");
+        assert_eq!(spec.account.smtp_host, "smtp.gmail.com");
+        assert_eq!(spec.account.smtp_port, 465);
+        assert_eq!(spec.account.smtp_security, "tls");
+        assert_eq!(spec.account.username, "alice@example.com");
+        assert_eq!(spec.smtp_username, "");
+        assert_eq!(spec.smtp_password, "");
+
+        // POP3 + QQ：按 kind 取 POP3 服务器（995），SMTP 仍是 QQ 的
+        let spec = spec_from_lifecycle(&preset_lifecycle("pop3", "qq")).expect("解析");
+        assert_eq!(spec.account.imap_host, "pop.qq.com");
+        assert_eq!(spec.account.imap_port, 995);
+        assert_eq!(spec.account.smtp_host, "smtp.qq.com");
+
+        // JMAP + Fastmail：端点由预制给出
+        let spec = spec_from_lifecycle(&preset_lifecycle("jmap", "fastmail")).expect("解析");
+        assert_eq!(spec.jmap_url, "https://api.fastmail.com/jmap");
+        assert_eq!(spec.account.username, "alice@example.com");
+    }
+
+    #[test]
+    fn spec_preset_gaps_and_wrong_kinds_get_actionable_errors() {
+        // msgraph 预制 + IMAP：引导切换到 Graph 类型
+        let error = spec_from_lifecycle(&preset_lifecycle("imap", "msgraph")).expect_err("应拒绝");
+        assert!(error.contains("Graph"), "{error}");
+
+        // Fastmail 无 POP3：引导改 IMAP 或 Manual
+        let error = spec_from_lifecycle(&preset_lifecycle("pop3", "fastmail")).expect_err("应拒绝");
+        assert!(error.contains("POP3"), "{error}");
+
+        // Gmail 无公开 JMAP
+        let error = spec_from_lifecycle(&preset_lifecycle("jmap", "gmail")).expect_err("应拒绝");
+        assert!(error.contains("JMAP"), "{error}");
+
+        // 未知 provider key
+        let error = spec_from_lifecycle(&preset_lifecycle("imap", "no-such")).expect_err("应拒绝");
+        assert!(error.contains("未知服务商"), "{error}");
+    }
+
+    #[test]
+    fn spec_preset_mode_ignores_manual_server_fields() {
+        // 预制模式下即便宿主把隐藏字段的旧值/默认值存进了 config，
+        // 也以预制为准（Gmail + 手填 example 服务器 → 仍取 Gmail）
+        let mut params = preset_lifecycle("imap", "gmail");
+        params["connection"]["host"] = json!("imap.example.com");
+        params["connection"]["port"] = json!(1143);
+        params["connection"]["external_config"]["smtp_host"] = json!("smtp.example.com");
+        params["connection"]["external_config"]["security"] = json!("starttls");
+        let spec = spec_from_lifecycle(&params).expect("解析");
+        assert_eq!(spec.account.imap_host, "imap.gmail.com");
+        assert_eq!(spec.account.imap_port, 993);
+        assert_eq!(spec.account.imap_security, "tls");
+        assert_eq!(spec.account.smtp_host, "smtp.gmail.com");
+
+        // 反向：Manual（custom）完全不受预制影响（缺省端口仍按协议兜底）
+        let mut params = preset_lifecycle("imap", "custom");
+        params["connection"]["host"] = json!("imap.example.com");
+        params["connection"]["port"] = json!(0);
+        params["connection"]["username"] = json!("alice@example.com");
+        params["connection"]["external_config"]["smtp_host"] = json!("smtp.example.com");
+        let spec = spec_from_lifecycle(&params).expect("解析");
+        assert_eq!(spec.account.imap_port, 993);
+        assert_eq!(spec.account.smtp_host, "smtp.example.com");
     }
 }
