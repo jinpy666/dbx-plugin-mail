@@ -6,7 +6,8 @@
 #   1) 补丁版 jmap-client 0.4.2（core 用到了 0.4.4 没有的 ClientBuilder::proxy()），
 #   2) 两个钉 rev 的 git 依赖（flectar-mail-sync-client / -crypto）。
 #   vendor 子树自带 workspace 根（搬上游 [workspace.dependencies] + 只保留
-#   jmap-client 的 [patch.crates-io]），上游源码本身不做任何改动。
+#   jmap-client 的 [patch.crates-io]）；上游源码只叠加 scripts/vendor-patches/
+#   下的最小本地补丁。
 #
 # 用法：
 #   scripts/vendor-flectar.sh          # 已存在且 commit 匹配则跳过
@@ -113,22 +114,28 @@ cp "$src/LICENSING.md" "$VENDOR_DIR/LICENSING.md"
 cp "$src/THIRD_PARTY_NOTICES.md" "$VENDOR_DIR/THIRD_PARTY_NOTICES.md"
 # 许可证保留（AGPL 通知完整性）：jmap-client 为 Apache-2.0 OR MIT 双许可，
 # crate 级 LICENSE-APACHE/LICENSE-MIT 随 cp -R 一并保留；本项目按 Apache-2.0 使用。
+# 另在 vendor 根放一份，方便打包与合规检查不必深入 crates/。
+cp "$src/crates/jmap-client/LICENSE-APACHE" "$VENDOR_DIR/jmap-client-LICENSE-APACHE"
+cp "$src/crates/jmap-client/LICENSE-MIT" "$VENDOR_DIR/jmap-client-LICENSE-MIT"
 
-# 迁移补丁（唯一一处源码改动）：把 `resume_account` 从 pub(crate) 提升为
-# public。旧库账户导入后需要「凭据已恢复」入口清 needs_reauth 并启动同步，
-# 上游没有公开等价 API；行为与内部调用完全一致。
-python3 - "$VENDOR_DIR/crates/flectar-mail-core/src/lib.rs" <<'PY'
-import pathlib
-import sys
-
-path = pathlib.Path(sys.argv[1])
-text = path.read_text()
-needle = "    pub(crate) async fn resume_account(&self, account_id: i64) -> Result<()> {"
-replacement = "    pub async fn resume_account(&self, account_id: i64) -> Result<()> {"
-if text.count(needle) != 1:
-    raise SystemExit("resume_account 签名已变化，请更新 vendoring 补丁")
-path.write_text(text.replace(needle, replacement, 1))
-PY
+# 本地补丁：scripts/vendor-patches/*.patch，按文件名顺序打在上游源码上
+# （-p1，相对 vendor/flectar/）。补丁文件自带 Subject 与理由；上游 bump 时
+# 任一补丁 apply 失败就必须人工复核，而不是静默丢掉。
+patch_dir="$ROOT/scripts/vendor-patches"
+applied_patches=()
+for patch in "$patch_dir"/*.patch; do
+  [ -e "$patch" ] || continue
+  name="$(basename "$patch")"
+  # 用 patch(1) 而不是 `git apply`：后者在仓库子目录里运行时会静默跳过子目录之外的
+  # 路径（打印成功却什么都没改），vendoring 恰恰发生在子目录里。
+  if ! patch -p1 -d "$VENDOR_DIR" --dry-run -s -i "$patch" >/dev/null; then
+    echo "vendor: 补丁 $name 无法应用到 ${UPSTREAM_COMMIT}，请更新补丁后重试" >&2
+    exit 1
+  fi
+  patch -p1 -d "$VENDOR_DIR" --no-backup-if-mismatch -s -i "$patch"
+  applied_patches+=("$name")
+  echo "==> vendor: 已应用 $name"
+done
 
 # vendor 子树的 workspace 根。上游其它 [patch]（blitz / slint / vello 等 UI
 # crate）一律不搬：我们不依赖也不检出那些 crate。
@@ -156,9 +163,15 @@ PY
   echo "upstream: $UPSTREAM_URL"
   echo "crates: flectar-mail-core (0.2.29), jmap-client ($JMAP_CLIENT_VERSION, patched)"
   echo
-  echo "由 scripts/vendor-flectar.sh 生成；crates/ 下是上游源码副本，唯一改动是"
-  echo "flectar-mail-core/src/lib.rs 的 resume_account 可见性（pub(crate) → pub），"
-  echo "供旧库账户迁移后清除 needs_reauth。"
+  echo "由 scripts/vendor-flectar.sh 生成；crates/ 下是上游源码副本，仅叠加"
+  echo "scripts/vendor-patches/ 下的本地补丁（重新 vendoring 会按序重放；理由写在各补丁头）："
+  echo
+  for name in "${applied_patches[@]}"; do
+    subject="$(sed -n 's/^Subject:[[:space:]]*//p' "$patch_dir/$name" | head -n1)"
+    echo "- \`$name\`：${subject:-（无 Subject）}"
+  done
+  echo
+  echo "补丁细节与「核对过但无需补丁」的路径见 \`scripts/vendor-patches/README.md\`。"
 } > "$UPSTREAM_MD"
 
 echo "==> vendor: 完成 $VENDOR_DIR"
