@@ -1,7 +1,7 @@
 {
   "name": "mail",
   "private": true,
-  "version": "0.1.18",
+  "version": "0.1.19",
   "type": "module",
   "description": "邮箱（io.dbx.mail）：本地优先的多账户邮件工作台，DBX 插件",
   "license": "AGPL-3.0-only",
@@ -18,6 +18,7 @@
     "sidecar-check": "node scripts/sidecar-check.mjs",
     "engine-check": "node scripts/engine-check.mjs",
     "graph-app-check": "node scripts/graph-app-engine-check.mjs",
+    "graph-app-followups": "node scripts/graph-app-followups-check.mjs",
     "sanitize-check": "node scripts/sanitize-check.mjs",
     "pack": "node scripts/package.mjs",
     "pack:cli": "dbx-plugin package . --output-dir release"

@@ -80,7 +80,8 @@
   Tenant ID / Client Secret 直接读写指定邮箱（需管理员同意的应用程序权限
   `Mail.ReadWrite` / `Mail.Send`）。可在向导里添加，也可在 DBX 连接管理器里建
   `kind=graph`、`auth_mode=app` 的连接——后者的 secret 只留内存，不落盘。纯后台账户
-  直接走 Graph REST API（`/users/{目标邮箱}`）收发；浏览器授权的账户不能在
+  直接走 Graph REST API（`/users/{目标邮箱}`）收发；文件夹管理、服务端搜索
+  （`$search`）与草稿回写都走同一套客户端；浏览器授权的账户不能在
   DBX 连接管理器里直接连接，需在插件工作台里完成 Microsoft 登录。
 
 - **自备 Azure 应用**（向导里填 Client ID；也可用环境变量
@@ -261,7 +262,7 @@ dbx-mail/
 ## 6. 已知限制
 
 - 向导只创建 IMAP/SMTP 与 Microsoft OAuth 账户；POP3/JMAP 能力由 core 提供但暂无 UI。Microsoft 365 / Outlook.com 走 Graph：浏览器授权（见 §1.1）或纯后台 `client_credentials`（向导 / 宿主连接）；机密客户端授权码（浏览器授权 + secret）不提供。
-- 纯后台 Graph 账户（`client_credentials`）目前：文件夹只读（不能新建/重命名/删除）、草稿只存本地、没有服务端搜索 / 服务端规则 / 自动回复 / 日历与联系人；邮件逐封下载原文（Exchange 限每邮箱 4 并发，约每秒几封），所以默认只同步最近 **1 个月**，可在账户设置里调大。
+- 纯后台 Graph 账户（`client_credentials`）：文件夹可新建（含子文件夹）/重命名/删除（系统文件夹只读）、草稿回写到邮箱「草稿」文件夹、支持服务端搜索（Graph `$search`）；仍没有服务端规则 / 自动回复 / 日历与联系人；邮件逐封下载原文（Exchange 限每邮箱 4 并发，约每秒几封），所以默认只同步最近 **1 个月**，可在账户设置里调大。
 - 富文本编辑器使用 `document.execCommand`，是本机 Chromium 的行为，功能足够但已废弃；后续可换可编辑层。
 - 会话聚合依赖邮件头的 `References` / `In-Reply-To`，主题相同但无引用头的邮件不会合并。
 - 搜索为 SQLite `LIKE`（不是 FTS5）：几千封邮件的本地缓存下足够快，超过十万封需要换 FTS。

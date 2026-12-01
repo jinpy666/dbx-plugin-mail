@@ -1,6 +1,6 @@
 //! A query as servers search with it: IMAP `UID SEARCH` criteria, a JMAP
-//! `Email/query` filter, and Gmail's own search syntax. Each finds mail this
-//! device doesn't keep.
+//! `Email/query` filter, Gmail's own search syntax, and Microsoft Graph's
+//! `$search` KQL. Each finds mail this device doesn't keep.
 //!
 //! A part a server can't search for widens what it finds rather than narrows
 //! it, as finding a message too many is better than missing one: it matches
@@ -400,6 +400,116 @@ fn gmail_part(expr: &Expr, nested: bool) -> String {
     }
 }
 
+/// What a search Graph cannot satisfy matches: a received date no mail can
+/// have.
+const GRAPH_NOTHING: &str = "received>=9999-12-31";
+
+/// A query as Microsoft Graph `$search` reads it, in KQL. An empty string asks
+/// for no `$search` at all, which matches everything; a part Graph cannot
+/// express widens the search rather than narrowing it.
+pub(crate) fn graph(tree: &Expr) -> String {
+    match graph_part(tree, true) {
+        Part::All => String::new(),
+        Part::Nothing => GRAPH_NOTHING.to_owned(),
+        Part::Some(kql) => kql,
+    }
+}
+
+/// A value as Graph KQL reads it: quoted, its own quotes and backslashes
+/// escaped, and any line break flattened so it cannot end the value.
+fn graph_value(value: &str) -> String {
+    let mut quoted = String::with_capacity(value.len() + 2);
+    quoted.push('"');
+    for character in value.chars() {
+        match character {
+            '\\' => quoted.push_str("\\\\"),
+            '"' => quoted.push_str("\\\""),
+            '\r' | '\n' => quoted.push(' '),
+            other => quoted.push(other),
+        }
+    }
+    quoted.push('"');
+    quoted
+}
+
+fn graph_part(expr: &Expr, widening: bool) -> Part<String> {
+    match expr {
+        Expr::Text(Text { words, column, .. }) => {
+            let value = graph_value(words);
+            Part::Some(match column {
+                Some("subject") => format!("subject:{value}"),
+                Some("body") => format!("body:{value}"),
+                _ => value,
+            })
+        }
+        Expr::Filter(filter) => match filter {
+            Filter::From(from) => Part::Some(format!("from:{}", graph_value(from))),
+            Filter::To(to) => Part::Some(format!("to:{}", graph_value(to))),
+            Filter::Anywhere => Part::All,
+            Filter::Unread => Part::Some("isRead:false".to_owned()),
+            // Graph's searchable message properties have no flag (it is an
+            // object, not a boolean), so a starred filter widens.
+            Filter::Starred => Part::unsearchable(widening),
+            Filter::HasAttachment => Part::Some("hasAttachments:true".to_owned()),
+            Filter::Before(at) => graph_day(*at, true, widening),
+            Filter::After(at) => graph_day(*at, false, widening),
+            // Graph searches one folder at a time, has no size comparison,
+            // and no attachment name: widen.
+            Filter::In(_) | Filter::Larger(_) | Filter::Smaller(_) | Filter::Filename(_) => {
+                Part::unsearchable(widening)
+            }
+        },
+        Expr::Not(inner) => {
+            graph_part(inner, !widening).not(|criterion| format!("NOT ({criterion})"))
+        }
+        Expr::And(parts) => Part::all_of(
+            parts
+                .iter()
+                .map(|part| graph_part(part, widening))
+                .collect(),
+            |criteria| criteria.join(" "),
+        ),
+        Expr::Or(parts) => Part::any_of(
+            parts
+                .iter()
+                .map(|part| graph_part(part, widening))
+                .collect(),
+            |criteria| format!("({})", criteria.join(" OR ")),
+        ),
+    }
+}
+
+/// A received-date bound as a whole UTC day. Graph compares days, not times:
+/// a time inside a day takes in all of it to widen the search, or none of it
+/// to leave the negation wider. A day's start is exact either way.
+fn graph_day(at: i64, before: bool, widening: bool) -> Part<String> {
+    let Some(time) = chrono::DateTime::from_timestamp_millis(at) else {
+        return Part::unsearchable(widening);
+    };
+    let day = time.date_naive();
+    let midnight = time.time() == NaiveTime::MIN;
+    let stamp = |day: chrono::NaiveDate| day.format("%Y-%m-%d").to_string();
+    if before {
+        let day = if widening && !midnight {
+            Some(day)
+        } else {
+            day.checked_sub_signed(TimeDelta::days(1))
+        };
+        day.map_or(Part::unsearchable(widening), |day| {
+            Part::Some(format!("received<={}", stamp(day)))
+        })
+    } else {
+        let day = if !widening && !midnight {
+            day.checked_add_signed(TimeDelta::days(1))
+        } else {
+            Some(day)
+        };
+        day.map_or(Part::unsearchable(widening), |day| {
+            Part::Some(format!("received>={}", stamp(day)))
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -583,6 +693,91 @@ mod tests {
             gmail(&tree("in:anywhere is:starred")),
             "in:anywhere is:starred"
         );
+    }
+
+    /// Dates are compared in UTC here, so a UTC clock puts a day's start
+    /// where the query parser's local day starts.
+    fn utc_tree(query: &str) -> Expr {
+        let now = FixedOffset::east_opt(0)
+            .unwrap()
+            .with_ymd_and_hms(2026, 11, 16, 15, 30, 0)
+            .unwrap();
+        parse_at(query, &now).tree.expect("a query")
+    }
+
+    #[test]
+    fn graph_search_kql_says_the_query_as_graph_terms() {
+        assert_eq!(
+            graph(&tree("invoice from:ana is:unread has:attachment")),
+            "\"invoice\" from:\"ana\" isRead:false hasAttachments:true"
+        );
+        assert_eq!(
+            graph(&tree("subject:\"next week\" body:plan \"two words\"")),
+            "subject:\"next week\" body:\"plan\" \"two words\""
+        );
+        assert_eq!(
+            graph(&tree("dinner OR movie friday")),
+            "(\"dinner\" OR \"movie\") \"friday\""
+        );
+        // A value's own quotes are escaped.
+        let quoted = Expr::Text(Text {
+            fts: String::new(),
+            words: "say \"hi\"".to_owned(),
+            sender: None,
+            column: None,
+            phrase: false,
+        });
+        assert_eq!(graph(&quoted), "\"say \\\"hi\\\"\"");
+    }
+
+    #[test]
+    fn graph_search_dates_are_whole_utc_days() {
+        assert_eq!(graph(&utc_tree("after:2026/01/05")), "received>=2026-01-05");
+        assert_eq!(
+            graph(&utc_tree("before:2026/02/01")),
+            "received<=2026-01-31"
+        );
+        let noon = FixedOffset::east_opt(0)
+            .unwrap()
+            .with_ymd_and_hms(2026, 3, 15, 12, 0, 0)
+            .unwrap()
+            .timestamp_millis();
+        // A time inside a day takes in all of it, or all of it but that day
+        // under a negation so the search widens.
+        assert_eq!(
+            graph(&Expr::Filter(Filter::Before(noon))),
+            "received<=2026-03-15"
+        );
+        assert_eq!(
+            graph(&Expr::Not(Box::new(Expr::Filter(Filter::Before(noon))))),
+            "NOT (received<=2026-03-14)"
+        );
+        assert_eq!(
+            graph(&Expr::Filter(Filter::After(noon))),
+            "received>=2026-03-15"
+        );
+        assert_eq!(
+            graph(&Expr::Not(Box::new(Expr::Filter(Filter::After(noon))))),
+            "NOT (received>=2026-03-16)"
+        );
+    }
+
+    #[test]
+    fn graph_search_negation_widens_what_graph_cannot_express() {
+        // A folder, a size, and an attachment name are not parts Graph's
+        // `$search` can match; negated, they match everything.
+        assert_eq!(
+            graph(&tree("invoice -filename:pdf")),
+            "\"invoice\""
+        );
+        assert_eq!(graph(&tree("invoice -in:trash")), "\"invoice\"");
+        assert_eq!(graph(&tree("invoice -larger:10M")), "\"invoice\"");
+        // Counting for a match, they match everything, so an OR keeps all.
+        assert_eq!(graph(&tree("invoice OR filename:pdf")), "");
+        assert_eq!(graph(&tree("filename:pdf")), "");
+        assert_eq!(graph(&tree("-filename:pdf")), "");
+        // Negating everything matches nothing.
+        assert_eq!(graph(&tree("-in:anywhere")), GRAPH_NOTHING);
     }
 }
 

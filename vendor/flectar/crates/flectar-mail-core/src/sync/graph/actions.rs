@@ -9,8 +9,12 @@
 //! - A message is named by its Graph id (`messages.graph_id`), and the id
 //!   changes when the message moves. A successful move therefore rewrites the
 //!   row, so the actions queued behind it find the id that is valid now.
-//! - Drafts never leave the device, so saving or deleting one has nothing to
-//!   do here, and mail without a Graph id exists on this device only.
+//! - A saved draft is filed in the mailbox's Drafts folder. Graph cannot
+//!   replace a draft's MIME, so a save deletes the old draft and uploads the
+//!   new one; a retry looks for the draft by its `Message-ID` first, so a
+//!   lost answer does not leave two.
+//! - Mail without a Graph id exists on this device only, except a draft this
+//!   module has just uploaded and pointed its row at.
 //! - An action is one request, never a session: there is no folder to select
 //!   and no connection to keep, so a lost network only defers the action.
 
@@ -24,9 +28,12 @@ use crate::db::repo;
 use crate::error::{CoreError, Result};
 use crate::events::CoreEvent;
 use crate::graphmail::{DeltaItem, DeltaStart, GraphMailApi};
-use crate::models::{AccountConfig, now_ms, roles};
+use crate::models::{AccountConfig, MailProtocol, now_ms, roles};
+use crate::queue::build_outgoing;
 use crate::sync::engine::SyncCtx;
+use async_trait::async_trait;
 use rusqlite::{OptionalExtension, params};
+use serde_json::json;
 use std::collections::HashSet;
 use tokio::time::{Duration, Instant};
 
@@ -62,11 +69,15 @@ pub(crate) enum Plan {
     MarkFolderRead,
     /// Send a draft.
     Send,
+    /// File the draft in the mailbox's Drafts folder, replacing its earlier
+    /// copy there.
+    SaveDraft,
+    /// Delete the draft from the mailbox's Drafts folder.
+    DeleteDraft,
     /// Send the read receipt a message asked for.
     ReadReceipt,
     /// Kept on this device only: tabs, snoozes, labels (Graph keeps no
-    /// labels of ours), drafts (they never leave the device) and what only
-    /// IMAP does.
+    /// labels of ours) and what only IMAP does.
     Local,
     /// Nothing in Graph does this.
     Unsupported,
@@ -102,9 +113,12 @@ pub(crate) fn plan_for(kind: &str) -> Plan {
         "empty_trash" => Plan::EmptyTrash,
         "mark_folder_read" => Plan::MarkFolderRead,
         "send" => Plan::Send,
+        "save_draft" => Plan::SaveDraft,
+        "delete_draft" => Plan::DeleteDraft,
         "read_receipt" => Plan::ReadReceipt,
-        "snooze" | "unsnooze" | "show_in" | "add_label" | "remove_label" | "save_draft"
-        | "delete_draft" | "append_sent" => Plan::Local,
+        "snooze" | "unsnooze" | "show_in" | "add_label" | "remove_label" | "append_sent" => {
+            Plan::Local
+        }
         // Filing in one more folder is for servers where mail is in several
         // (JMAP); a Graph message is in one folder.
         "copy" => Plan::Unsupported,
@@ -350,6 +364,8 @@ async fn apply_action(
         Plan::EmptyTrash => return empty_trash(ctx, config, api, action).await,
         Plan::MarkFolderRead => return mark_folder_read(ctx, config, api, action).await,
         Plan::Send => send::send_draft(ctx, config, api, action).await?,
+        Plan::SaveDraft => save_draft(ctx, config, api, action).await?,
+        Plan::DeleteDraft => delete_draft(ctx, api, action).await?,
         Plan::ReadReceipt => send::read_receipt(ctx, config, api, action).await?,
         Plan::Local => {}
         Plan::Unsupported => {
@@ -361,6 +377,172 @@ async fn apply_action(
         Plan::Unknown => tracing::warn!("unknown action kind {}", action.kind),
     }
     Ok(Outcome::Done)
+}
+
+/// The two requests a draft needs, kept apart from the queue so their order
+/// can be tested without a mailbox.
+#[async_trait]
+trait DraftRemote: Send + Sync {
+    async fn upload(&self, mime: &[u8]) -> Result<String>;
+    async fn discard(&self, id: &str) -> Result<()>;
+}
+
+struct GraphDrafts<'a>(&'a GraphMailApi);
+
+#[async_trait]
+impl DraftRemote for GraphDrafts<'_> {
+    async fn upload(&self, mime: &[u8]) -> Result<String> {
+        crate::graphmail::drafts::upload(self.0, mime).await
+    }
+
+    async fn discard(&self, id: &str) -> Result<()> {
+        crate::graphmail::drafts::discard(self.0, id).await
+    }
+}
+
+/// File the draft the `save_draft` action names in the mailbox's Drafts
+/// folder, replacing the copy its row was filed as before. The message is the
+/// one the send path would submit, so attachments and inline images are in it;
+/// it is never sent.
+async fn save_draft(
+    ctx: &SyncCtx,
+    config: &AccountConfig,
+    api: &GraphMailApi,
+    action: &repo::actions::PendingAction,
+) -> Result<()> {
+    let Some(draft_id) = action.payload["draftId"].as_i64().or(action.message_id) else {
+        return Err(CoreError::NotFound("the draft a save names".into()));
+    };
+    let account_id = config.id;
+    // The enqueue side filters these, but an action left behind by another
+    // account, protocol or setting must not upload a plaintext draft here.
+    let (row_account, is_draft, protocol) = ctx
+        .db
+        .read(move |conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT m.account_id, m.is_draft, a.mail_protocol
+                     FROM messages m JOIN accounts a ON a.id = m.account_id
+                     WHERE m.id = ?1",
+                    params![draft_id],
+                    |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, i64>(1)?,
+                            row.get::<_, MailProtocol>(2)?,
+                        ))
+                    },
+                )
+                .optional()?)
+        })
+        .await?
+        .ok_or_else(|| CoreError::NotFound("the draft a save names".into()))?;
+    if row_account != account_id || is_draft == 0 || protocol != MailProtocol::Graph {
+        return Err(CoreError::NotFound(
+            "a Microsoft Graph draft to save".into(),
+        ));
+    }
+    // A protected draft stays on this device until the user sends it.
+    if config.settings.security.enabled() {
+        return Err(CoreError::NotFound(
+            "a plaintext draft upload while mail security is on".into(),
+        ));
+    }
+    let outgoing = build_outgoing(&ctx.db, &ctx.paths, account_id, draft_id).await?;
+    upload_draft_mime(&ctx.db, action, draft_id, &GraphDrafts(api), &outgoing.raw).await
+}
+
+/// Upload `mime` for the local draft `draft_id`, after deleting the Graph
+/// draft the row was filed as before (Graph cannot replace a draft's MIME).
+/// The new id is written to the row and the action payload in one transaction,
+/// after the upload. A retry that loses that write finds the uploaded draft by
+/// its `Message-ID` instead of filing a second one (see
+/// `graphmail::drafts::upload`).
+async fn upload_draft_mime(
+    db: &crate::db::Db,
+    action: &repo::actions::PendingAction,
+    draft_id: i64,
+    remote: &dyn DraftRemote,
+    mime: &[u8],
+) -> Result<()> {
+    let existing = db
+        .read(move |conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT graph_id FROM messages WHERE id = ?1",
+                    params![draft_id],
+                    |row| row.get::<_, Option<String>>(0),
+                )
+                .optional()?
+                .flatten())
+        })
+        .await?;
+    // A previous try of this same action may have uploaded and stored the id
+    // already (the queue's state write was what failed). There is nothing left
+    // to do, and uploading again would file a second draft.
+    if let Some(recorded) = action.payload["graphMessageId"].as_str()
+        && existing.as_deref() == Some(recorded)
+    {
+        return Ok(());
+    }
+    if let Some(old_id) = existing {
+        // A draft another client already removed is nothing to replace.
+        tolerate_missing(remote.discard(&old_id).await)?;
+    }
+    let graph_id = remote.upload(mime).await?;
+    let action_id = action.id;
+    let mut payload = action.payload.clone();
+    payload["graphMessageId"] = json!(graph_id);
+    let saved_id = graph_id.clone();
+    db.write(move |conn| {
+        conn.execute(
+            "UPDATE messages SET graph_id = ?2, graph_change_key = NULL WHERE id = ?1",
+            params![draft_id, saved_id],
+        )?;
+        repo::actions::set_payload(conn, action_id, &payload)?;
+        Ok(())
+    })
+    .await?;
+    Ok(())
+}
+
+/// Delete the draft the `delete_draft` action names from the mailbox's Drafts
+/// folder. The local row may already be gone, in which case its Graph id came
+/// in the payload; when the row is still here, its id is cleared.
+async fn delete_draft(
+    ctx: &SyncCtx,
+    api: &GraphMailApi,
+    action: &repo::actions::PendingAction,
+) -> Result<()> {
+    let message_id = action.message_id;
+    let payload_id = action.payload["graphMessageId"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned);
+    let graph_id = match payload_id {
+        Some(id) => Some(id),
+        None => match message_id {
+            Some(id) => graph_id_of(ctx, id).await?,
+            None => None,
+        },
+    };
+    let Some(graph_id) = graph_id else {
+        return Ok(());
+    };
+    crate::graphmail::drafts::discard(api, &graph_id).await?;
+    if let Some(message_id) = message_id {
+        let cleared = graph_id.clone();
+        ctx.db
+            .write(move |conn| {
+                conn.execute(
+                    "UPDATE messages SET graph_id = NULL WHERE id = ?1 AND graph_id = ?2",
+                    params![message_id, cleared],
+                )?;
+                Ok(())
+            })
+            .await?;
+    }
+    Ok(())
 }
 
 /// The Graph id of a local message: `None` for mail that exists on this device
@@ -811,5 +993,266 @@ async fn walk_folder(
             }
             None => return Ok(Outcome::Done),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    /// What the two requests were, and what they answered.
+    struct FakeDrafts {
+        upload_id: String,
+        missing: bool,
+        calls: Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl DraftRemote for FakeDrafts {
+        async fn upload(&self, mime: &[u8]) -> Result<String> {
+            assert!(!mime.is_empty());
+            self.calls.lock().unwrap().push("upload".into());
+            Ok(self.upload_id.clone())
+        }
+
+        async fn discard(&self, id: &str) -> Result<()> {
+            self.calls.lock().unwrap().push(format!("discard:{id}"));
+            if self.missing {
+                Err(CoreError::NotFound("Microsoft Graph 404".into()))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    impl FakeDrafts {
+        fn new(upload_id: &str) -> Self {
+            Self {
+                upload_id: upload_id.into(),
+                missing: false,
+                calls: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn missing_old_draft(mut self) -> Self {
+            self.missing = true;
+            self
+        }
+
+        fn calls(&self) -> Vec<String> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    async fn test_store() -> (tempfile::TempDir, crate::db::Db) {
+        let directory = tempfile::tempdir().unwrap();
+        let db = crate::db::Db::open(&directory.path().join("mail.db")).unwrap();
+        (directory, db)
+    }
+
+    async fn seed_graph_draft(db: &crate::db::Db, graph_id: Option<&str>) -> i64 {
+        let graph_id = graph_id.map(str::to_owned);
+        db.write(move |conn| {
+            crate::db::testutil::seed_account(conn);
+            conn.execute(
+                "UPDATE accounts SET mail_protocol = 'graph', provider = 'microsoft' WHERE id = 1",
+                [],
+            )?;
+            let (_, message_id) =
+                crate::db::testutil::seed_message(conn, "someone@example.test", "Draft", false);
+            conn.execute(
+                "UPDATE messages SET is_draft = 1, graph_id = ?2 WHERE id = ?1",
+                params![message_id, graph_id],
+            )?;
+            Ok(message_id)
+        })
+        .await
+        .unwrap()
+    }
+
+    fn save_action(draft_id: i64) -> repo::actions::PendingAction {
+        repo::actions::PendingAction {
+            id: 1,
+            account_id: 1,
+            kind: "save_draft".into(),
+            message_id: Some(draft_id),
+            thread_id: None,
+            payload: json!({ "draftId": draft_id }),
+            state: "pending".into(),
+            attempts: 0,
+            not_before: None,
+            created_at: 0,
+        }
+    }
+
+    async fn stored_graph_id(db: &crate::db::Db, draft_id: i64) -> Option<String> {
+        db.read(move |conn| {
+            Ok(conn.query_row(
+                "SELECT graph_id FROM messages WHERE id = ?1",
+                params![draft_id],
+                |row| row.get::<_, Option<String>>(0),
+            )?)
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn graph_draft_upload_returns_id_and_stores_it() {
+        let (_directory, db) = test_store().await;
+        let draft_id = seed_graph_draft(&db, None).await;
+        let drafts = FakeDrafts::new("graph-new");
+
+        upload_draft_mime(
+            &db,
+            &save_action(draft_id),
+            draft_id,
+            &drafts,
+            b"Message-ID: <draft-1@example.test>\r\n\r\nbody",
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(drafts.calls(), vec!["upload".to_string()]);
+        assert_eq!(
+            stored_graph_id(&db, draft_id).await.as_deref(),
+            Some("graph-new")
+        );
+    }
+
+    #[tokio::test]
+    async fn graph_draft_replace_deletes_old_then_uploads() {
+        let (_directory, db) = test_store().await;
+        let draft_id = seed_graph_draft(&db, Some("graph-old")).await;
+        let drafts = FakeDrafts::new("graph-new");
+
+        upload_draft_mime(
+            &db,
+            &save_action(draft_id),
+            draft_id,
+            &drafts,
+            b"Message-ID: <draft-2@example.test>\r\n\r\nbody",
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            drafts.calls(),
+            vec!["discard:graph-old".to_string(), "upload".to_string()]
+        );
+        assert_eq!(
+            stored_graph_id(&db, draft_id).await.as_deref(),
+            Some("graph-new")
+        );
+    }
+
+    #[tokio::test]
+    async fn graph_draft_replace_tolerates_missing_old_draft() {
+        let (_directory, db) = test_store().await;
+        let draft_id = seed_graph_draft(&db, Some("graph-gone")).await;
+        let drafts = FakeDrafts::new("graph-new").missing_old_draft();
+
+        upload_draft_mime(
+            &db,
+            &save_action(draft_id),
+            draft_id,
+            &drafts,
+            b"Message-ID: <draft-3@example.test>\r\n\r\nbody",
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            drafts.calls(),
+            vec!["discard:graph-gone".to_string(), "upload".to_string()]
+        );
+        assert_eq!(
+            stored_graph_id(&db, draft_id).await.as_deref(),
+            Some("graph-new")
+        );
+    }
+
+    #[tokio::test]
+    async fn graph_draft_upload_records_id_in_action_payload() {
+        let (_directory, db) = test_store().await;
+        let draft_id = seed_graph_draft(&db, None).await;
+        let action_id = db
+            .write(move |conn| {
+                repo::actions::enqueue(
+                    conn,
+                    1,
+                    "save_draft",
+                    Some(draft_id),
+                    None,
+                    &json!({ "draftId": draft_id }),
+                    None,
+                )
+            })
+            .await
+            .unwrap();
+        let action = db
+            .read(move |conn| Ok(repo::actions::get(conn, action_id)?))
+            .await
+            .unwrap()
+            .unwrap();
+        let drafts = FakeDrafts::new("graph-new");
+
+        upload_draft_mime(
+            &db,
+            &action,
+            draft_id,
+            &drafts,
+            b"Message-ID: <draft-4@example.test>\r\n\r\nbody",
+        )
+        .await
+        .unwrap();
+
+        let payload: String = db
+            .read(move |conn| {
+                Ok(conn.query_row(
+                    "SELECT payload FROM pending_actions WHERE id = ?1",
+                    params![action_id],
+                    |row| row.get(0),
+                )?)
+            })
+            .await
+            .unwrap();
+        let payload: serde_json::Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(payload["graphMessageId"], "graph-new");
+    }
+
+    #[tokio::test]
+    async fn graph_draft_retry_after_a_stored_id_does_not_upload_again() {
+        let (_directory, db) = test_store().await;
+        let draft_id = seed_graph_draft(&db, Some("graph-done")).await;
+        let mut action = save_action(draft_id);
+        action.payload["graphMessageId"] = json!("graph-done");
+        let drafts = FakeDrafts::new("graph-unused");
+
+        upload_draft_mime(
+            &db,
+            &action,
+            draft_id,
+            &drafts,
+            b"Message-ID: <draft-5@example.test>\r\n\r\nbody",
+        )
+        .await
+        .unwrap();
+
+        assert!(drafts.calls().is_empty());
+        assert_eq!(
+            stored_graph_id(&db, draft_id).await.as_deref(),
+            Some("graph-done")
+        );
+    }
+
+    #[test]
+    fn graph_draft_actions_are_not_local() {
+        assert_eq!(plan_for("save_draft"), Plan::SaveDraft);
+        assert_eq!(plan_for("delete_draft"), Plan::DeleteDraft);
+        // The kinds that stay on the device are unchanged.
+        assert_eq!(plan_for("snooze"), Plan::Local);
+        assert_eq!(plan_for("append_sent"), Plan::Local);
     }
 }

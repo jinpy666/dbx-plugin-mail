@@ -4,6 +4,9 @@
 /dist/
 /release/
 /backend/target/
+# vendored core 单独跑 cargo 时的构建产物与它自己的 lock（钉定的是根 backend/Cargo.lock）
+/vendor/flectar/target/
+/vendor/flectar/Cargo.lock
 /bin/
 /.dbx-dev/
 /fixtures/

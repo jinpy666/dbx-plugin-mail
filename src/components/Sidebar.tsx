@@ -124,7 +124,7 @@ export function Sidebar() {
 
   const LABEL_COLORS = ['#3584e4', '#22a06b', '#f5b301', '#f59e0b', '#8b5cf6', '#d946ef', '#ff5b4d', '#64748b']
 
-  /** 该账户能否新建文件夹：Graph 纯后台账户后端一律拒绝（其文件夹 canCreateChildren 均为 false） */
+  /** 该账户能否新建文件夹：以引擎下发的 canCreateChildren 为准（Graph 纯后台账户自建文件夹已支持） */
   const canCreateFolderIn = (accountId: number): boolean => {
     if (!isAppOnlyAccount(accounts.find((item) => item.id === accountId))) return true
     return mailboxes.some((box) => box.accountId === accountId && box.canCreateChildren === true)

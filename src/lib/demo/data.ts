@@ -428,10 +428,11 @@ if (demoSearch.get('apponly') !== null) {
     },
   )
   mailboxes.push(
-    // Graph 纯后台账户：文件夹只读（引擎下发 canCreateChildren/canRename/canDelete 均为 false）
+    // Graph 纯后台账户：系统文件夹不可改名/删除，自建文件夹可以（canCreateChildren 等由引擎下发）
     { ...mailbox(5, 'Inbox', 'inbox', 0, 0, 0), canCreateChildren: false, canRename: false, canDelete: false },
     { ...mailbox(5, 'Sent Items', 'sent', 0, 0, 1), canCreateChildren: false, canRename: false, canDelete: false },
     { ...mailbox(5, 'Drafts', 'drafts', 0, 0, 2), canCreateChildren: false, canRename: false, canDelete: false },
+    { ...mailbox(5, '项目', 'custom', 0, 0, 3), canCreateChildren: true, canRename: true, canDelete: true },
   )
 }
 

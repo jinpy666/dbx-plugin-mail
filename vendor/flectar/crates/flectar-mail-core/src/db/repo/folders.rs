@@ -31,6 +31,7 @@ pub struct Folder {
     pub backfill_cursor: Option<i64>,
     pub backfill_done: bool,
     pub jmap_id: Option<String>,
+    pub graph_id: Option<String>,
     pub selectable: bool,
     pub can_create_children: bool,
     pub can_rename: bool,
@@ -67,6 +68,7 @@ fn from_row(row: &Row) -> rusqlite::Result<Folder> {
         backfill_cursor: row.get("backfill_cursor")?,
         backfill_done: row.get::<_, i64>("backfill_done")? != 0,
         jmap_id: row.get("jmap_id")?,
+        graph_id: row.get("graph_id")?,
         selectable: row.get::<_, i64>("selectable")? != 0,
         can_create_children: row.get::<_, i64>("can_create_children")? != 0,
         can_rename: row.get::<_, i64>("can_rename")? != 0,
@@ -140,7 +142,7 @@ pub fn list(conn: &Connection, account_id: Option<i64>) -> Result<Vec<Folder>> {
                 f.uidnext AS uidnext, f.highestmodseq AS highestmodseq,
                 f.last_seen_uid AS last_seen_uid, f.backfill_cursor AS backfill_cursor,
                 f.backfill_done AS backfill_done, f.jmap_id AS jmap_id,
-                f.selectable AS selectable,
+                f.graph_id AS graph_id, f.selectable AS selectable,
                 f.can_create_children AS can_create_children,
                 f.can_rename AS can_rename, f.can_delete AS can_delete
          FROM folders f
@@ -526,8 +528,8 @@ pub fn path_exists(conn: &Connection, account_id: i64, path: &str) -> Result<boo
 pub fn get(conn: &Connection, id: i64) -> Result<Option<Folder>> {
     let mut stmt = conn.prepare(
         "SELECT id, account_id, parent_id, path, delimiter, role, uidvalidity, uidnext,
-                highestmodseq, last_seen_uid, backfill_cursor, backfill_done, jmap_id, selectable,
-                can_create_children, can_rename, can_delete
+                highestmodseq, last_seen_uid, backfill_cursor, backfill_done, jmap_id, graph_id,
+                selectable, can_create_children, can_rename, can_delete
          FROM folders WHERE id = ?1",
     )?;
     Ok(stmt.query_row(params![id], from_row).optional()?)
@@ -597,7 +599,7 @@ pub fn by_role(conn: &Connection, account_id: i64, role: &str) -> Result<Option<
                 f.uidvalidity AS uidvalidity, f.uidnext AS uidnext,
                 f.highestmodseq AS highestmodseq, f.last_seen_uid AS last_seen_uid,
                 f.backfill_cursor AS backfill_cursor, f.backfill_done AS backfill_done,
-                f.jmap_id AS jmap_id, f.selectable AS selectable,
+                f.jmap_id AS jmap_id, f.graph_id AS graph_id, f.selectable AS selectable,
                 f.can_create_children AS can_create_children,
                 f.can_rename AS can_rename, f.can_delete AS can_delete
          FROM folders f
@@ -616,8 +618,8 @@ pub fn by_role(conn: &Connection, account_id: i64, role: &str) -> Result<Option<
 pub fn by_jmap_role(conn: &Connection, account_id: i64, role: &str) -> Result<Option<Folder>> {
     let mut stmt = conn.prepare(
         "SELECT id, account_id, parent_id, path, delimiter, role, uidvalidity, uidnext,
-                highestmodseq, last_seen_uid, backfill_cursor, backfill_done, jmap_id, selectable,
-                can_create_children, can_rename, can_delete
+                highestmodseq, last_seen_uid, backfill_cursor, backfill_done, jmap_id, graph_id,
+                selectable, can_create_children, can_rename, can_delete
          FROM folders
          WHERE account_id=?1 AND role=?2 AND jmap_id IS NOT NULL AND selectable = 1
          LIMIT 1",
@@ -630,12 +632,26 @@ pub fn by_jmap_role(conn: &Connection, account_id: i64, role: &str) -> Result<Op
 pub fn by_jmap_id(conn: &Connection, account_id: i64, jmap_id: &str) -> Result<Option<Folder>> {
     let mut stmt = conn.prepare(
         "SELECT id, account_id, parent_id, path, delimiter, role, uidvalidity, uidnext,
-                highestmodseq, last_seen_uid, backfill_cursor, backfill_done, jmap_id, selectable,
-                can_create_children, can_rename, can_delete
+                highestmodseq, last_seen_uid, backfill_cursor, backfill_done, jmap_id, graph_id,
+                selectable, can_create_children, can_rename, can_delete
          FROM folders WHERE account_id = ?1 AND jmap_id = ?2 LIMIT 1",
     )?;
     Ok(stmt
         .query_row(params![account_id, jmap_id], from_row)
+        .optional()?)
+}
+
+/// The account's row for a Graph folder, if the last listing (or a change
+/// made here) knows it.
+pub fn by_graph_id(conn: &Connection, account_id: i64, graph_id: &str) -> Result<Option<Folder>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, account_id, parent_id, path, delimiter, role, uidvalidity, uidnext,
+                highestmodseq, last_seen_uid, backfill_cursor, backfill_done, jmap_id, graph_id,
+                selectable, can_create_children, can_rename, can_delete
+         FROM folders WHERE account_id = ?1 AND graph_id = ?2 LIMIT 1",
+    )?;
+    Ok(stmt
+        .query_row(params![account_id, graph_id], from_row)
         .optional()?)
 }
 
@@ -717,6 +733,96 @@ pub fn upsert_jmap(
     )?)
 }
 
+/// The local row a Graph folder's path names as its parent: the row at the
+/// part before the path's last `/`. A folder at the top has none. The row
+/// must already name a Graph folder, as a leftover no server folder owns is
+/// not yet known to be the parent.
+fn graph_parent_id(conn: &Connection, account_id: i64, path: &str) -> Result<Option<i64>> {
+    let Some((parent_path, _leaf)) = path.rsplit_once('/') else {
+        return Ok(None);
+    };
+    Ok(conn
+        .query_row(
+            "SELECT id FROM folders
+             WHERE account_id = ?1 AND path = ?2 AND graph_id IS NOT NULL
+             LIMIT 1",
+            params![account_id, parent_path],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?)
+}
+
+/// Mirrors one folder a Graph change made here created or renamed into the
+/// table, with the same shape the listing gives it: a selectable leaf with
+/// `/` between levels, its role, its parent, and the capability flags a
+/// Graph application account has. Every listed folder may take children; a
+/// folder the account made itself can also be renamed or deleted, while a
+/// system folder (one with a role) cannot. Returns its local id.
+///
+/// A path already taken by another Graph folder is told apart with a short
+/// id, as a JMAP mailbox is; a row no server folder owns yet takes the path
+/// over.
+pub fn upsert_graph(
+    conn: &Connection,
+    account_id: i64,
+    graph_id: &str,
+    path: &str,
+    role: Option<&str>,
+) -> Result<i64> {
+    if let Some(folder) = by_graph_id(conn, account_id, graph_id)? {
+        if let Some(conflict_id) = conn
+            .query_row(
+                "SELECT id FROM folders
+                 WHERE account_id=?1 AND path=?2 AND id<>?3 AND graph_id IS NULL",
+                params![account_id, path, folder.id],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?
+        {
+            conn.execute(
+                "UPDATE folders SET path = path || ' [removed ' || id || ']'
+                 WHERE id=?1",
+                params![conflict_id],
+            )?;
+        }
+        let path = unique_graph_name(conn, account_id, path, graph_id, Some(folder.id))?;
+        // Every listed folder may take children (Exchange allows subfolders
+        // under Inbox); only a folder the account made itself may be renamed
+        // or deleted, not one of the mailbox's system folders.
+        let renamable = i64::from(role.is_none());
+        conn.execute(
+            "UPDATE folders
+             SET graph_id=?2, path=?3, delimiter='/', role=?4, detected_role=?4,
+                 selectable=1, can_create_children=1, can_rename=?5, can_delete=?5,
+                 missing_on_server=0
+             WHERE id=?1",
+            params![folder.id, graph_id, path, role, renamable],
+        )?;
+        return Ok(folder.id);
+    }
+    let parent_id = graph_parent_id(conn, account_id, path)?;
+    let path = unique_graph_name(conn, account_id, path, graph_id, None)?;
+    let renamable = i64::from(role.is_none());
+    conn.execute(
+        "INSERT INTO folders (account_id, parent_id, path, delimiter, role,
+                              detected_role, graph_id, selectable, can_create_children,
+                              can_rename, can_delete)
+         VALUES (?1, ?2, ?3, '/', ?4, ?4, ?5, 1, 1, ?6, ?6)
+         ON CONFLICT(account_id, path) DO UPDATE SET
+           parent_id = excluded.parent_id, role = excluded.role,
+           detected_role = excluded.detected_role, graph_id = excluded.graph_id,
+           selectable = 1, can_create_children = 1,
+           can_rename = excluded.can_rename, can_delete = excluded.can_delete,
+           missing_on_server = 0",
+        params![account_id, parent_id, path, role, graph_id, renamable],
+    )?;
+    Ok(conn.query_row(
+        "SELECT id FROM folders WHERE account_id = ?1 AND graph_id = ?2",
+        params![account_id, graph_id],
+        |row| row.get(0),
+    )?)
+}
+
 /// Drops the folders of a JMAP account that no server mailbox stands for,
 /// left by an earlier server or protocol, once nothing is in them. Mail that
 /// stays there, such as the account's drafts and the sent mail only this
@@ -751,6 +857,46 @@ fn unique_jmap_name(
         return Ok(proposed.to_owned());
     }
     let short_id = jmap_id.chars().take(8).collect::<String>();
+    let base = format!("{proposed} [{short_id}]");
+    let mut candidate = base.clone();
+    let mut suffix = 2;
+    while conn
+        .query_row(
+            "SELECT 1 FROM folders
+             WHERE account_id=?1 AND path=?2 AND (?3 IS NULL OR id<>?3)",
+            params![account_id, candidate, exclude_id],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some()
+    {
+        candidate = format!("{base} {suffix}");
+        suffix += 1;
+    }
+    Ok(candidate)
+}
+
+/// `unique_jmap_name`'s rule for a Graph folder: a path held by another
+/// Graph folder is told apart with a short form of its id.
+fn unique_graph_name(
+    conn: &Connection,
+    account_id: i64,
+    proposed: &str,
+    graph_id: &str,
+    exclude_id: Option<i64>,
+) -> Result<String> {
+    let conflict: Option<Option<String>> = conn
+        .query_row(
+            "SELECT graph_id FROM folders
+             WHERE account_id=?1 AND path=?2 AND (?3 IS NULL OR id<>?3)",
+            params![account_id, proposed, exclude_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if conflict.is_none() || conflict == Some(None) {
+        return Ok(proposed.to_owned());
+    }
+    let short_id = graph_id.chars().take(8).collect::<String>();
     let base = format!("{proposed} [{short_id}]");
     let mut candidate = base.clone();
     let mut suffix = 2;
@@ -1835,5 +1981,156 @@ mod tests {
         assert_eq!(content_failures, 1);
         let folder = get(&conn, 1).unwrap().unwrap();
         assert_eq!((folder.last_seen_uid, folder.backfill_done), (0, false));
+    }
+
+    #[test]
+    fn graph_folder_upsert_inserts_a_graph_folder_row() {
+        let conn = testutil::conn();
+        testutil::seed_account(&conn);
+
+        let id = upsert_graph(&conn, 1, "graph-projects", "Projects", None).unwrap();
+        let folder = get(&conn, id).unwrap().unwrap();
+        assert_eq!(folder.account_id, 1);
+        assert_eq!(folder.graph_id.as_deref(), Some("graph-projects"));
+        assert_eq!(folder.path, "Projects");
+        assert_eq!(folder.delimiter.as_deref(), Some("/"));
+        assert_eq!(folder.parent_id, None);
+        assert_eq!(folder.role, None);
+        assert!(folder.selectable);
+        // A Graph application account may change its folders from here.
+        assert!(folder.can_create_children);
+        assert!(folder.can_rename);
+        assert!(folder.can_delete);
+        assert_eq!(
+            by_graph_id(&conn, 1, "graph-projects").unwrap().unwrap().id,
+            id
+        );
+        assert!(by_graph_id(&conn, 1, "no-such-folder").unwrap().is_none());
+        assert!(by_graph_id(&conn, 2, "graph-projects").unwrap().is_none());
+    }
+
+    #[test]
+    fn graph_folder_upsert_updates_a_known_folder_in_place() {
+        let conn = testutil::conn();
+        testutil::seed_account(&conn);
+        let id = upsert_graph(&conn, 1, "graph-one", "Projects", None).unwrap();
+
+        let again = upsert_graph(&conn, 1, "graph-one", "Archive", Some("archive")).unwrap();
+        assert_eq!(again, id);
+        let folder = get(&conn, id).unwrap().unwrap();
+        assert_eq!(folder.path, "Archive");
+        assert_eq!(folder.role.as_deref(), Some("archive"));
+        assert_eq!(
+            conn.query_row("SELECT COUNT(*) FROM folders", [], |row| row.get::<_, i64>(0))
+                .unwrap(),
+            2,
+            "the INBOX seed row and the Graph folder"
+        );
+    }
+
+    #[test]
+    fn graph_folder_upsert_keeps_two_graph_folders_with_one_path_apart() {
+        let conn = testutil::conn();
+        testutil::seed_account(&conn);
+        let first = upsert_graph(&conn, 1, "remote-one", "Projects/Release", None).unwrap();
+        let second = upsert_graph(&conn, 1, "remote-two", "Projects/Release", None).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(get(&conn, first).unwrap().unwrap().path, "Projects/Release");
+        assert_eq!(
+            get(&conn, second).unwrap().unwrap().path,
+            "Projects/Release [remote-t]"
+        );
+        assert_eq!(by_graph_id(&conn, 1, "remote-one").unwrap().unwrap().id, first);
+        assert_eq!(by_graph_id(&conn, 1, "remote-two").unwrap().unwrap().id, second);
+    }
+
+    #[test]
+    fn graph_folder_upsert_takes_over_a_row_no_graph_folder_owns() {
+        let conn = testutil::conn();
+        testutil::seed_account(&conn);
+        conn.execute(
+            "INSERT INTO folders (account_id, path) VALUES (1, 'Projects')",
+            [],
+        )
+        .unwrap();
+        let local: i64 = conn
+            .query_row("SELECT id FROM folders WHERE path = 'Projects'", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+
+        let id = upsert_graph(&conn, 1, "graph-projects", "Projects", None).unwrap();
+        assert_eq!(id, local);
+        assert_eq!(
+            get(&conn, id).unwrap().unwrap().graph_id.as_deref(),
+            Some("graph-projects")
+        );
+    }
+
+    #[test]
+    fn graph_folder_upsert_system_role_takes_children_but_is_not_renamed() {
+        let conn = testutil::conn();
+        testutil::seed_account(&conn);
+        let inbox = upsert_graph(&conn, 1, "graph-inbox", "Inbox", Some("inbox")).unwrap();
+        let folder = get(&conn, inbox).unwrap().unwrap();
+        assert!(folder.selectable);
+        // Exchange lets a folder be made inside the Inbox (Inbox/Processed),
+        // but the Inbox itself is neither renamed nor deleted.
+        assert!(folder.can_create_children);
+        assert!(!folder.can_rename);
+        assert!(!folder.can_delete);
+    }
+
+    #[test]
+    fn graph_folder_upsert_role_changes_reset_rename_and_delete() {
+        let conn = testutil::conn();
+        testutil::seed_account(&conn);
+        let made = upsert_graph(&conn, 1, "graph-one", "Projects", None).unwrap();
+        upsert_graph(&conn, 1, "graph-one", "Sent", Some("sent")).unwrap();
+        let sent = get(&conn, made).unwrap().unwrap();
+        assert!(sent.can_create_children);
+        assert!(!sent.can_rename);
+        assert!(!sent.can_delete);
+        upsert_graph(&conn, 1, "graph-one", "Projects", None).unwrap();
+        let projects = get(&conn, made).unwrap().unwrap();
+        assert!(projects.can_create_children);
+        assert!(projects.can_rename);
+        assert!(projects.can_delete);
+    }
+
+    #[test]
+    fn graph_folder_upsert_links_a_child_to_its_parent() {
+        let conn = testutil::conn();
+        testutil::seed_account(&conn);
+        let parent = upsert_graph(&conn, 1, "graph-parent", "Archive", Some("archive")).unwrap();
+        let child = upsert_graph(&conn, 1, "graph-child", "Archive/2026", None).unwrap();
+
+        assert_eq!(get(&conn, child).unwrap().unwrap().parent_id, Some(parent));
+        assert_eq!(get(&conn, parent).unwrap().unwrap().parent_id, None);
+    }
+
+    #[test]
+    fn graph_folder_upsert_clears_a_local_row_from_a_renamed_path() {
+        let conn = testutil::conn();
+        testutil::seed_account(&conn);
+        let id = upsert_graph(&conn, 1, "graph-one", "Projects", None).unwrap();
+        conn.execute(
+            "INSERT INTO folders (account_id, path) VALUES (1, 'Archive')",
+            [],
+        )
+        .unwrap();
+        let local: i64 = conn
+            .query_row("SELECT id FROM folders WHERE path = 'Archive'", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+
+        let renamed = upsert_graph(&conn, 1, "graph-one", "Archive", None).unwrap();
+        assert_eq!(renamed, id);
+        assert_eq!(get(&conn, id).unwrap().unwrap().path, "Archive");
+        assert_eq!(
+            get(&conn, local).unwrap().unwrap().path,
+            format!("Archive [removed {local}]")
+        );
     }
 }

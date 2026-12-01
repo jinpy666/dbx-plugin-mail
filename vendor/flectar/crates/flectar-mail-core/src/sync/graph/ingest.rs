@@ -8,7 +8,9 @@ use super::plan::{self, Flags, ORIGINAL_SUFFIX, PendingFlags};
 use crate::db::repo;
 use crate::error::{CoreError, Result};
 use crate::events::CoreEvent;
+use crate::graphmail::search::SearchHit;
 use crate::graphmail::{DeltaItem, GraphMailApi, GraphMessageMeta};
+use crate::mime::ParsedHeaders;
 use crate::models::{now_ms, roles};
 use crate::sync::engine::SyncCtx;
 use crate::sync::ingest::{self, Delivery, Importer};
@@ -134,6 +136,46 @@ fn set_identity(
         params![message_id, graph_id, change_key],
     )?;
     Ok(())
+}
+
+/// Stores a message a server search found as its header: the row a list
+/// shows, without a body. Opening it fetches the body like any message whose
+/// body is not cached here.
+pub(super) fn store_search_hit(
+    conn: &Connection,
+    importer: &mut Importer,
+    folder_id: i64,
+    folder_role: Option<&'static str>,
+    hit: &SearchHit,
+) -> Result<i64> {
+    let headers = ParsedHeaders {
+        message_id: hit.internet_message_id.clone(),
+        subject: hit.subject.clone(),
+        from: hit.from.clone(),
+        to: hit.to.clone(),
+        cc: hit.cc.clone(),
+        date_ms: hit.received_ms,
+        ..ParsedHeaders::default()
+    };
+    let imported = importer.insert(
+        conn,
+        &headers,
+        &Delivery {
+            folder_id,
+            folder_role,
+            uid: None,
+            received_ms: hit.received_ms,
+            seen: hit.is_read,
+            flagged: hit.flagged,
+            draft: hit.is_draft,
+            has_attachments: hit.has_attachments,
+            size: None,
+            receipt_handled: false,
+        },
+    )?;
+    set_identity(conn, imported.message_id, &hit.id, None)?;
+    repo::threads::recompute(conn, imported.thread_id)?;
+    Ok(imported.message_id)
 }
 
 /// Applies what a page of the feed says about mail already here: removals and

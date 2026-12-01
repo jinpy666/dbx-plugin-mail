@@ -511,6 +511,16 @@ async function s8() {
   const draftId = saved.result?.id ?? saved.result?.draft?.id
   check('S8：存草稿成功', Boolean(draftId), short(saved.error?.message ?? saved.result))
   if (!draftId) return
+  // 草稿回写是异步动作：等排队中的 save_draft 落完再模拟「本机草稿没收尾」，
+  // 否则它会把手动清掉的 Graph id 又写回去
+  for (let index = 0; index < 80; index += 1) {
+    const pending = sql(
+      dir,
+      `SELECT COUNT(*) FROM pending_actions WHERE message_id = ${draftId} AND kind = 'save_draft' AND state IN ('pending','inflight')`,
+    )
+    if (pending === '0') break
+    await new Promise((done) => setTimeout(done, 250))
+  }
   const messageId = 'edge-h3-unfinished@example.com'
   // 只留一份「只在本机」的草稿：没有 Graph id、没有排队的动作，带一个「可能已发出」的发送动作
   sql(dir, `UPDATE messages SET message_id = '${messageId}', graph_id = NULL WHERE id = ${draftId}`)

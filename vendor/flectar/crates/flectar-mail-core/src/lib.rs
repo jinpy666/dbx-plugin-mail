@@ -534,10 +534,6 @@ fn graph_has_no_browser_sign_in() -> CoreError {
     )
 }
 
-fn graph_folders_are_read_only() -> CoreError {
-    CoreError::Other("folders of Microsoft Graph accounts can't be changed from here yet".into())
-}
-
 /// The origin Graph accounts record as their server; no connection is made
 /// to it through the account's host and port columns.
 const GRAPH_API_HOST: &str = "graph.microsoft.com";
@@ -5945,7 +5941,27 @@ impl Core {
                     })
                     .await?
             }
-            MailProtocol::Graph => return Err(graph_folders_are_read_only()),
+            MailProtocol::Graph => {
+                let config = self.folder_account_config(account_id).await?;
+                let client = self.graph_mail_api(&config)?;
+                let parent_graph_id = match parent.as_ref() {
+                    Some(folder) => Some(folder.graph_id.clone().ok_or_else(|| {
+                        CoreError::NotFound(format!("remote folder {}", folder.id))
+                    })?),
+                    None => None,
+                };
+                let graph_id =
+                    graphmail::folders::create(&client, &name, parent_graph_id.as_deref()).await?;
+                let path = parent
+                    .as_ref()
+                    .map(|parent| format!("{}/{}", parent.path, name))
+                    .unwrap_or(name);
+                self.db
+                    .write(move |conn| {
+                        repo::folders::upsert_graph(conn, account_id, &graph_id, &path, None)
+                    })
+                    .await?
+            }
             MailProtocol::Jmap => {
                 let config = self.folder_account_config(account_id).await?;
                 let secret =
@@ -6159,7 +6175,25 @@ impl Core {
                 sync::gmail::rename_user_folder(&self.sync_ctx(), &config, folder_id, &full_name)
                     .await?;
             }
-            MailProtocol::Graph => return Err(graph_folders_are_read_only()),
+            MailProtocol::Graph => {
+                let config = self.folder_account_config(account_id).await?;
+                let client = self.graph_mail_api(&config)?;
+                let graph_id = folder
+                    .graph_id
+                    .as_deref()
+                    .ok_or_else(|| CoreError::NotFound(format!("remote folder {folder_id}")))?;
+                graphmail::folders::rename(&client, graph_id, &name).await?;
+                let new_name = parent_prefix
+                    .map(|parent| format!("{parent}{delimiter}{name}"))
+                    .unwrap_or(name);
+                self.db
+                    .write(move |conn| {
+                        repo::folders::rename_tree(
+                            conn, account_id, &old_name, &new_name, &delimiter,
+                        )
+                    })
+                    .await?;
+            }
             MailProtocol::Jmap => {
                 let config = self.folder_account_config(account_id).await?;
                 let secret =
@@ -6275,7 +6309,19 @@ impl Core {
                         .await?;
                 }
             }
-            MailProtocol::Graph => return Err(graph_folders_are_read_only()),
+            MailProtocol::Graph => {
+                let config = self.folder_account_config(account_id).await?;
+                let client = self.graph_mail_api(&config)?;
+                let graph_id = folder
+                    .graph_id
+                    .as_deref()
+                    .ok_or_else(|| CoreError::NotFound(format!("remote folder {folder_id}")))?;
+                // Graph deletes the mail in the folder with it, its children
+                // included, so the root's id is the one request.
+                graphmail::folders::delete(&client, graph_id).await?;
+                sync::delete_folder_tree(&self.sync_ctx(), account_id, folder.path, delimiter)
+                    .await?;
+            }
             MailProtocol::Jmap => {
                 let config = self.folder_account_config(account_id).await?;
                 let secret =
@@ -6341,6 +6387,17 @@ impl Core {
             .read(move |conn| repo::accounts::get_config(conn, account_id))
             .await?
             .ok_or_else(|| CoreError::NotFound(format!("account {account_id}")))
+    }
+
+    /// The Graph mail client of an account, for what the app does to it
+    /// outside a sync cycle (folders, drafts).
+    fn graph_mail_api(&self, config: &AccountConfig) -> Result<graphmail::GraphMailApi> {
+        graphmail::GraphMailApi::new(
+            self.tokens.clone(),
+            config.proxy_owner(),
+            config.id,
+            &config.username,
+        )
     }
 
     async fn folder_for_child(
@@ -7609,11 +7666,8 @@ impl Core {
                 // Protected drafts stay local until explicit Send. Even incomplete
                 // recipient lists must never cause a plaintext server upload.
                 let uploads_drafts = match mail_protocol {
-                    MailProtocol::Gmail | MailProtocol::Jmap => true,
-                    MailProtocol::Graph
-                    | MailProtocol::Imap
-                    | MailProtocol::Pop3
-                    | MailProtocol::Local => false,
+                    MailProtocol::Gmail | MailProtocol::Jmap | MailProtocol::Graph => true,
+                    MailProtocol::Imap | MailProtocol::Pop3 | MailProtocol::Local => false,
                 };
                 let sync_remote_account = if !security.enabled() && uploads_drafts {
                     tx.execute(
@@ -7810,7 +7864,7 @@ impl Core {
                     .query_row(
                         "SELECT m.account_id, m.thread_id, m.folder_id, m.uid, m.is_draft,
                                 COALESCE(f.role, ''), m.gm_msgid, m.gmail_draft_id,
-                                a.mail_protocol, m.jmap_id
+                                a.mail_protocol, m.jmap_id, m.graph_id
                          FROM messages m LEFT JOIN folders f ON f.id = m.folder_id
                          JOIN accounts a ON a.id = m.account_id
                          WHERE m.id = ?1",
@@ -7827,6 +7881,7 @@ impl Core {
                                 row.get::<_, Option<String>>(7)?,
                                 row.get::<_, MailProtocol>(8)?,
                                 row.get::<_, Option<String>>(9)?,
+                                row.get::<_, Option<String>>(10)?,
                             ))
                         },
                     )
@@ -7932,6 +7987,31 @@ impl Core {
                         staged_paths = repo::messages::take_draft_attachment_paths(conn, draft_id)?;
                         repo::messages::delete(conn, draft_id)?;
                     }
+                    MailProtocol::Graph => {
+                        // The server keeps the draft too: cancel a queued save
+                        // (which would otherwise file it again) and queue the
+                        // delete with the id the row still has.
+                        conn.execute(
+                            "UPDATE pending_actions SET state='cancelled',finished_at=?2
+                             WHERE message_id=?1 AND kind='save_draft'
+                               AND state IN ('pending','inflight')",
+                            rusqlite::params![draft_id, now_ms()],
+                        )?;
+                        if let Some(graph_id) = row.10.as_deref() {
+                            repo::actions::enqueue(
+                                conn,
+                                row.0,
+                                "delete_draft",
+                                None,
+                                row.1,
+                                &serde_json::json!({ "graphMessageId": graph_id }),
+                                None,
+                            )?;
+                            nudge_account = Some(row.0);
+                        }
+                        staged_paths = repo::messages::take_draft_attachment_paths(conn, draft_id)?;
+                        repo::messages::delete(conn, draft_id)?;
+                    }
                     MailProtocol::Imap if row.3.is_some() && row.5 != roles::TRASH => {
                         // This draft exists on IMAP. Move it optimistically and
                         // queue the matching remote move so the next sync cannot
@@ -7955,8 +8035,7 @@ impl Core {
                         )?;
                         nudge_account = Some(row.0);
                     }
-                    MailProtocol::Graph
-                    | MailProtocol::Imap
+                    MailProtocol::Imap
                     | MailProtocol::Pop3
                     | MailProtocol::Local => {
                         // Purely local drafts have no remote copy to preserve.

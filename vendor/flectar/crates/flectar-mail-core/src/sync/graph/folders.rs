@@ -96,6 +96,10 @@ fn apply_listing(
             continue;
         }
         let role = plan::role_for(folder.well_known.as_deref());
+        // Every listed folder may take children (Exchange allows subfolders
+        // under Inbox); only a folder the account made itself may be renamed
+        // or deleted.
+        let renamable = i64::from(role.is_none());
         let parent_id = folder
             .parent_id
             .as_deref()
@@ -131,10 +135,10 @@ fn apply_listing(
                     "UPDATE folders
                      SET graph_id = ?2, path = ?3, delimiter = '/', role = ?4,
                          detected_role = ?4, parent_id = ?5, selectable = 1,
-                         can_create_children = 0, can_rename = 0, can_delete = 0,
+                         can_create_children = 1, can_rename = ?6, can_delete = ?6,
                          missing_on_server = 0
                      WHERE id = ?1",
-                    params![row.id, folder.id, path, role, parent_id],
+                    params![row.id, folder.id, path, role, parent_id, renamable],
                 )?;
                 row.graph_id = Some(folder.id.clone());
                 row.path = path.clone();
@@ -155,8 +159,8 @@ fn apply_listing(
                     "INSERT INTO folders (account_id, parent_id, path, delimiter, role,
                                           detected_role, selectable, can_create_children,
                                           can_rename, can_delete, graph_id)
-                     VALUES (?1, ?2, ?3, '/', ?4, ?4, 1, 0, 0, 0, ?5)",
-                    params![account_id, parent_id, path, role, folder.id],
+                     VALUES (?1, ?2, ?3, '/', ?4, ?4, 1, 1, ?6, ?6, ?5)",
+                    params![account_id, parent_id, path, role, folder.id, renamable],
                 )?;
                 let id = tx.last_insert_rowid();
                 rows.push(Row {

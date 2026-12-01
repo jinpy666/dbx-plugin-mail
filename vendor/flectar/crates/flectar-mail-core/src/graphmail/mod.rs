@@ -12,7 +12,10 @@
 //! `Retry-After`), other 5xx `Network`. A change feed whose state the server
 //! no longer has is an `Other` that [`is_delta_expired`] recognizes.
 
+pub(crate) mod drafts;
 pub(crate) mod endpoints;
+pub(crate) mod folders;
+pub(crate) mod search;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -453,6 +456,60 @@ impl GraphMailApi {
         user_url(&self.mailbox)
     }
 
+    /// The url of `path` in this mailbox: `messages`, `mailFolders`, or one
+    /// of their items (`messages/{id}`).
+    pub(crate) fn url(&self, path: &str) -> String {
+        format!("{}/{}", self.user_url(), path)
+    }
+
+    /// A request with a JSON body; its answer's JSON (`null` when empty).
+    pub(crate) async fn send_json(
+        &self,
+        method: Method,
+        url: String,
+        body: Value,
+        scope: FailureScope,
+    ) -> Result<Value> {
+        let response = self
+            .checked(&Call::new(method, url).json(body), scope)
+            .await?;
+        response.json().await
+    }
+
+    /// A request that expects no answer.
+    pub(crate) async fn send_bare(
+        &self,
+        method: Method,
+        url: String,
+        scope: FailureScope,
+    ) -> Result<()> {
+        let response = self.checked(&Call::new(method, url), scope).await?;
+        response.drain().await;
+        Ok(())
+    }
+
+    /// A request whose body is one RFC 5322 file, base64 as `sendMail` takes
+    /// it; its answer's JSON (`null` when empty). A draft is made this way:
+    /// `POST .../messages` files the message in Drafts.
+    pub(crate) async fn send_mime_json(
+        &self,
+        method: Method,
+        url: String,
+        mime: &[u8],
+        scope: FailureScope,
+    ) -> Result<Value> {
+        if mime.is_empty() {
+            return Err(CoreError::Other("cannot upload an empty message".into()));
+        }
+        let encoded = base64::engine::general_purpose::STANDARD.encode(mime);
+        // The same allowance per size as an upload gets elsewhere here.
+        let timeout = HTTP_TIMEOUT.max(Duration::from_secs(encoded.len() as u64 / (64 * 1024)));
+        let response = self
+            .checked(&Call::new(method, url).text(encoded).timeout(timeout), scope)
+            .await?;
+        response.json().await
+    }
+
     /// The id of the folder Graph calls `name`; `None` when the mailbox has
     /// no such folder.
     async fn well_known_id(&self, user: &str, name: &str) -> Result<Option<String>> {
@@ -477,7 +534,7 @@ impl GraphMailApi {
         Ok(())
     }
 
-    async fn get_json(&self, url: &str, scope: FailureScope, paged: bool) -> Result<Value> {
+    pub(crate) async fn get_json(&self, url: &str, scope: FailureScope, paged: bool) -> Result<Value> {
         let mut call = Call::new(Method::GET, url.to_owned());
         if paged {
             call = call.paged();

@@ -62,6 +62,8 @@ function resetState() {
     ],
     // delta 队列：注入的变化等下一次带 deltaLink 的请求消费
     deltaQueue: [],
+    // 只被 $search 看到、不参与 delta 的邮件（模拟「本机窗口之外的历史邮件」）
+    searchOnly: [],
     deltaConsumed: 0,
     // 每个 delta 请求的记录：{ folderId, token, filter }（/__test/deltaRequests 读）
     deltaRequests: [],
@@ -127,11 +129,13 @@ function messageJson(message) {
     id: message.id,
     // 真实 Graph 每封邮件都有 conversationId；未标注的夹具退化为独立会话
     conversationId: message.conversation || message.id,
+    internetMessageId: header('Message-ID').slice(11).trim() || null,
     subject: decodeEncodedWord(header('Subject').slice(8).trim()),
     from: { emailAddress: { name: nameMatch ? nameMatch[1].trim() : from, address: addrMatch ? addrMatch[1] : from } },
     toRecipients: to.split(',').map((address) => ({ emailAddress: { address: address.trim() } })),
     receivedDateTime: message.received,
     isRead: message.seen,
+    isDraft: Boolean(message.draft),
     flag: { flagStatus: message.flagged ? 'flagged' : 'notFlagged' },
     hasAttachments: message.hasAttachments,
     bodyPreview: '正文',
@@ -181,10 +185,32 @@ export function startMockGraph() {
           return json(response, 200, {
             folders: state.folders.map((item) => ({
               id: item.id,
+              displayName: item.name,
+              parentId: item.parentId || null,
               wellKnown: item.wellKnown,
               messages: item.messages.map((message) => ({ id: message.id, subject: subjectOf(message), seen: message.seen, flagged: message.flagged })),
             })),
           })
+        }
+        if (path === '/__test/injectSearch') {
+          // 注入只被 $search 看到、不参与 delta 的邮件：{ subject, from?, to?, received?, seen? }
+          const spec = JSON.parse(body.toString() || '{}')
+          const message = {
+            id: nextId(),
+            received: spec.received || '2023-06-01T10:00:00Z',
+            seen: Boolean(spec.seen),
+            flagged: false,
+            hasAttachments: Boolean(spec.hasAttachments),
+            mime: mime({
+              subject: spec.subject || '历史邮件',
+              from: spec.from || '归档 <archive@example.com>',
+              to: spec.to || 'user@example.com',
+              messageId: `<search-${nextId()}@example.com>`,
+              date: 'Thu, 1 Jun 2023 10:00:00 +0000',
+            }),
+          }
+          state.searchOnly.push(message)
+          return json(response, 200, { id: message.id })
         }
         if (path === '/__test/deltaRequests') {
           return json(response, 200, { items: state.deltaRequests })
@@ -350,7 +376,24 @@ export function startMockGraph() {
             return json(response, 200, { displayName: '冒烟用户', userPrincipalName: 'user@example.com', id: 'me-1' })
           }
           if (path === '/v1.0/me/mailFolders') {
+            if (request.method === 'POST') {
+              // 建文件夹：{ displayName, parentFolderId? }；同一父级下重名回 409，像真实 Graph 一样
+              const spec = JSON.parse(body.toString() || '{}')
+              const name = String(spec.displayName || '').trim()
+              const parentId = spec.parentFolderId || ''
+              if (!name) return json(response, 400, { error: { code: 'ErrorInvalidRequest', message: 'displayName 不能为空' } })
+              if (parentId && !folder(parentId)) return json(response, 404, { error: { code: 'ErrorItemNotFound', message: '父文件夹不存在' } })
+              if (state.folders.some((entry) => entry.name === name && (entry.parentId || '') === parentId)) {
+                return json(response, 409, { error: { code: 'ErrorDuplicateFolderName', message: '同名文件夹已存在' } })
+              }
+              const created = { id: `f-${nextId()}`, name, wellKnown: '', total: 0, unread: 0, messages: [], parentId: parentId || null }
+              state.folders.push(created)
+              return json(response, 201, folderJson(created))
+            }
             return json(response, 200, { value: state.folders.map((item) => folderJson(item)) })
+          }
+          if (path === '/v1.0/me/messages' && request.method === 'GET') {
+            return handleMessageSearch(url, response, base)
           }
           {
             const folderMatch = path.match(/^\/v1\.0\/me\/mailFolders\/([^/]+)(\/.*)?$/)
@@ -360,6 +403,39 @@ export function startMockGraph() {
               if (!item) return json(response, 404, { error: { code: 'ErrorItemNotFound', message: '文件夹不存在' } })
               const rest = folderMatch[2] || ''
               if (rest === '' ) {
+                if (request.method === 'PATCH') {
+                  // 重命名：{ displayName }
+                  if (item.wellKnown && item.wellKnown !== 'archive') {
+                    return json(response, 400, { error: { code: 'ErrorWellKnownFolderName', message: '不能重命名系统文件夹' } })
+                  }
+                  const spec = JSON.parse(body.toString() || '{}')
+                  const name = String(spec.displayName || '').trim()
+                  if (!name) return json(response, 400, { error: { code: 'ErrorInvalidRequest', message: 'displayName 不能为空' } })
+                  if (state.folders.some((entry) => entry.id !== item.id && entry.name === name && (entry.parentId || '') === (item.parentId || ''))) {
+                    return json(response, 409, { error: { code: 'ErrorDuplicateFolderName', message: '同名文件夹已存在' } })
+                  }
+                  item.name = name
+                  return json(response, 200, folderJson(item))
+                }
+                if (request.method === 'DELETE') {
+                  if (item.wellKnown) {
+                    return json(response, 400, { error: { code: 'ErrorWellKnownFolderName', message: '不能删除系统文件夹' } })
+                  }
+                  // 真实 Graph 删除文件夹会连同子文件夹与其中的邮件一起删除
+                  const doomed = new Set([item.id])
+                  let grew = true
+                  while (grew) {
+                    grew = false
+                    for (const entry of state.folders) {
+                      if (entry.parentId && doomed.has(entry.parentId) && !doomed.has(entry.id)) {
+                        doomed.add(entry.id)
+                        grew = true
+                      }
+                    }
+                  }
+                  state.folders = state.folders.filter((entry) => !doomed.has(entry.id))
+                  return json(response, 204, {})
+                }
                 return json(response, 200, folderJson(item))
               }
               if (rest === '/childFolders') {
@@ -437,11 +513,99 @@ function folderJson(item) {
     id: item.id,
     displayName: item.name,
     wellKnownFolderName: item.wellKnown || null,
+    parentFolderId: item.parentId || null,
     totalItemCount: item.total,
     unreadItemCount: item.unread,
-    childFolderCount: 0,
+    childFolderCount: state.folders.filter((entry) => entry.parentId === item.id).length,
     isHidden: false,
   }
+}
+
+/** `$search` 的服务端搜索：KQL 的 from:/to:/cc:/subject:/body:/received>=/received<=/isRead:/hasAttachments: 与自由文本；多个条件取交集 */
+function handleMessageSearch(url, response, base) {
+  const terms = (url.searchParams.get('$search') || '')
+    .replace(/^"|"$/g, '')
+    // Graph 的 KQL 在外层引号里用 \" 和 \\ 转义
+    .replace(/\\"/g, '"')
+    .replace(/\\\\/g, '\\')
+    .match(/(?:[^\s"]+:"[^"]*"|[^\s"]+|"[^"]*")/g) || []
+  const top = Math.max(1, Number(url.searchParams.get('$top') || 25))
+  const start = Math.max(0, Number(url.searchParams.get('$skiptoken') || 0))
+  const header = (text, name) => (text.match(new RegExp(`^${name}:\\s*(.+?)\\s*$`, 'im')) || [])[1] || ''
+  const hits = []
+  for (const item of state.folders) {
+    for (const message of item.messages) {
+      const text = message.mime
+      const subject = decodeEncodedWord(header(text, 'Subject'))
+      const from = header(text, 'From')
+      const to = header(text, 'To')
+      const cc = header(text, 'Cc')
+      const matches = terms.every((term) => {
+        const property = term.match(/^([A-Za-z]+)(>=|<=)?:(.*)$/)
+        if (!property) {
+          const needle = term.replace(/^"|"$/g, '').toLowerCase()
+          return [subject, from, to, cc, text].some((field) => field.toLowerCase().includes(needle))
+        }
+        const [, name, comparing, raw] = property
+        const value = raw.replace(/^"|"$/g, '')
+        switch (`${name.toLowerCase()}${comparing || ''}`) {
+          case 'from': return from.toLowerCase().includes(value.toLowerCase())
+          case 'to': return to.toLowerCase().includes(value.toLowerCase())
+          case 'cc': return cc.toLowerCase().includes(value.toLowerCase())
+          case 'subject': return subject.toLowerCase().includes(value.toLowerCase())
+          case 'body': return text.toLowerCase().includes(value.toLowerCase())
+          case 'received>=': return message.received >= value
+          case 'received<=': return message.received <= value
+          case 'isread': return message.seen === (value.toLowerCase() === 'true')
+          case 'hasattachments': return Boolean(message.hasAttachments) === (value.toLowerCase() === 'true')
+          default: return true
+        }
+      })
+      if (matches) hits.push({ item, message })
+    }
+  }
+  // 只被 $search 看到的历史邮件（不在 delta 里，模拟本机窗口之外的邮件）
+  for (const message of state.searchOnly) {
+    const text = message.mime
+    const subject = decodeEncodedWord(header(text, 'Subject'))
+    const from = header(text, 'From')
+    const to = header(text, 'To')
+    const cc = header(text, 'Cc')
+    const matches = terms.every((term) => {
+      const property = term.match(/^([A-Za-z]+)(>=|<=)?:(.*)$/)
+      if (!property) {
+        const needle = term.replace(/^"|"$/g, '').toLowerCase()
+        return [subject, from, to, cc, text].some((field) => field.toLowerCase().includes(needle))
+      }
+      const [, name, comparing, raw] = property
+      const value = raw.replace(/^"|"$/g, '')
+      switch (`${name.toLowerCase()}${comparing || ''}`) {
+        case 'from': return from.toLowerCase().includes(value.toLowerCase())
+        case 'to': return to.toLowerCase().includes(value.toLowerCase())
+        case 'cc': return cc.toLowerCase().includes(value.toLowerCase())
+        case 'subject': return subject.toLowerCase().includes(value.toLowerCase())
+        case 'body': return text.toLowerCase().includes(value.toLowerCase())
+        case 'received>=': return message.received >= value
+        case 'received<=': return message.received <= value
+        case 'isread': return message.seen === (value.toLowerCase() === 'true')
+        case 'hasattachments': return Boolean(message.hasAttachments) === (value.toLowerCase() === 'true')
+        default: return true
+      }
+    })
+    if (matches) hits.push({ item: folder('f-inbox'), message })
+  }
+  hits.sort((a, b) => (a.message.received < b.message.received ? 1 : a.message.received > b.message.received ? -1 : 0))
+  const page = hits.slice(start, start + top)
+  const body = {
+    value: page.map(({ item, message }) => ({ ...messageJson(message), parentFolderId: item.id })),
+  }
+  if (start + page.length < hits.length) {
+    const query = new URLSearchParams(url.searchParams)
+    query.set('$skiptoken', String(start + page.length))
+    query.set('$top', String(top))
+    body['@odata.nextLink'] = `${base}${userPrefix}/messages?${query.toString()}`
+  }
+  return json(response, 200, body)
 }
 
 function handleDelta(item, url, base, response) {
@@ -509,13 +673,22 @@ function handleMessage(messageMatch, request, body, url, response, base) {
     const contentType = request.headers['content-type'] || ''
     const target = folder('f-drafts')
     if (contentType.startsWith('text/plain')) {
-      const message = { id: nextId(), received: now(), seen: true, flagged: false, hasAttachments: false, mime: body.toString('utf8') }
+      // Graph 的 MIME 建草稿（和 sendMail 一样）收 base64 编码的 RFC 5322 原文
+      const encoded = body.toString('utf8').trim()
+      let text = encoded
+      try {
+        const decoded = Buffer.from(encoded, 'base64').toString('utf8')
+        if (decoded.includes('\r\n\r\n') || /^Message-ID:/im.test(decoded)) text = decoded
+      } catch {
+        /* 不是 base64 就按原文存 */
+      }
+      const message = { id: nextId(), received: now(), seen: true, flagged: false, hasAttachments: false, draft: true, mime: text }
       target.messages.push(message)
       target.total = target.messages.length
       return json(response, 201, { id: message.id })
     }
     const spec = JSON.parse(body.toString() || '{}')
-    const message = { id: nextId(), received: now(), seen: true, flagged: false, hasAttachments: false, mime: mime({ subject: spec.subject || '(mock 草稿)', from: '我 <user@example.com>', to: (spec.toRecipients || []).map((entry) => entry.emailAddress?.address).join(', '), messageId: `<draft-${nextId()}@example.com>` }) }
+    const message = { id: nextId(), received: now(), seen: true, flagged: false, hasAttachments: false, draft: true, mime: mime({ subject: spec.subject || '(mock 草稿)', from: '我 <user@example.com>', to: (spec.toRecipients || []).map((entry) => entry.emailAddress?.address).join(', '), messageId: `<draft-${nextId()}@example.com>` }) }
     target.messages.push(message)
     target.total = target.messages.length
     return json(response, 201, { id: message.id })
@@ -544,6 +717,11 @@ function handleMessage(messageMatch, request, body, url, response, base) {
         response.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' })
         return response.end(message.mime)
       }
+    }
+    const historical = state.searchOnly.find((entry) => entry.id === id)
+    if (historical) {
+      response.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' })
+      return response.end(historical.mime)
     }
     return json(response, 404, { error: { code: 'ErrorItemNotFound', message: '邮件不存在' } })
   }

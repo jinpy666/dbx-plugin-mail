@@ -14,6 +14,7 @@ mod folders;
 mod ingest;
 pub mod plan;
 mod round;
+mod search_ops;
 
 use super::engine::{
     PauseEnd, PriorityFetchCmd, SyncCmd, SyncCtx, caught_up, check_interval, note_limit,
@@ -485,9 +486,9 @@ async fn run_actor(
     }
 }
 
-/// Serves the reads the app waits for: a message whose body isn't here yet.
-/// Attachments are read from the stored message, and Graph accounts have no
-/// server search.
+/// Serves the reads the app waits for: a message whose body isn't here yet,
+/// and a search of the mailbox on the server. Attachments are read from the
+/// stored message.
 async fn run_reader(ctx: SyncCtx, config: AccountConfig, mut rx: mpsc::Receiver<PriorityFetchCmd>) {
     let account_id = config.id;
     let mut api: Option<GraphMailApi> = None;
@@ -514,8 +515,34 @@ async fn run_reader(ctx: SyncCtx, config: AccountConfig, mut rx: mpsc::Receiver<
                     "attachments of Graph mail are read from the stored message".into(),
                 ));
             }
-            PriorityFetchCmd::Search { complete, .. } => {
-                let _ = complete.send(Err("Graph accounts have no server search".into()));
+            PriorityFetchCmd::Search {
+                tree,
+                cursor,
+                limit,
+                complete,
+            } => {
+                if api.is_none() {
+                    api = GraphMailApi::new(
+                        ctx.tokens.clone(),
+                        config.proxy_owner(),
+                        account_id,
+                        &config.username,
+                    )
+                    .map_err(|error| tracing::warn!(account_id, %error, "could not create the Graph reader"))
+                    .ok();
+                }
+                let result = match api.as_ref() {
+                    Some(client) => {
+                        search_ops::search_server(&ctx, &config, client, &tree, &cursor, limit).await
+                    }
+                    None => Err(CoreError::Other(
+                        "the Graph reader is not available".into(),
+                    )),
+                };
+                if let Err(error) = &result {
+                    tracing::warn!(account_id, %error, "Graph server search failed");
+                }
+                let _ = complete.send(result.map_err(|error| error.to_string()));
             }
         }
     }

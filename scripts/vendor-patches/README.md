@@ -29,8 +29,13 @@
 IMAP + XOAUTH2（委派令牌），Exchange 的 IMAP/SMTP 不接受应用令牌，只有 Graph REST
 能用，所以必须在 core 里新增一条邮件传输，而不是只加一个授权方式。
 
-- `0003`：对**上游已有文件**的改动（18 个文件）。
+- `0003`：对**上游已有文件**的改动（19 个文件，含 `search/server.rs` 的 Graph KQL 翻译、
+  `db/repo/folders.rs` 的 `graph_id`/`upsert_graph`）。
 - `0004`：**纯新增文件**（`graphmail/`、`sync/graph/`、迁移 `078_graph_app_only.sql`）。
+
+`0004` 覆盖的能力：文件夹发现与增量同步、读正文/附件、旗标、移动/归档/垃圾/删除/永久删除、
+发信（Sent Items 副本按 Message-ID 认领）、服务端搜索（`$search` 分页）、文件夹增删改、
+草稿 MIME 上传/替换/删除（按 Message-ID 幂等）。
 
 重新 vendoring 时最可能冲突、需要人工复核的位置（按风险排序）：
 
@@ -45,8 +50,14 @@ IMAP + XOAUTH2（委派令牌），Exchange 的 IMAP/SMTP 不接受应用令牌�
    `non-exhaustive patterns: Graph not covered`——这是设计目的，按语义补分支即可。
    注意 `mark_all_read.rs` 和 SQL 里按字符串比较协议的地方（`'imap'`、`"gmail"`）
    编译器**不会**提醒，重新 vendoring 后要 grep 一遍。
-3. **`lib.rs` 里的 Graph 账户 API**（`add_graph_app_account` 等）和孤儿原件清扫
+3. **`lib.rs` 里的 Graph 账户 API**（`add_graph_app_account` 等）、文件夹三臂
+   （新建/重命名/删除）、草稿动作入队（`save_draft` / `delete_draft`）和孤儿原件清扫
    （`DURABLE_ORIGINAL_SUFFIXES` 数组长度与其 SQL 占位符数必须一致，否则 Core 启动即失败）。
+4. **`sync/graph/actions/send.rs` 发送前撤掉服务器草稿**：那一步让「发送后本地收尾失败」
+   的草稿仍能被 Sent Items 的副本认领（`ingest::unfinished_send` 只认没有 Graph id 的
+   草稿）。不要去掉，也不要把服务器草稿的删除挪到 `finish_sent` 之后。
+5. **`search/server.rs`**：Graph 表达不了的搜索条件必须**放宽**（`Part::unsearchable`），
+   不要为了精确而发 Graph KQL 不支持的属性（`$search` 对未列出的属性行为不定）。
 
 补丁不碰的约束：`graphmail/endpoints.rs` 的端点覆盖仅在 debug 构建且显式设置
 `DBX_MAIL_TEST_ENDPOINTS=1` 时生效，release 构建永远只连微软固定端点——不要放宽。

@@ -157,6 +157,37 @@ pub(super) async fn send_draft(
     };
 
     if !already_sent {
+        // A draft this device filed in the mailbox's Drafts folder gives that
+        // copy up before the message goes out: a send whose local finish is
+        // lost then leaves a draft that lives only here, which sync settles by
+        // the copy in Sent Items. A copy the mailbox kept linked stays, and
+        // `finish_sent` removes it once the send has ended.
+        if let Some(graph_id) = server_draft.as_deref() {
+            match crate::graphmail::drafts::discard(api, graph_id).await {
+                Ok(()) | Err(CoreError::NotFound(_)) => {
+                    let id = graph_id.to_owned();
+                    ctx.db
+                        .write(move |conn| {
+                            conn.execute(
+                                "UPDATE messages
+                                 SET graph_id = NULL, graph_change_key = NULL
+                                 WHERE id = ?1 AND graph_id = ?2",
+                                params![draft_id, id],
+                            )?;
+                            Ok(())
+                        })
+                        .await?;
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        account_id,
+                        draft_id,
+                        error = %error,
+                        "could not remove the draft from the mailbox before sending"
+                    );
+                }
+            }
+        }
         // From here on Graph may take the message, whatever happens to this
         // device: a note of that is saved first, to stable storage, so a send
         // that stops before the answer comes, as when the app stops, is never
