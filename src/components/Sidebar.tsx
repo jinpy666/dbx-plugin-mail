@@ -24,6 +24,7 @@ import { ChevronDown, ChevronUp } from 'lucide-react'
 import type { LucideIcon } from 'lucide-react'
 import { t } from '../lib/i18n'
 import * as api from '../lib/rpc'
+import { isAppOnlyAccount } from '../lib/rpc/account'
 import { moveSavedSearch } from '../lib/rpc/search'
 import { retainSavedCounts, useSavedCounts } from './search/useSavedCounts'
 import { viewsNavSections } from './nav/viewsSections'
@@ -123,13 +124,20 @@ export function Sidebar() {
 
   const LABEL_COLORS = ['#3584e4', '#22a06b', '#f5b301', '#f59e0b', '#8b5cf6', '#d946ef', '#ff5b4d', '#64748b']
 
+  /** 该账户能否新建文件夹：Graph 纯后台账户后端一律拒绝（其文件夹 canCreateChildren 均为 false） */
+  const canCreateFolderIn = (accountId: number): boolean => {
+    if (!isAppOnlyAccount(accounts.find((item) => item.id === accountId))) return true
+    return mailboxes.some((box) => box.accountId === accountId && box.canCreateChildren === true)
+  }
+
   const accountForNewFolder = (): number => {
     if (scope.accountId) return scope.accountId
     if (scope.mailboxId) {
       const box = mailboxes.find((item) => item.id === scope.mailboxId)
       if (box) return box.accountId
     }
-    return visibleAccounts[0]?.id ?? 0
+    // 没有明确账户时优先挑一个能建文件夹的
+    return (visibleAccounts.find((item) => canCreateFolderIn(item.id)) ?? visibleAccounts[0])?.id ?? 0
   }
 
   const submitLabel = async () => {
@@ -208,6 +216,8 @@ export function Sidebar() {
   const filtered = allowed ? accounts.filter((account) => allowed.includes(account.id)) : accounts
   const visibleAccounts = filtered.length ? filtered : accounts
   const profileName = profile?.name || t(locale, 'profile.default')
+  const newFolderAccountId = accountForNewFolder()
+  const newFolderBlocked = newFolderAccountId > 0 && !canCreateFolderIn(newFolderAccountId)
 
   return (
     <aside className="sidebar">
@@ -596,10 +606,13 @@ export function Sidebar() {
 
         <button
           className="nav-row"
-          style={{ marginTop: 4 }}
+          style={{ marginTop: 4, ...(newFolderBlocked ? { opacity: 0.5, cursor: 'not-allowed' } : {}) }}
+          data-test="nav-new-folder"
+          disabled={newFolderBlocked}
+          title={newFolderBlocked ? t(locale, 'folder.newUnavailable') : undefined}
           onClick={() => {
             const accountId = accountForNewFolder()
-            if (!accountId) return
+            if (!accountId || !canCreateFolderIn(accountId)) return
             setFolderDraft({ mode: 'create', accountId, name: '' })
           }}
         >

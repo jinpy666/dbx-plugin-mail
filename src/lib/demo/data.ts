@@ -393,6 +393,48 @@ const scrollSample = richParam === '2'
 /** ?evil=1：挂一封刻意构造的恶意邮件，供 scripts/sanitize-check.mjs 做注入回归 */
 const evilSample = demoSearch.get('evil') !== null
 
+/*
+ * ?apponly=1：追加一个 Graph 纯后台（应用权限）账户与只读文件夹，用来检查这类账户的
+ * UI 门控（无重新授权、更新 Client Secret、日历/Teams 提示、不能新建文件夹……）。
+ * 默认演示不含它，免得改变其它回归脚本断言的账户数量。
+ */
+if (demoSearch.get('apponly') !== null) {
+  accounts.push(
+    {
+      // Graph 纯后台（应用权限）账户：无浏览器重新授权、无日历/Teams、文件夹只读；
+      // clientId/tenantId 引擎不下发（恒为空串），目标邮箱在 userId
+      id: 5,
+      email: 'ops@contoso.example',
+      displayName: 'Ops Mailbox',
+      username: 'ops@contoso.example',
+      provider: 'graph',
+      protocol: 'graph',
+      authType: 'oauth2_app',
+      tenantId: '',
+      clientId: '',
+      userId: 'ops@contoso.example',
+      imapHost: '',
+      imapPort: 0,
+      imapSecurity: '',
+      smtpHost: '',
+      smtpPort: 0,
+      smtpSecurity: '',
+      signature: '',
+      color: '#e5a50a',
+      syncEnabled: true,
+      syncInterval: 15,
+      lastSyncAt: now - 8 * minute,
+      lastError: '',
+    },
+  )
+  mailboxes.push(
+    // Graph 纯后台账户：文件夹只读（引擎下发 canCreateChildren/canRename/canDelete 均为 false）
+    { ...mailbox(5, 'Inbox', 'inbox', 0, 0, 0), canCreateChildren: false, canRename: false, canDelete: false },
+    { ...mailbox(5, 'Sent Items', 'sent', 0, 0, 1), canCreateChildren: false, canRename: false, canDelete: false },
+    { ...mailbox(5, 'Drafts', 'drafts', 0, 0, 2), canCreateChildren: false, canRename: false, canDelete: false },
+  )
+}
+
 const scrollSampleHtml = `<style>
   html, body { height: 100%; overflow: hidden; margin: 0; padding: 0; }
   body { font-family: -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 14px; color: #1f2328; background: #f4f5f7; }

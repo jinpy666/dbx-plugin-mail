@@ -363,6 +363,43 @@ export function demoAccountTest(): Promise<unknown> {
 
 export function demoAccountAdd(params: Record<string, unknown>): Promise<unknown> {
   const email = String(params.email ?? 'new@example.com')
+  // Graph 纯后台（无 oauthState + clientSecret）：模拟后端的联网探测——
+  // 租户不能是 common，密钥填 "invalid" 时给可读错误，同邮箱再加即幂等重登记
+  if (params.provider === 'graph' && !params.oauthState && params.clientSecret) {
+    const tenant = String(params.tenantId ?? '').trim()
+    if (!tenant || tenant.toLowerCase() === 'common') {
+      return demoFail(300, '请填写租户 ID（纯后台接入需要具体的租户，不能用 common）')
+    }
+    if (String(params.clientSecret) === 'invalid') {
+      return demoFail(600, '应用令牌换取失败：Client Secret 无效或已过期（AADSTS7000215）')
+    }
+    const userId = String(params.userId ?? '').trim() || email
+    const existing = accounts.find((item) => item.provider === 'graph' && item.email === email)
+    if (existing) return delay({ account: existing, vault: 'keyring', warnings: [] }, 400)
+    const account: Account = {
+      ...accounts[0],
+      id: accounts.length + 1,
+      email,
+      displayName: String(params.displayName ?? '').trim() || email.split('@')[0],
+      username: email,
+      provider: 'graph',
+      protocol: 'graph',
+      authType: 'oauth2_app',
+      // 引擎不下发 clientId/tenantId；密钥更不会存进账户对象
+      tenantId: '',
+      clientId: '',
+      userId,
+      imapHost: '',
+      imapPort: 0,
+      imapSecurity: '',
+      smtpHost: '',
+      smtpPort: 0,
+      smtpSecurity: '',
+      signature: '',
+    }
+    accounts.push(account)
+    return delay({ account, vault: 'keyring', warnings: [] }, 600)
+  }
   const account: Account = {
     ...accounts[0],
     id: accounts.length + 1,
@@ -385,8 +422,14 @@ export function demoAccountUpdate(params: Record<string, unknown>): Promise<unkn
   const id = Number(params.id)
   const index = accounts.findIndex((item) => item.id === id)
   if (index >= 0) {
-    accounts[index] = { ...accounts[index], ...(params as unknown as Account) }
-    return Promise.resolve({ account: accounts[index] })
+    // 纯后台账户轮换 Client Secret：模拟后端联网校验（"invalid" → 可读错误）；
+    // 密钥只在此处读取，不写进账户对象，也不回显
+    const { clientSecret, ...rest } = params
+    if (typeof clientSecret === 'string' && clientSecret.trim() === 'invalid') {
+      return demoFail(600, '应用令牌换取失败：Client Secret 无效或已过期（AADSTS7000215）')
+    }
+    accounts[index] = { ...accounts[index], ...(rest as unknown as Account) }
+    return clientSecret ? delay({ account: accounts[index] }, 500) : Promise.resolve({ account: accounts[index] })
   }
   return Promise.reject(new Error('账户不存在'))
 }
@@ -506,6 +549,24 @@ const demoAutoReplies: Record<number, AutoReplySettings> = {}
 
 export function demoAccountAutoReply(params: Record<string, unknown>): Promise<unknown> {
   const id = Number(params.accountId)
+  // Graph 纯后台账户：引擎报告 capability=none（无 Sieve / 服务器端自动回复）
+  if (accounts.find((item) => item.id === id)?.authType === 'oauth2_app') {
+    return delay(
+      {
+        settings: {
+          enabled: false,
+          subject: '',
+          text: '',
+          startsAt: null,
+          endsAt: null,
+          contactsOnly: false,
+          domainOnly: false,
+        },
+        capability: 'none',
+      },
+      150,
+    )
+  }
   // 演示模式给一份默认空设置：设置页折叠区可直接展开与编辑（capability=sieve）。
   return delay(
     {

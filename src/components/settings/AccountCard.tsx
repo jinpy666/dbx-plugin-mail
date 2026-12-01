@@ -1,13 +1,14 @@
 /**
  * 设置 → 账户：单个账户卡片。
  *
- * 展示账户身份与错误，编辑签名（失焦保存），Graph 账户可重新授权；
+ * 展示账户身份与错误，编辑签名（失焦保存），Graph 浏览器授权账户可重新授权
+ * （纯后台账户改为「更新 Client Secret」）；
  * 折叠面板含账户级同步/存储设置（legacy 引擎无接口时整块隐藏）、
  * 服务器连接参数（密码账户）、账户网络设置与文件夹的显示/同步勾选
  * （乐观更新，失败回滚）。
  */
-import { useEffect, useState } from 'react'
-import { Check, ChevronRight, Folder, Loader2, RefreshCw, ShieldCheck, Trash2 } from 'lucide-react'
+import { useEffect, useRef, useState } from 'react'
+import { Check, ChevronRight, Folder, KeyRound, Loader2, RefreshCw, ShieldCheck, Trash2 } from 'lucide-react'
 import { toast } from 'sonner'
 import { t } from '../../lib/i18n'
 import { openExternalLink } from '../../lib/workbench'
@@ -18,6 +19,8 @@ import {
   accountNetwork,
   accountNetworkCheck,
   accountNetworkSet,
+  accountUpdateGraphApp,
+  isAppOnlyAccount,
   type AccountNetworkSettings,
   type AccountProxyShape,
 } from '../../lib/rpc/account'
@@ -58,6 +61,8 @@ export function AccountCard({ account }: { account: Account }) {
   const [foldersOpen, setFoldersOpen] = useState(false)
   const [foldersBusy, setFoldersBusy] = useState(false)
   const isGraph = account.provider === 'graph'
+  /** Graph 纯后台（应用权限）账户：无用户登录，不能浏览器重新授权；密钥轮换走「更新 Client Secret」 */
+  const isAppOnly = isAppOnlyAccount(account)
   /** POP3 账户（protocol 由引擎下发；缺省视为 imap）：仅这类账户有「服务器副本保留」 */
   const isPop3 = account.protocol === 'pop3'
   /** 服务器设置区只给密码/基本认证账户看；Graph OAuth 账户的服务器参数由授权决定 */
@@ -209,7 +214,8 @@ export function AccountCard({ account }: { account: Account }) {
 
   /** Graph 重新授权：重走浏览器授权 → 认领新 refresh_token */
   const reauthorize = async () => {
-    if (reauthBusy) return
+    // 纯后台账户没有用户登录，后端也会拒绝；入口已隐藏，这里再兜一层
+    if (reauthBusy || isAppOnly) return
     setReauthBusy(true)
     try {
       const begin = await api.oauthBegin(account.tenantId || 'common', account.clientId, undefined, account.id)
@@ -260,9 +266,11 @@ export function AccountCard({ account }: { account: Account }) {
           <div className="acct-title">{displayName(account.displayName, account.email)}</div>
           <div className="acct-sub">
             {account.email} ·{' '}
-            {isGraph
-              ? `Graph OAuth2 · ${account.tenantId || 'common'}`
-              : `${account.imapHost}:${account.imapPort} · ${account.smtpHost}:${account.smtpPort}`}
+            {isAppOnly
+              ? `${t(locale, 'settings.appOnlyKind')}${account.userId ? ` · ${account.userId}` : ''}`
+              : isGraph
+                ? `Graph OAuth2 · ${account.tenantId || 'common'}`
+                : `${account.imapHost}:${account.imapPort} · ${account.smtpHost}:${account.smtpPort}`}
           </div>
           {account.lastError && (
             <div className="acct-sub" style={{ color: 'var(--red)' }}>
@@ -270,7 +278,7 @@ export function AccountCard({ account }: { account: Account }) {
             </div>
           )}
         </div>
-        {isGraph && (
+        {isGraph && !isAppOnly && (
           <button
             className="icon-btn"
             title={t(locale, 'settings.reauth')}
@@ -490,6 +498,7 @@ export function AccountCard({ account }: { account: Account }) {
       )}
 
       {showServerSection && <ServerSection account={account} />}
+      {isAppOnly && <AppSecretSection account={account} />}
       <NetworkSection accountId={account.id} />
       <FolderRolesSection accountId={account.id} />
       <AutoReplySection accountId={account.id} />
@@ -897,6 +906,83 @@ function ServerSection({ account }: { account: Account }) {
               </button>
             </div>
           )}
+        </div>
+      )}
+    </div>
+  )
+}
+
+/**
+ * Graph 纯后台账户的「更新 Client Secret」折叠区：account/update { id, clientSecret }。
+ * 后端联网校验新密钥，错误给可读文案；密钥输入框非受控，提交后（成败）立即清空，
+ * 不进状态、不写日志、不回显。clientId/tenantId 引擎不下发，所以这里只轮换密钥。
+ */
+function AppSecretSection({ account }: { account: Account }) {
+  const locale = useUI((state) => state.locale)
+  const [open, setOpen] = useState(false)
+  const [busy, setBusy] = useState(false)
+  /** 只记「有没有填」来控制保存按钮，不保存密钥本身 */
+  const [filled, setFilled] = useState(false)
+  const inputRef = useRef<HTMLInputElement>(null)
+
+  const save = async () => {
+    const input = inputRef.current
+    const clientSecret = input?.value.trim() ?? ''
+    if (!clientSecret || busy) return
+    setBusy(true)
+    try {
+      await accountUpdateGraphApp({ id: account.id, clientSecret })
+      toast.success(t(locale, 'settings.appSecretUpdated'))
+      void useMail.getState().reloadMeta()
+    } catch (error) {
+      toast.error(
+        t(locale, 'settings.saveFailed', { message: error instanceof Error ? error.message : String(error) }),
+      )
+    } finally {
+      if (input) input.value = ''
+      setFilled(false)
+      setBusy(false)
+    }
+  }
+
+  return (
+    <div className="acct-sync">
+      <button className="acct-sync-head" data-test="app-secret-fold" onClick={() => setOpen(!open)}>
+        <ChevronRight size={13} className={open ? 'rot' : ''} />
+        <KeyRound size={13} />
+        <span>{t(locale, 'settings.appSecretUpdate')}</span>
+        {busy && <Loader2 size={11} className="spin" />}
+      </button>
+      {open && (
+        <div className="acct-sync-body">
+          <div className="hint">{t(locale, 'settings.appSecretHint')}</div>
+          <label className="acct-set-row">
+            <span>{t(locale, 'wizard.clientSecret')}</span>
+            <input
+              className="input"
+              type="password"
+              data-test="app-secret-input"
+              ref={inputRef}
+              autoComplete="off"
+              spellCheck={false}
+              style={{ maxWidth: 240 }}
+              onChange={(event) => setFilled(event.target.value.trim() !== '')}
+              onKeyDown={(event) => {
+                if (event.key === 'Enter') void save()
+              }}
+            />
+          </label>
+          <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+            <button
+              className="btn btn-sm btn-primary"
+              data-test="app-secret-save"
+              disabled={busy || !filled}
+              onClick={() => void save()}
+            >
+              {busy ? <Loader2 size={13} className="spin" /> : <Check size={13} />}
+              {t(locale, 'action.save')}
+            </button>
+          </div>
         </div>
       )}
     </div>

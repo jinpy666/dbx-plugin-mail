@@ -19,6 +19,8 @@ import {
   deleteEvent,
   saveEvent,
 } from '../../lib/rpc/calendar'
+import { isAppOnlyAccount } from '../../lib/rpc/account'
+import { useMail } from '../../stores/mail'
 import { useUI } from '../../stores/ui'
 import { t } from '../../lib/i18n'
 import { openExternalLink } from '../../lib/workbench'
@@ -60,6 +62,7 @@ export function EventEditor({ calendars, initial, draftStart, draftAllDay, onClo
   const [location, setLocation] = useState(initial?.location ?? '')
   const [description, setDescription] = useState(initial?.description ?? '')
   const [calendarId, setCalendarId] = useState(initial?.calendarId ?? defaultCalendarId)
+  const mailAccounts = useMail((state) => state.accounts)
   const [recurrence, setRecurrence] = useState(() => (initial ? recurrenceChoice(initial) : 'none'))
   const [customRule, setCustomRule] = useState(() => {
     const choice = initial ? recurrenceChoice(initial) : 'none'
@@ -135,9 +138,13 @@ export function EventEditor({ calendars, initial, draftStart, draftAllDay, onClo
     }
   }
 
+  /** Teams 会议挂在事件所属账户上；纯后台（应用权限）账户没有用户登录，后端会拒绝 */
+  const meetingAccountId = initial?.accountId ?? calendars.find((item) => item.id === calendarId)?.accountId ?? 0
+  const teamsBlocked = isAppOnlyAccount(mailAccounts.find((item) => item.id === meetingAccountId))
+
   const addTeams = async () => {
-    const accountId = initial?.accountId ?? calendars.find((item) => item.id === calendarId)?.accountId ?? 0
-    if (!accountId) return
+    const accountId = meetingAccountId
+    if (!accountId || teamsBlocked) return
     setBusy(true)
     try {
       let result = await createTeamsMeeting({
@@ -313,10 +320,15 @@ export function EventEditor({ calendars, initial, draftStart, draftAllDay, onClo
                 {t(locale, 'calendar.editor.meeting.open')}
               </a>
             ) : null}
-            {!joinUrl && (
+            {!joinUrl && !teamsBlocked && (
               <button type="button" className="cal-btn" disabled={!editable || busy || startsAt <= 0} onClick={addTeams}>
                 {busy ? t(locale, 'calendar.editor.meeting.creating') : t(locale, 'calendar.editor.meeting.teams')}
               </button>
+            )}
+            {!joinUrl && teamsBlocked && (
+              <span className="cal-hint" data-testid="teams-app-only-hint">
+                {t(locale, 'calendar.settings.appOnlyHint')}
+              </span>
             )}
           </div>
         </div>

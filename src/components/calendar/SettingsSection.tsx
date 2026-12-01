@@ -27,6 +27,8 @@ import {
   setDefaultCalendar,
   syncCalendars,
 } from '../../lib/rpc/calendar'
+import { isAppOnlyAccount } from '../../lib/rpc/account'
+import { useMail } from '../../stores/mail'
 import { useUI } from '../../stores/ui'
 import { t } from '../../lib/i18n'
 import { openExternalLink } from '../../lib/workbench'
@@ -34,26 +36,41 @@ import '../../styles/calendar.css'
 
 const COLORS = ['#3584e4', '#2ec27e', '#9141ac', '#e01b24', '#e5a50a', '#2190a4']
 
-/** 账户选项的最小形状（避免依赖 stores/mail 的完整账户流） */
+/** 账户选项的最小形状 */
 export interface CalendarAccountOption {
   id: number
   email: string
   /** graph 账户才能发起 Microsoft/Google 的浏览器授权 */
   provider: 'imap' | 'graph'
+  /** 纯后台（应用权限）账户没有用户登录，不能做 Microsoft/Google 授权 */
+  authType?: string
 }
 
 export function CalendarSettingsSection({ accounts }: { accounts?: CalendarAccountOption[] }) {
   const locale = useUI((state) => state.locale)
+  // 设置页与日历视图都不传 accounts：缺省取邮件账户，否则 CalDAV 没有 accountId、Microsoft 授权找不到账户
+  const mailAccounts = useMail((state) => state.accounts)
+  const accountList: CalendarAccountOption[] = accounts ?? mailAccounts
   const [connections, setConnections] = useState<CalConnection[]>([])
   const [calendars, setCalendars] = useState<CalCalendar[]>([])
   const [policy, setPolicy] = useState<InvitationPolicy>('known')
   const [kind, setKind] = useState<CalendarKind>('caldav')
-  const [accountId, setAccountId] = useState(accounts?.[0]?.id ?? 0)
+  const [accountId, setAccountId] = useState(accountList[0]?.id ?? 0)
   const [url, setUrl] = useState('')
   const [username, setUsername] = useState('')
   const [password, setPassword] = useState('')
   const [busy, setBusy] = useState(false)
   const [pendingState, setPendingState] = useState<string | null>(null)
+
+  const isOauthKind = kind !== 'caldav'
+  // Google/Microsoft 授权要用户登录：只有 graph 且非纯后台（应用权限）账户可用
+  const oauthAccounts = accountList.filter((item) => item.provider === 'graph' && !isAppOnlyAccount(item))
+  /** 只有纯后台 Graph 账户：不给连接按钮（后端会拒绝），改显示提示 */
+  const onlyAppOnly = isOauthKind && oauthAccounts.length === 0 && accountList.some((item) => isAppOnlyAccount(item))
+  const pickableAccounts = isOauthKind ? oauthAccounts : accountList
+  const selectedAccountId = pickableAccounts.some((item) => item.id === accountId)
+    ? accountId
+    : (pickableAccounts[0]?.id ?? 0)
 
   const refresh = useCallback(async () => {
     const [connResult, calResult, settingsResult] = await Promise.all([
@@ -96,16 +113,18 @@ export function CalendarSettingsSection({ accounts }: { accounts?: CalendarAccou
       if (kind === 'caldav') {
         if (!url.trim()) throw new Error(t(locale, 'calendar.settings.url'))
         await connectCalendar('caldav', {
-          accountId: accountId || accounts?.[0]?.id || 0,
+          accountId: selectedAccountId,
           url: url.trim(),
           username: username.trim(),
           ...(password ? { password } : {}),
         })
       } else {
-        // Google/Microsoft：浏览器授权。imap 账户没有 OAuth，选第一个
-        // graph 账户；没有则报错。
-        const oauthAccount = accounts?.find((item) => item.provider === 'graph')
-        if (!oauthAccount) throw new Error(t(locale, 'calendar.settings.authFailed'))
+        // Google/Microsoft：浏览器授权。imap 账户没有 OAuth，只能用 graph 账户；
+        // 纯后台账户没有用户登录，不在候选里；没有可用账户则报错。
+        const oauthAccount = oauthAccounts.find((item) => item.id === selectedAccountId)
+        if (!oauthAccount) {
+          throw new Error(t(locale, onlyAppOnly ? 'calendar.settings.appOnlyHint' : 'calendar.settings.authFailed'))
+        }
         const result = await connectCalendar(kind, { accountId: oauthAccount.id })
         if (result.pending && result.state) {
           if (result.authorizeUrl) void openExternalLink(result.authorizeUrl)
@@ -220,11 +239,11 @@ export function CalendarSettingsSection({ accounts }: { accounts?: CalendarAccou
             </label>
           ))}
         </div>
-        {accounts && accounts.length > 0 && (
+        {pickableAccounts.length > 0 && (
           <label className="cal-field">
             <span className="cal-field-label">{t(locale, 'calendar.settings.account')}</span>
-            <select value={accountId} onChange={(event) => setAccountId(Number(event.target.value))}>
-              {accounts.map((item) => (
+            <select value={selectedAccountId} onChange={(event) => setAccountId(Number(event.target.value))}>
+              {pickableAccounts.map((item) => (
                 <option key={item.id} value={item.id}>{item.email}</option>
               ))}
             </select>
@@ -247,8 +266,18 @@ export function CalendarSettingsSection({ accounts }: { accounts?: CalendarAccou
           </>
         )}
         {kind !== 'caldav' && pendingState && <div className="cal-hint">{t(locale, 'calendar.settings.waitingConsent')}</div>}
+        {onlyAppOnly && (
+          <div className="cal-hint" data-testid="calendar-app-only-hint">
+            {t(locale, 'calendar.settings.appOnlyHint')}
+          </div>
+        )}
         <div>
-          <button type="button" className="cal-btn is-primary" disabled={busy} onClick={() => void connect()}>
+          <button
+            type="button"
+            className="cal-btn is-primary"
+            disabled={busy || onlyAppOnly}
+            onClick={() => void connect()}
+          >
             {t(locale, 'calendar.settings.connect')}
           </button>
           <button type="button" className="cal-btn" disabled={busy} onClick={() => void sync()} style={{ marginLeft: 8 }}>

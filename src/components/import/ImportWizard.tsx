@@ -18,6 +18,7 @@ import type { Account } from '../../lib/rpc/account'
 import {
   accountImport,
   accountImportPreview,
+  isAppOnlyAccount,
   type ImportPreviewEntry,
   type ImportSource,
 } from '../../lib/rpc/account'
@@ -35,13 +36,15 @@ export function ImportWizard({
   onClose: () => void
 }) {
   const locale = useUI((state) => state.locale)
+  // 导入进已有账户：Graph 纯后台账户后端不接收导入，不列为目标
+  const importTargets = accounts.filter((account) => !isAppOnlyAccount(account))
   const [source, setSource] = useState<ImportSource>('thunderbird')
   const [path, setPath] = useState('')
   const [step, setStep] = useState<Step>('select')
   const [preview, setPreview] = useState<ImportPreviewEntry[] | null>(null)
   const [truncated, setTruncated] = useState(false)
   const [destination, setDestination] = useState<'local' | 'account'>('local')
-  const [accountId, setAccountId] = useState<number>(accounts[0]?.id ?? 0)
+  const [accountId, setAccountId] = useState<number>(importTargets[0]?.id ?? 0)
   const [busy, setBusy] = useState(false)
   const [result, setResult] = useState<{
     imported: number
@@ -203,7 +206,9 @@ export function ImportWizard({
                     }
                   >
                     <option value="local">{t(locale, 'import.destinationLocal')}</option>
-                    <option value="account">{t(locale, 'import.destinationAccount')}</option>
+                    <option value="account" disabled={importTargets.length === 0}>
+                      {t(locale, 'import.destinationAccount')}
+                    </option>
                   </select>
                 </div>
                 {destination === 'account' && (
@@ -214,7 +219,7 @@ export function ImportWizard({
                       value={String(accountId)}
                       onChange={(event) => setAccountId(Number(event.target.value))}
                     >
-                      {accounts.map((account) => (
+                      {importTargets.map((account) => (
                         <option key={account.id} value={String(account.id)}>
                           {account.email}
                         </option>

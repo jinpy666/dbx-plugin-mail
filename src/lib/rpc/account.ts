@@ -17,7 +17,7 @@ export interface Account {
   provider: 'imap' | 'graph'
   /** imap / pop3 / local；flectar 引擎的 mail_protocol，缺省视为 imap */
   protocol?: string
-  /** password / oauth2 */
+  /** password / oauth2 / AUTH_TYPE_APP_ONLY（Graph 纯后台） */
   authType: string
   tenantId: string
   clientId: string
@@ -45,6 +45,18 @@ export interface Account {
   trustedCertificatePem?: string
   /** 仅收信：开启后无需 SMTP 服务器 */
   receiveOnly?: boolean
+}
+
+/** 与 backend/src/model.rs 的 AUTH_TYPE_APP_ONLY 同值：Graph 纯后台（client_credentials）账户 */
+export const AUTH_TYPE_APP_ONLY = 'oauth2_app'
+
+/**
+ * Graph 纯后台（应用权限）账户：没有用户登录，所以没有浏览器重新授权、
+ * 微软日历 / Teams 会议，也不能新建/重命名/删除文件夹（后端一律拒绝）。
+ * 注意此类账户的 clientId/tenantId 引擎不下发（恒为空串）。
+ */
+export function isAppOnlyAccount(account: { authType?: string } | null | undefined): boolean {
+  return account?.authType === AUTH_TYPE_APP_ONLY
 }
 
 /** 账户级同步/存储设置（core AccountSettings 的 v1 视图） */
@@ -96,6 +108,19 @@ export function accountAdd(payload: Record<string, unknown>): Promise<{ account:
 
 export function accountUpdate(payload: Record<string, unknown>): Promise<{ account: Account }> {
   return call('account/update', payload)
+}
+
+/**
+ * Graph 纯后台账户轮换应用注册：只改给出的字段（与已存注册合并，空串=不改），
+ * 后端会联网校验新值，错误给可读文案。clientSecret 只经此调用透传，调用方用完即清。
+ */
+export function accountUpdateGraphApp(payload: {
+  id: number
+  clientSecret?: string
+  tenantId?: string
+  clientId?: string
+}): Promise<{ account: Account }> {
+  return call('account/update', payload, NETWORK_TIMEOUT)
 }
 
 export function accountRemove(id: number): Promise<{ deleted: boolean }> {

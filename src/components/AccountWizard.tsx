@@ -37,6 +37,8 @@ interface FormState {
   signature: string
   tenantId: string
   clientId: string
+  /** Graph 纯后台的目标邮箱（留空 = 上方邮箱）；Client Secret 不进表单状态，见 clientSecretRef */
+  userId: string
 }
 
 const EMPTY: FormState = {
@@ -63,6 +65,7 @@ const EMPTY: FormState = {
   signature: '',
   tenantId: 'common',
   clientId: '',
+  userId: '',
 }
 
 /**
@@ -80,6 +83,8 @@ const isJmapGuessUrl = (url: string, presets: ProviderPreset[]): boolean =>
 /** W4-D：账户类型五选（IMAP/JMAP/Graph/POP3/本地邮件）。 */
 type ProviderChoice = 'imap' | 'jmap' | 'graph' | 'pop3' | 'local'
 type AuthPhase = 'idle' | 'auth' | 'done' | 'failed'
+/** Graph 接入方式：浏览器授权（默认）/ 纯后台（应用权限，client_credentials） */
+type GraphMode = 'browser' | 'app'
 
 const TYPE_CHOICES: ProviderChoice[] = ['imap', 'jmap', 'graph', 'pop3', 'local']
 
@@ -94,6 +99,7 @@ export function AccountWizard() {
   const [form, setForm] = useState<FormState>(EMPTY)
   const [presets, setPresets] = useState<ProviderPreset[]>([])
   const [providerChoice, setProviderChoice] = useState<ProviderChoice>('imap')
+  const [graphMode, setGraphMode] = useState<GraphMode>('browser')
   const [advanced, setAdvanced] = useState(false)
   const [testing, setTesting] = useState(false)
   const [busy, setBusy] = useState(false)
@@ -103,6 +109,8 @@ export function AccountWizard() {
   const [authPhase, setAuthPhase] = useState<AuthPhase>('idle')
   const [authUrl, setAuthUrl] = useState('')
   const emailRef = useRef<HTMLInputElement>(null)
+  /** Client Secret 输入框（非受控）：值只留在 DOM 里，提交时读取并立即清空，不进 React/zustand 状态 */
+  const clientSecretRef = useRef<HTMLInputElement>(null)
   /** 用户手改过服务器字段（host/port/security）：预设不再静默覆盖；换域名 / 快捷条 / 一键填入时重置 */
   const [serversDirty, setServersDirty] = useState(false)
   const authStateRef = useRef('')
@@ -129,6 +137,8 @@ export function AccountWizard() {
     [presets, domain],
   )
   const isGraph = providerChoice === 'graph'
+  /** Graph 纯后台接入（应用权限）：无浏览器授权，凭 Client ID + Secret 直接读目标邮箱 */
+  const isAppOnly = isGraph && graphMode === 'app'
   const isLocal = providerChoice === 'local'
   const isPop3 = providerChoice === 'pop3'
   const isJmap = providerChoice === 'jmap'
@@ -472,6 +482,60 @@ export function AccountWizard() {
     }
   }
 
+  /** Graph 纯后台（应用权限，client_credentials）：无浏览器，account/add 先联网探测租户/应用/邮箱，
+   *  通过才建号（密钥错误/缺权限 → 可读错误）。Client Secret 只在这里读取并立即清空输入框。 */
+  const addGraphApp = async () => {
+    const secretInput = clientSecretRef.current
+    const email = form.email.trim()
+    const tenantId = form.tenantId.trim()
+    const clientId = form.clientId.trim()
+    if (!email.includes('@')) {
+      setError(t(locale, 'wizard.required'))
+      return
+    }
+    if (!clientId) {
+      setError(t(locale, 'wizard.clientIdRequired'))
+      return
+    }
+    if (!tenantId || tenantId.toLowerCase() === 'common') {
+      setError(t(locale, 'wizard.tenantRequiredApp'))
+      return
+    }
+    if (!secretInput?.value.trim()) {
+      setError(t(locale, 'wizard.clientSecretRequired'))
+      return
+    }
+    setBusy(true)
+    setError('')
+    try {
+      await addAccount({
+        provider: 'graph',
+        email,
+        displayName: form.displayName.trim(),
+        tenantId,
+        clientId,
+        clientSecret: secretInput.value.trim(),
+        userId: form.userId.trim() || email,
+      })
+      toast.success(t(locale, 'wizard.added'))
+      closeDialog()
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : String(cause))
+    } finally {
+      // 成败都不留着密钥：失败时用户需重新粘贴（后端错误文案会指出是哪一项不对）
+      if (secretInput) secretInput.value = ''
+      setBusy(false)
+    }
+  }
+
+  /** 切换 Graph 接入方式；纯后台必须是具体租户，默认的 common 清空让用户显式填写。 */
+  const pickGraphMode = (mode: GraphMode) => {
+    setGraphMode(mode)
+    setAuthPhase('idle')
+    setError('')
+    if (mode === 'app' && form.tenantId.trim().toLowerCase() === 'common') update({ tenantId: '' })
+  }
+
   const addPop3 = async () => {
     if (!form.pop3Host.trim()) {
       setError(t(locale, 'acct.pop3Required'))
@@ -521,9 +585,10 @@ export function AccountWizard() {
 
   const submit = async () => {
     if (isGraph) {
-      // 上游只支持浏览器授权（公共客户端 + PKCE）；纯后台 client_credentials
-      // 不再是选项，避免用户建出一个新引擎不会同步的账户。
-      await authorizeAndAdd()
+      // 浏览器授权（公共客户端 + PKCE）与纯后台（应用权限）两种接入；
+      // 纯后台由默认引擎的 core 直接支持，account/add 带 clientSecret 即可。
+      if (isAppOnly) await addGraphApp()
+      else await authorizeAndAdd()
       return
     }
     if (isLocal) {
@@ -723,19 +788,39 @@ export function AccountWizard() {
           {isGraph ? (
             <>
               <div className="field">
+                <span className="field-label">{t(locale, 'wizard.graphMode')}</span>
+                <div className="field-row" data-test="wizard-graph-modes" style={{ flexWrap: 'wrap', marginBottom: 4 }}>
+                  {(['browser', 'app'] as const).map((mode) => (
+                    <button
+                      key={mode}
+                      type="button"
+                      className={`btn btn-sm${graphMode === mode ? ' btn-primary' : ''}`}
+                      data-test={`wizard-graph-mode-${mode}`}
+                      aria-pressed={graphMode === mode}
+                      disabled={busy}
+                      onClick={() => pickGraphMode(mode)}
+                    >
+                      {t(locale, mode === 'app' ? 'wizard.graphMode.app' : 'wizard.graphMode.browser')}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <div className="field">
                 <span className="field-label">{t(locale, 'wizard.tenant')}</span>
                 <input
                   className="input"
+                  data-test="wizard-tenant"
                   value={form.tenantId}
-                  placeholder="common"
+                  placeholder={isAppOnly ? 'contoso.onmicrosoft.com' : 'common'}
                   onChange={(event) => update({ tenantId: event.target.value })}
                 />
-                <span className="hint">{t(locale, 'wizard.tenantHint')}</span>
+                <span className="hint">{t(locale, isAppOnly ? 'wizard.tenantHint.app' : 'wizard.tenantHint')}</span>
               </div>
               <div className="field">
                 <span className="field-label">{t(locale, 'wizard.clientId')}</span>
                 <input
                   className="input"
+                  data-test="wizard-client-id"
                   value={form.clientId}
                   placeholder="00000000-0000-0000-0000-000000000000"
                   onChange={(event) => update({ clientId: event.target.value })}
@@ -745,7 +830,43 @@ export function AccountWizard() {
                 />
                 <span className="hint">{t(locale, 'wizard.clientIdHint')}</span>
               </div>
+              {isAppOnly && (
+                <>
+                  <div className="field">
+                    <span className="field-label">{t(locale, 'wizard.clientSecret')}</span>
+                    {/* 非受控 + autoComplete=off：密钥不进状态、不被浏览器记住，提交后立即清空 */}
+                    <input
+                      className="input"
+                      type="password"
+                      data-test="wizard-client-secret"
+                      ref={clientSecretRef}
+                      autoComplete="off"
+                      spellCheck={false}
+                      onKeyDown={(event) => {
+                        if (event.key === 'Enter') void submit()
+                      }}
+                    />
+                    <span className="hint">{t(locale, 'wizard.clientSecretHint.app')}</span>
+                  </div>
+                  <div className="field">
+                    <span className="field-label">{t(locale, 'wizard.userId')}</span>
+                    <input
+                      className="input"
+                      data-test="wizard-user-id"
+                      value={form.userId}
+                      placeholder={form.email.trim() || 'name@example.com'}
+                      autoComplete="off"
+                      onChange={(event) => update({ userId: event.target.value })}
+                      onKeyDown={(event) => {
+                        if (event.key === 'Enter') void submit()
+                      }}
+                    />
+                    <span className="hint">{t(locale, 'wizard.userIdHint')}</span>
+                  </div>
+                </>
+              )}
               <div
+                data-test="wizard-graph-guide"
                 style={{
                   display: 'flex',
                   gap: 8,
@@ -759,9 +880,9 @@ export function AccountWizard() {
                 }}
               >
                 <ShieldHint />
-                <span>{t(locale, 'wizard.azureGuide')}</span>
+                <span>{t(locale, isAppOnly ? 'wizard.appGuide' : 'wizard.azureGuide')}</span>
               </div>
-              {authUrl && (
+              {authUrl && !isAppOnly && (
                 <div className="field">
                   <span className="field-label">{t(locale, 'wizard.authWaiting')}</span>
                   <div className="field-row">
@@ -1105,7 +1226,7 @@ export function AccountWizard() {
               ? busy
                 ? t(locale, 'acct.localMailCreating')
                 : t(locale, 'acct.localMailCreate')
-              : isGraph
+              : isGraph && !isAppOnly
                 ? busy
                   ? t(locale, 'wizard.authorizing')
                   : t(locale, 'wizard.authAdd')

@@ -932,9 +932,15 @@ export const useMail = create<MailState>((set, get) => ({
     let mailboxId = scope.mailboxId ?? 0
     let accountId = scope.accountId ?? 0
     if (!mailboxId) {
-      const inbox = mailboxes.find((mailbox) => mailbox.role === 'inbox' && mailbox.selectable)
+      // 没有明确文件夹时落到第一个收件箱；Graph 纯后台账户后端不接收导入，跳过
+      const inbox = mailboxes.find(
+        (mailbox) =>
+          mailbox.role === 'inbox' &&
+          mailbox.selectable &&
+          !api.isAppOnlyAccount(accounts.find((account) => account.id === mailbox.accountId)),
+      )
       mailboxId = inbox?.id ?? 0
-      accountId = inbox?.accountId ?? accounts[0]?.id ?? 0
+      accountId = inbox?.accountId ?? accounts.find((account) => !api.isAppOnlyAccount(account))?.id ?? 0
     }
     if (!mailboxId) throw new Error('先添加一个账户')
     await api.importEml(accountId, mailboxId, path)
