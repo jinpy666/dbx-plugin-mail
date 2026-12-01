@@ -4,12 +4,16 @@
 //!
 //! - IMAP/SMTP 账户：从 SecretStore 的 `mail:<email>` 取密码；
 //! - Graph（委托）账户：从 `oauth2:<email>` 取 refresh token，写成 core 的
-//!   `OAuthBundle`（version 1，公共客户端）；机密客户端与纯后台账户没有
-//!   可迁移的等价物，跳过并记录原因；
-//! - 宿主连接账户：跳过——密码来自 DBX 连接存储，由 `connection/connect`
+//!   `OAuthBundle`（version 1，公共客户端）；机密客户端（浏览器授权 + client
+//!   secret）没有可迁移的等价物，跳过并记录原因；
+//! - Graph 纯后台（`oauth2_app`，client credentials）账户：从 `graphsecret:<email>`
+//!   （或账户行里的引用）取 client secret，调 core 的 `add_graph_app_account`
+//!   重新登记。登记要联网探测租户/邮箱，所以失败时保留旧行、把原因记进迁移
+//!   状态（`failed`），下次启动重试；
+//! - 宿主连接账户：跳过——密码/secret 来自 DBX 连接存储，由 `connection/connect`
 //!   重建（见 [`super::hostconn`]）。
 //!
-//! 导入用 `import_account_configs`（不联网、不探测），写入凭据后调用
+//! 密码与委托账户用 `import_account_configs`（不联网、不探测），写入凭据后调用
 //! `resume_account` 清掉 `needs_reauth` 并启动同步。已存在的 core 账户按
 //! 邮箱跳过；上一次迁移中途失败的账户会在下次启动时补写凭据。
 
@@ -17,8 +21,8 @@ use std::sync::Arc;
 
 use flectar_mail_core::accounts::credentials::{CredentialStore, Slot};
 use flectar_mail_core::models::{
-    AccountSettings, AuthKind, ConnectionSecurity, MailConnectionSettings, MailProtocol,
-    PortableAccountConfig, Provider,
+    AccountSettings, AddGraphAppAccountArgs, AuthKind, ConnectionSecurity,
+    MailConnectionSettings, MailProtocol, PortableAccountConfig, Provider,
 };
 use serde_json::{json, Value};
 
@@ -131,10 +135,21 @@ pub fn run(app: &Arc<App>, handle: &EngineHandle) -> Report {
         }
         let graph = account.provider == "graph";
         if graph && account.auth_type == crate::model::AUTH_TYPE_APP_ONLY {
-            report.skipped.push((
-                email.clone(),
-                "纯后台 client_credentials 账户在新引擎没有等价物，请改用浏览器授权".into(),
-            ));
+            // 纯后台（client credentials）账户：用旧库的 client secret 在 core 里
+            // 重新登记。登记会联网探测租户/邮箱，失败只记原因、保留旧行，
+            // 下次启动再试；已在 core 里的账户只在停在 needs_reauth 时补登记。
+            let existing_graph = existing
+                .iter()
+                .find(|item| item.email.eq_ignore_ascii_case(&email));
+            if existing_graph.is_some_and(|item| item.sync_state != "needs_reauth") {
+                continue;
+            }
+            match migrate_graph_app(app, handle, account) {
+                Ok(GraphMigration::Done) if existing_graph.is_some() => report.repaired.push(email),
+                Ok(GraphMigration::Done) => report.imported.push(email),
+                Ok(GraphMigration::Blocked(reason)) => report.skipped.push((email, reason)),
+                Err(reason) => report.failed.push((email, reason)),
+            }
             continue;
         }
         if graph
@@ -207,6 +222,117 @@ pub fn run(app: &Arc<App>, handle: &EngineHandle) -> Report {
     }
 
     report
+}
+
+/// legacy 里纯后台 client secret 的保管键前缀（`accounts::add` 写入的
+/// `graphsecret:<email>`）。
+const LEGACY_GRAPH_SECRET_PREFIX: &str = "graphsecret:";
+
+/// 从旧账户行里的引用列和邮箱得出要读的保管键。引用列来自旧库（可被篡改/损坏），
+/// 只接受 `graphsecret:` 命名空间里的键，否则按「没有」处理并给出明确原因，
+/// 不会拿它去读保管库里任意条目（例如别的账户的密码）。引用为空时用 legacy
+/// 约定的 `graphsecret:<email>`。
+fn legacy_graph_secret_key(reference: &str, email: &str) -> Result<String, String> {
+    let reference = reference.trim();
+    if reference.is_empty() {
+        return Ok(format!("{LEGACY_GRAPH_SECRET_PREFIX}{}", email.trim()));
+    }
+    if !reference.starts_with(LEGACY_GRAPH_SECRET_PREFIX) {
+        return Err(format!(
+            "旧账户的 client secret 引用不在预期的保管空间（{LEGACY_GRAPH_SECRET_PREFIX}*），已拒绝读取，请重新添加该账户"
+        ));
+    }
+    Ok(reference.to_string())
+}
+
+/// 旧库纯后台账户的 client secret：按账户行里的引用取（限 `graphsecret:` 键），
+/// 没有引用时用 legacy 约定的 `graphsecret:<email>`。
+fn legacy_graph_secret(app: &Arc<App>, account: &crate::model::Account) -> Result<String, String> {
+    let reference = {
+        let conn = app.db();
+        db::account_client_secret_ref(&conn, account.id).unwrap_or_default()
+    };
+    let key = legacy_graph_secret_key(&reference, &account.email)?;
+    let secret = app
+        .secrets
+        .load(&key)
+        .map_err(|error| format!("读取旧 client secret 失败：{error}"))?;
+    if secret.trim().is_empty() {
+        return Err("旧凭据里没有 client secret，请重新添加该账户".into());
+    }
+    Ok(secret.trim().to_string())
+}
+
+/// 旧纯后台账户迁移的结果：登记完成，或因为账户当前由宿主连接管理而跳过。
+enum GraphMigration {
+    Done,
+    Blocked(String),
+}
+
+/// core 账户当前是否由宿主连接管理（有绑定，或内存里有宿主给的 Graph 凭据）。
+/// 迁移的「补登记」会把旧库的 secret 持久化，对宿主管理的账户不能这么做——
+/// 那会把宿主的凭据体系换成旧库里的一份，也会让断开之后账户仍能取令牌。
+fn host_managed_reason(
+    app: &Arc<App>,
+    handle: &EngineHandle,
+    account_id: i64,
+) -> Option<String> {
+    let managed = super::hostconn::connection_for(app, account_id).is_some()
+        || handle.credentials().has_overlay(account_id, Slot::GraphApp);
+    managed.then(|| {
+        "账户当前由宿主连接管理，迁移不会为它写入持久化凭据；断开宿主连接并重启插件后会重试".to_string()
+    })
+}
+
+/// 旧纯后台账户 → `add_graph_app_account`（同邮箱已存在则重新登记）。
+/// 返回的错误文本直接进迁移状态，不含 secret。
+fn migrate_graph_app(
+    app: &Arc<App>,
+    handle: &EngineHandle,
+    account: &crate::model::Account,
+) -> Result<GraphMigration, String> {
+    let client_id = account.client_id.trim().to_string();
+    if client_id.is_empty() {
+        return Err("缺少 Azure 应用 Client ID，请重新添加该账户".into());
+    }
+    let tenant_id = account.tenant_id.trim().to_string();
+    if tenant_id.is_empty() {
+        return Err("缺少租户 ID，请重新添加该账户".into());
+    }
+    let client_secret = legacy_graph_secret(app, account)?;
+    let args = AddGraphAppAccountArgs {
+        email: account.email.trim().to_string(),
+        display_name: {
+            let name = account.display_name.trim();
+            (!name.is_empty()).then(|| name.to_string())
+        },
+        // 旧行的 user_id 是目标邮箱（UPN/对象 ID）；为空由 core 按邮箱处理
+        mailbox: account.user_id.trim().to_string(),
+        tenant_id,
+        client_id,
+        client_secret,
+    };
+    let core = handle.core();
+    // 持久化作用域：与宿主连接的「只进内存」作用域互斥；在闸门里重查账户是否
+    // 正被宿主连接管理（启动时那份列表可能已过期）。
+    let _scope = handle.credentials().graph_scope(false);
+    let in_core = app
+        .rt
+        .block_on(core.list_accounts())
+        .ok()
+        .and_then(|items| {
+            items
+                .iter()
+                .find(|item| item.email.eq_ignore_ascii_case(args.email.trim()))
+                .map(|item| item.id)
+        });
+    if let Some(reason) = in_core.and_then(|id| host_managed_reason(app, handle, id)) {
+        return Ok(GraphMigration::Blocked(reason));
+    }
+    app.rt
+        .block_on(core.add_graph_app_account(args))
+        .map(|_| GraphMigration::Done)
+        .map_err(|error| format!("登记纯后台账户失败：{error}"))
 }
 
 /// 迁移可用的凭据：Graph 是 refresh token 的 bundle（公共客户端），
@@ -515,6 +641,141 @@ mod tests {
         assert!(report.imported.is_empty());
         assert_eq!(report.skipped.len(), 1);
         assert!(report.skipped[0].1.contains("宿主连接"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 旧纯后台账户：登记前的本地校验失败（无 secret / 无 Client ID）只记进
+    /// `failed`，不建 core 账户、不动旧行，且不会联网。
+    #[test]
+    fn legacy_app_only_account_without_credentials_is_reported_not_skipped_silently() {
+        std::env::set_var("DBX_MAIL_SECRET_FILE", "1");
+        let dir = temp_dir("apponly-missing");
+        let app = test_app(&dir);
+        let handle = app.engine.lock().unwrap().clone().unwrap();
+
+        let mut account = legacy_account("graph", crate::model::AUTH_TYPE_APP_ONLY);
+        account.tenant_id = "tenant-x".into();
+        account.user_id = "alice@example.com".into();
+        {
+            let conn = app.db();
+            crate::db::account_insert(&conn, &account, "").unwrap();
+        }
+
+        // 没有 client secret
+        let report = run(&app, &handle);
+        assert!(report.imported.is_empty());
+        assert_eq!(report.failed.len(), 1, "{:?}", report.failed);
+        assert_eq!(report.failed[0].0, "alice@example.com");
+        assert!(report.failed[0].1.contains("client secret"), "{}", report.failed[0].1);
+        // 旧行仍在，core 里没有账户
+        assert_eq!(crate::db::account_list(&app.db()).unwrap().len(), 1);
+        assert!(app
+            .rt
+            .block_on(handle.core().list_accounts())
+            .unwrap()
+            .iter()
+            .all(|item| item.email != "alice@example.com"));
+
+        // 没有 Client ID
+        {
+            let conn = app.db();
+            conn.execute("UPDATE accounts SET client_id = ''", []).unwrap();
+        }
+        app.secrets
+            .save("graphsecret:alice@example.com", "legacy-client-secret")
+            .unwrap();
+        let report = run(&app, &handle);
+        assert_eq!(report.failed.len(), 1, "{:?}", report.failed);
+        assert!(report.failed[0].1.contains("Client ID"), "{}", report.failed[0].1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 旧 client secret 的取法：账户行里的引用优先，没有时回落 `graphsecret:<email>`。
+    #[test]
+    fn legacy_graph_secret_prefers_the_row_reference() {
+        std::env::set_var("DBX_MAIL_SECRET_FILE", "1");
+        let dir = temp_dir("apponly-secret");
+        let app = test_app(&dir);
+        let mut account = legacy_account("graph", crate::model::AUTH_TYPE_APP_ONLY);
+        account.user_id = "alice@example.com".into();
+        let id = {
+            let conn = app.db();
+            crate::db::account_insert(&conn, &account, "").unwrap()
+        };
+        account.id = id;
+        app.secrets
+            .save("graphsecret:alice@example.com", "  by-convention  ")
+            .unwrap();
+        assert_eq!(legacy_graph_secret(&app, &account).unwrap(), "by-convention");
+
+        app.secrets.save("graphsecret:custom-ref", "by-reference").unwrap();
+        {
+            let conn = app.db();
+            crate::db::account_set_client_secret_ref(&conn, id, "graphsecret:custom-ref").unwrap();
+        }
+        assert_eq!(legacy_graph_secret(&app, &account).unwrap(), "by-reference");
+
+        // SEC-007：引用列指向 graphsecret: 之外的键（例如别的账户的密码条目）时拒绝读取，
+        // 即使那个键里确有内容。
+        app.secrets.save("mail:other@example.com", "someone-elses-password").unwrap();
+        {
+            let conn = app.db();
+            crate::db::account_set_client_secret_ref(&conn, id, "mail:other@example.com").unwrap();
+        }
+        let refused = legacy_graph_secret(&app, &account).unwrap_err();
+        assert!(refused.contains("graphsecret:") && refused.contains("拒绝"), "{refused}");
+        assert!(!refused.contains("someone-elses-password"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// SEC-007(a) 的纯逻辑：只放行 `graphsecret:` 命名空间。
+    #[test]
+    fn legacy_graph_secret_key_is_restricted_to_the_graphsecret_namespace() {
+        // 没有引用：legacy 约定键
+        assert_eq!(
+            legacy_graph_secret_key("", " alice@example.com ").unwrap(),
+            "graphsecret:alice@example.com"
+        );
+        assert_eq!(
+            legacy_graph_secret_key("   ", "alice@example.com").unwrap(),
+            "graphsecret:alice@example.com"
+        );
+        // 命名空间内的引用原样使用
+        assert_eq!(
+            legacy_graph_secret_key("graphsecret:bob@example.com", "alice@example.com").unwrap(),
+            "graphsecret:bob@example.com"
+        );
+        // 命名空间外（别的保管条目、前缀只是相似）一律拒绝
+        for bad in ["mail:alice@example.com", "oauth2:alice@example.com", "engine:1:password", "GRAPHSECRET:x", "xgraphsecret:x", "../graphsecret:x"] {
+            let error = legacy_graph_secret_key(bad, "alice@example.com").unwrap_err();
+            assert!(error.contains("拒绝"), "{bad}: {error}");
+        }
+    }
+
+    /// SEC-007(b)：宿主连接管理中的 core 账户（有绑定，或内存里有宿主给的 Graph
+    /// 凭据）不能被迁移「补登记」持久化旧 secret。
+    #[test]
+    fn host_managed_graph_accounts_block_the_repair_registration() {
+        std::env::set_var("DBX_MAIL_SECRET_FILE", "1");
+        let dir = temp_dir("apponly-hostmanaged");
+        let app = test_app(&dir);
+        let handle = app.engine.lock().unwrap().clone().unwrap();
+
+        // 没有任何宿主痕迹：放行
+        assert!(host_managed_reason(&app, &handle, 21).is_none());
+        // 内存里有宿主给的 Graph 注册：拦截（即使没有绑定）
+        handle
+            .credentials()
+            .adopt_host(21, Slot::GraphApp, r#"{"tenantId":"t","clientId":"c","clientSecret":"s"}"#, false);
+        let reason = host_managed_reason(&app, &handle, 21).expect("有覆盖项应被拦截");
+        assert!(reason.contains("宿主连接"), "{reason}");
+        handle.credentials().drop_host(21);
+        assert!(host_managed_reason(&app, &handle, 21).is_none());
+        // 有宿主绑定（connectionId → 账户）：拦截
+        super::super::hostconn::link_account(&app, "conn-managed", 22);
+        assert!(host_managed_reason(&app, &handle, 22).is_some());
+        super::super::hostconn::unlink_account(&app, "conn-managed");
+        assert!(host_managed_reason(&app, &handle, 22).is_none());
         let _ = std::fs::remove_dir_all(dir);
     }
 

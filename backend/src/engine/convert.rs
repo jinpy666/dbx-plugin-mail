@@ -267,7 +267,7 @@ pub fn account_full(
     // SMTP 主机）；IMAP/POP3 看 smtp_host 是否为空；本地邮件 core 判不发信，
     // 但其服务器区本就被后端拒绝编辑，展示值无实际效果。
     let receive_only = match protocol {
-        core::MailProtocol::Jmap | core::MailProtocol::Gmail => Some(false),
+        core::MailProtocol::Jmap | core::MailProtocol::Gmail | core::MailProtocol::Graph => Some(false),
         core::MailProtocol::Local => Some(true),
         _ => config.map(|config| config.smtp_host.is_empty()),
     };
@@ -291,7 +291,12 @@ pub fn account_full(
             .map(|config| config.username.clone())
             .unwrap_or_else(|| account.email.clone()),
         provider: provider.to_string(),
-        auth_type: account.auth_kind.as_str().to_string(),
+        // 纯后台 Graph（client_credentials）对前端沿用 legacy 的 auth_type 取值
+        auth_type: if protocol == core::MailProtocol::Graph {
+            crate::model::AUTH_TYPE_APP_ONLY.to_string()
+        } else {
+            account.auth_kind.as_str().to_string()
+        },
         tenant_id: String::new(),
         client_id: String::new(),
         imap_host: config
@@ -322,6 +327,7 @@ pub fn account_full(
             protocol,
             core::MailProtocol::Imap
                 | core::MailProtocol::Gmail
+                | core::MailProtocol::Graph
                 | core::MailProtocol::Jmap
                 | core::MailProtocol::Pop3
         ),
@@ -336,7 +342,12 @@ pub fn account_full(
         last_error: account.sync_error.clone().unwrap_or_default(),
         host_bound: false,
         host_connection_id: String::new(),
-        user_id: String::new(),
+        // 纯后台 Graph 账户读取的目标邮箱，就是 core 账户的 username
+        user_id: if protocol == core::MailProtocol::Graph {
+            config.map(|config| config.username.clone()).unwrap_or_default()
+        } else {
+            String::new()
+        },
         protocol: Some(protocol.as_str().to_string()),
         incoming_login,
         smtp_login,

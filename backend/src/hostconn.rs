@@ -45,7 +45,9 @@ pub struct HostSession {
 }
 
 /// 从生命周期参数解析出的建会话所需信息
-#[derive(Debug)]
+///
+/// 不派生 `Debug`：它带着密码与 client secret，任何一处 `{:?}` 都会把它们
+/// 打进日志或错误信息；下面的手写实现把这几项抹掉。
 pub struct Spec {
     pub connection_id: String,
     /// 收信协议：imap / pop3 / jmap / graph（表单 kind 归一化后）
@@ -60,6 +62,22 @@ pub struct Spec {
     pub smtp_username: String,
     /// SMTP 独立密码（空 = 沿用账户密码）
     pub smtp_password: String,
+}
+
+impl std::fmt::Debug for Spec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redact = |value: &str| if value.is_empty() { "" } else { "<redacted>" };
+        f.debug_struct("Spec")
+            .field("connection_id", &self.connection_id)
+            .field("kind", &self.kind)
+            .field("account", &self.account)
+            .field("password", &redact(&self.password))
+            .field("client_secret", &redact(&self.client_secret))
+            .field("jmap_url", &self.jmap_url)
+            .field("smtp_username", &self.smtp_username)
+            .field("smtp_password", &redact(&self.smtp_password))
+            .finish()
+    }
 }
 
 /* ---------------- 会话表（connect 幂等的核心，独立出来便于单测） ---------------- */

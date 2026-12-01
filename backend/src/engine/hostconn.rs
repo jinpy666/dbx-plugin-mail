@@ -17,18 +17,24 @@
 //! - 宿主连接的密码来自 DBX 连接存储，只放在
 //!   [`super::credentials::SecretCredentials`] 的内存覆盖层里：新建的宿主账户
 //!   会删掉 core 落过的持久化副本，disconnect 即丢弃；明文不进入 SQLite/日志。
-//! - Graph 账户走 core 的浏览器授权（向导内完成），宿主生命周期里的 Graph
-//!   连接没有可用的交互式授权，显式返回 `-32004`。
+//! - Graph 双模式：`auth_mode=app`（client credentials，无浏览器）走 core 的
+//!   `add_graph_app_account`，client secret 同样只放内存覆盖层
+//!   （`Slot::GraphApp` 应用注册 JSON）：core 调用被包在
+//!   [`super::credentials::SecretCredentials::graph_scope`] 的「只进内存」作用域里，
+//!   注册信息从不经过持久化保管（不是落盘后再删）；`auth_mode=browser` 的授权在
+//!   插件工作台里完成，宿主生命周期里没有交互式授权，显式返回 `-32004`。
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use flectar_mail_core::accounts::credentials::Slot;
+use flectar_mail_core::accounts::credentials::{CredentialStore, Slot};
 use flectar_mail_core::models::{
-    AddPasswordAccountArgs, CheckInterval, ConnectionSecurity, MailConnectionSettings, MailProtocol,
+    AddGraphAppAccountArgs, AddPasswordAccountArgs, CheckInterval, ConnectionSecurity,
+    MailConnectionSettings, MailProtocol,
 };
+use flectar_mail_core::oauth::tokens::GraphAppRegistration;
 use serde_json::{json, Value};
 
 use super::{convert, EngineHandle};
@@ -192,7 +198,8 @@ fn account_args(spec: &crate::hostconn::Spec) -> AddPasswordAccountArgs {
 /// 宿主连接的端点变更判定（W10）：spec 与 core 现值在协议 / jmap_url /
 /// 收发端点 / 加密方式 / 用户名 / SMTP 独立用户名任一不同 → 需要走
 /// `add_account_password` 的同邮箱编辑。只对密码账户有意义（Graph 在
-/// connect 入口已拒；向导 OAuth 账户不会被宿主连接复用成密码编辑对象）。
+/// connect 入口已分流到 [`connect_graph`]；向导 OAuth 账户不会被宿主连接复用成
+/// 密码编辑对象）。
 fn endpoint_changed(
     spec: &crate::hostconn::Spec,
     config: &flectar_mail_core::models::AccountConfig,
@@ -236,7 +243,7 @@ fn matching_id<'a>(
 }
 
 /// 等 core 的首次文件夹发现；超时/失败不阻断连接（后续同步会补）。
-fn wait_for_folders(app: &Arc<App>, handle: &EngineHandle, account_id: i64) {
+pub(super) fn wait_for_folders(app: &Arc<App>, handle: &EngineHandle, account_id: i64) {
     let core = handle.core();
     let deadline = Instant::now() + FOLDER_WAIT;
     loop {
@@ -251,17 +258,264 @@ fn wait_for_folders(app: &Arc<App>, handle: &EngineHandle, account_id: i64) {
     }
 }
 
+/// 宿主连接参数 → core 的 Graph 纯后台建号参数。邮箱即 UPN 的常见形态兜底：
+/// `user_id` 留空时 `mailbox` 为空，由 core 按邮箱地址处理。
+fn graph_app_args(spec: &crate::hostconn::Spec) -> AddGraphAppAccountArgs {
+    let account = &spec.account;
+    AddGraphAppAccountArgs {
+        email: account.email.clone(),
+        display_name: {
+            let name = account.display_name.trim();
+            (!name.is_empty()).then(|| name.to_string())
+        },
+        mailbox: account.user_id.trim().to_string(),
+        tenant_id: account.tenant_id.trim().to_string(),
+        client_id: account.client_id.trim().to_string(),
+        client_secret: spec.client_secret.trim().to_string(),
+    }
+}
+
+/// Graph 应用注册的凭据槽位内容（camelCase JSON，与 core 的
+/// `Slot::GraphApp` 同形）。只在 core 没有把注册写进内存覆盖层时作兜底，
+/// 不进日志。
+fn graph_registration_json(args: &AddGraphAppAccountArgs) -> String {
+    serde_json::to_string(&GraphAppRegistration {
+        tenant_id: args.tenant_id.clone(),
+        client_id: args.client_id.clone(),
+        client_secret: args.client_secret.clone(),
+    })
+    .unwrap_or_default()
+}
+
+/// 宿主连接的 Graph 账户：只接纯后台（`auth_mode=app`，client credentials，
+/// 无浏览器交互）。流程与密码账户同构：
+///
+/// 1. `add_graph_app_account` 幂等建号/重新登记（它会联网探测租户与邮箱，
+///    secret 错误或租户不可达在这里直接失败，不建「空壳」账户）；
+/// 2. client secret **从不落盘**：调用被包在 `graph_scope(true)`（只进内存）里，
+///    core 对 `Slot::GraphApp` 的 `store` 只写内存覆盖层，持久化保管里不会出现
+///    宿主的注册信息——不存在「先落盘、事后删除」的窗口，进程被杀也不留副本；
+/// 3. 会话表 + 绑定 + 等文件夹发现 + 后台首拉。
+///
+/// 复用向导/迁移账户（同邮箱已有账户、持久化保管里本来就有它自己的注册）时，
+/// 宿主的 secret 只覆盖在内存层，用户自己持久化的那份原样保留；`disconnect`
+/// 丢掉内存层后账户回落到自己的持久化注册——它本来就是用户自己建的，继续可用
+/// 是合法的，但这意味着断开**不等于撤销访问**，见 [`disconnect`]。
+///
+/// 浏览器授权（`auth_mode=browser`）的账户在插件工作台里完成 Microsoft
+/// 登录，宿主生命周期里没有这一步，显式 `-32004`。
+fn connect_graph(app: &Arc<App>, handle: &EngineHandle, spec: &crate::hostconn::Spec) -> RpcResult {
+    if spec.account.auth_type != model::AUTH_TYPE_APP_ONLY || spec.client_secret.trim().is_empty() {
+        return Err(RpcError::new(
+            -32004,
+            "unsupported：浏览器授权的 Microsoft 365 账户需要在插件工作台里完成 Microsoft 登录；\
+             要在连接管理器里直接连接，请把授权方式改为「纯后台（应用）」并填写 Client Secret",
+        ));
+    }
+
+    let core = handle.core();
+    let accounts = app
+        .rt
+        .block_on(core.list_accounts())
+        .map_err(|error| core_error("读取账户失败", error))?;
+    let existing = match_account(&accounts, &spec.account.email);
+    // 重新登记前的内存覆盖项：登记失败时还原，不让失败的尝试改动现有状态。
+    let previous_overlay = existing.and_then(|id| handle.credentials().overlay_get(id, Slot::GraphApp));
+
+    let args = graph_app_args(spec);
+    let registration = graph_registration_json(&args);
+    let added = {
+        // 作用域只包住 core 调用（探测 + 登记），返回即释放闸门。
+        let _scope = handle.credentials().graph_scope(true);
+        app.rt.block_on(core.add_graph_app_account(args))
+    };
+    let account = match added {
+        Ok(account) => account,
+        Err(error) => {
+            if let Some(id) = existing {
+                handle
+                    .credentials()
+                    .restore_overlay(id, Slot::GraphApp, previous_overlay);
+            }
+            return Err(super::add_error("连接失败", error));
+        }
+    };
+    let account_id = account.id;
+    // 正常情况下 core 的 store 已经把注册放进了覆盖层；万一没有（core 改了
+    // 存储时机），兜底放一份——只进内存，不删也不写持久化。
+    if !handle.credentials().has_overlay(account_id, Slot::GraphApp) {
+        handle
+            .credentials()
+            .adopt_host(account_id, Slot::GraphApp, &registration, false);
+    }
+    if existing.is_some() {
+        // 断开时被切到「仅手动检查」；重连恢复自动同步。
+        let _ = app
+            .rt
+            .block_on(core.set_account_check_interval(account_id, CheckInterval::App));
+    }
+
+    {
+        let mut sessions = app
+            .host_sessions
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        crate::hostconn::upsert_session(
+            &mut sessions,
+            crate::hostconn::HostSession {
+                connection_id: spec.connection_id.clone(),
+                account_id,
+                password: String::new(),
+                client_secret: spec.client_secret.trim().to_string(),
+                smtp_username: String::new(),
+                smtp_password: String::new(),
+            },
+        );
+    }
+    link_account(app, &spec.connection_id, account_id);
+    wait_for_folders(app, handle, account_id);
+
+    // 后台首拉：不阻塞 connect 返回；core 的 actor 负责后续轮询。
+    {
+        let core = core.clone();
+        app.rt.spawn(async move {
+            let _ = core.sync_accounts(Some(&[account_id])).await;
+        });
+    }
+
+    Ok(json!({
+        "success": true,
+        "message": format!("已连接 {}（Microsoft 365 纯后台）", spec.account.email),
+    }))
+}
+
+/// 把 `account/update` 给出的注册字段合并到当前注册上：缺的字段沿用旧值
+/// （只轮换 client secret 时前端不会重发 tenant / client id）。
+fn merge_graph_registration(
+    current: Option<GraphAppRegistration>,
+    tenant_id: &str,
+    client_id: &str,
+    client_secret: &str,
+) -> Result<GraphAppRegistration, String> {
+    let pick = |given: &str, old: Option<&str>| {
+        let given = given.trim();
+        if given.is_empty() {
+            old.unwrap_or_default().trim().to_string()
+        } else {
+            given.to_string()
+        }
+    };
+    let merged = GraphAppRegistration {
+        tenant_id: pick(tenant_id, current.as_ref().map(|item| item.tenant_id.as_str())),
+        client_id: pick(client_id, current.as_ref().map(|item| item.client_id.as_str())),
+        client_secret: pick(client_secret, current.as_ref().map(|item| item.client_secret.as_str())),
+    };
+    if merged.tenant_id.is_empty() {
+        return Err("请填写租户 ID".into());
+    }
+    if merged.client_id.is_empty() {
+        return Err("请填写 Azure 应用的 Client ID".into());
+    }
+    if merged.client_secret.is_empty() {
+        return Err("请填写 Client Secret".into());
+    }
+    Ok(merged)
+}
+
+/// `account/update` 里的 Graph 纯后台注册更新：请求带 `clientSecret` /
+/// `tenantId` / `clientId` 任一且账户是 Graph 账户时，用 core 的
+/// `update_graph_app_registration` 换注册信息（联网探测目标邮箱，失败不改任何
+/// 东西；成功后 core 重启该账户的 worker）。缺的字段沿用当前注册（先读内存
+/// 覆盖层，再读持久化保管）。
+///
+/// 宿主连接的账户（有绑定）保持「secret 只在内存」：core 调用被包在
+/// `graph_scope(true)` 里，新注册只写内存覆盖层、不碰持久化保管（若账户另有
+/// 向导/迁移持久化的注册，它原样保留），并同步更新会话表里的 client secret。
+/// 非宿主账户走 `graph_scope(false)`：照常持久化，且 `store` 会同步更新已有
+/// 的覆盖项，worker 重启后读到的就是新注册。
+///
+/// 返回 `Ok(true)` = 已处理；`Ok(false)` = 请求没有注册字段，或账户不是
+/// Graph 账户（调用方继续既有流程）。由 `write::account_update` 在读到账户
+/// 存在之后调用。
+pub fn update_graph_registration(
+    app: &Arc<App>,
+    handle: &EngineHandle,
+    account_id: i64,
+    params: &Value,
+) -> Result<bool, RpcError> {
+    let secret = param_str(params, "clientSecret");
+    let tenant = param_str(params, "tenantId");
+    let client = param_str(params, "clientId");
+    if secret.trim().is_empty() && tenant.trim().is_empty() && client.trim().is_empty() {
+        return Ok(false);
+    }
+    let core = handle.core();
+    let configs = app
+        .rt
+        .block_on(core.list_account_configs())
+        .map_err(|error| core_error("读取账户失败", error))?;
+    let is_graph = configs
+        .iter()
+        .find(|config| config.id == account_id)
+        .is_some_and(|config| config.mail_protocol == MailProtocol::Graph);
+    if !is_graph {
+        return Ok(false);
+    }
+
+    let current = handle
+        .credentials()
+        .load(account_id, Slot::GraphApp)
+        .ok()
+        .and_then(|text| serde_json::from_str::<GraphAppRegistration>(&text).ok());
+    let registration = merge_graph_registration(current, &tenant, &client, &secret)
+        .map_err(RpcError::invalid)?;
+    let host_bound = connection_for(app, account_id).is_some();
+    let previous_overlay = handle.credentials().overlay_get(account_id, Slot::GraphApp);
+    let updated = {
+        let _scope = handle.credentials().graph_scope(host_bound);
+        app.rt.block_on(core.update_graph_app_registration(
+            account_id,
+            &registration.tenant_id,
+            &registration.client_id,
+            &registration.client_secret,
+        ))
+    };
+    if let Err(error) = updated {
+        if host_bound {
+            handle
+                .credentials()
+                .restore_overlay(account_id, Slot::GraphApp, previous_overlay);
+        }
+        return Err(super::add_error("保存账户失败", error));
+    }
+
+    if host_bound {
+        // 兜底：core 没把新注册放进覆盖层时补一份（只进内存）。
+        if !handle.credentials().has_overlay(account_id, Slot::GraphApp) {
+            let encoded = serde_json::to_string(&registration).unwrap_or_default();
+            handle
+                .credentials()
+                .adopt_host(account_id, Slot::GraphApp, &encoded, false);
+        }
+        let mut sessions = app
+            .host_sessions
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        for session in sessions.values_mut().filter(|item| item.account_id == account_id) {
+            session.client_secret = registration.client_secret.clone();
+        }
+    }
+    Ok(true)
+}
+
 /// `connection/connect`：幂等建号/刷新凭据 + 后台首拉。
 pub fn connect(app: &Arc<App>, handle: &EngineHandle, params: &Value) -> RpcResult {
     let spec = crate::hostconn::spec_from_lifecycle(params)?;
 
-    // 宿主生命周期没有浏览器交互，而 Graph 账户必须走授权码流程；上游在
-    // 授权成功时才建账户，因此这里不再创建「没有授权」的空壳账户。
+    // Graph：宿主生命周期没有浏览器交互，只接纯后台（client credentials）；
+    // 浏览器授权的账户在插件工作台里建，见 [`connect_graph`]。
     if spec.account.provider == "graph" {
-        return Err(RpcError::new(
-            -32004,
-            "unsupported：Graph 账户需要浏览器授权，请打开邮件工作台完成 Microsoft 登录后重试连接",
-        ));
+        return connect_graph(app, handle, &spec);
     }
 
     let core = handle.core();
@@ -398,11 +652,20 @@ pub fn disconnect(app: &Arc<App>, handle: &EngineHandle, params: &Value) -> RpcR
         .map(|session| session.account_id)
         .or_else(|| linked_account(app, &connection_id));
 
+    // 账户另有自己持久化的 Graph 注册（向导/迁移建的）：断开只丢宿主那份。
+    let mut own_registration = false;
     if let Some(account_id) = account_id {
         let core = handle.core();
         // 断连后只保留「用户手动检查 + 启动时检查」，不再后台轮询/推送；
         // 宿主提供的密码随会话一起从内存丢弃。
         handle.credentials().drop_host(account_id);
+        // 纯后台 Graph 账户：core 里缓存的应用令牌（最长约 1 小时）也一并作废，
+        // 宿主这一份凭据（内存里的注册 + 缓存的令牌）到此为止。对其它账户是空操作。
+        // 注意这不等于撤销：复用向导/迁移账户时，账户自己持久化的注册仍在，
+        // 插件自己之后还能凭它取令牌（见下面 `own_registration`）；只有纯宿主
+        // 建的账户在断开后才真的没有凭据可用。
+        app.rt.block_on(core.forget_graph_app_token(account_id));
+        own_registration = handle.credentials().has_persisted(account_id, Slot::GraphApp);
         let _ = app
             .rt
             .block_on(core.set_account_check_interval(account_id, CheckInterval::Manual));
@@ -410,6 +673,14 @@ pub fn disconnect(app: &Arc<App>, handle: &EngineHandle, params: &Value) -> RpcR
     }
     unlink_account(app, &connection_id);
 
+    if own_registration {
+        // 不声称「已撤销」：这个账户有它自己保存的应用凭据，断开后仍可由插件
+        // 手动检查；要彻底收回访问请在插件里删除该账户或更换其凭据。
+        return Ok(json!({
+            "success": true,
+            "message": "已断开宿主连接；该账户另有插件内保存的应用凭据，断开不会撤销它对邮箱的访问",
+        }));
+    }
     Ok(json!({ "success": true }))
 }
 
@@ -656,8 +927,88 @@ mod tests {
         assert!(load_links(&dir).is_empty());
     }
 
+    /// 纯后台 Graph 的宿主生命周期（kind=graph / auth_mode=app）。
+    fn graph_app_lifecycle(connection_id: &str) -> Value {
+        json!({
+            "provider": { "id": "io.dbx.mail.connection", "databaseType": "mail" },
+            "connection": {
+                "id": connection_id,
+                "name": "M365 邮箱",
+                "username": "graph-user@contoso.example",
+                "external_config": {
+                    "email": "graph-user@contoso.example",
+                    "kind": "graph",
+                    "auth_mode": "app",
+                    "client_id": "client-id-1",
+                    "tenant_id": "tenant-1",
+                    "user_id": "graph-upn@contoso.example"
+                },
+                "connection_secrets": { "client_secret": "  s3cret-value  " }
+            },
+            "runtime": {}
+        })
+    }
+
     #[test]
-    fn graph_lifecycle_is_rejected_with_unsupported() {
+    fn graph_app_args_follow_the_lifecycle_payload() {
+        let spec = crate::hostconn::spec_from_lifecycle(&graph_app_lifecycle("conn-g")).unwrap();
+        assert_eq!(spec.account.auth_type, model::AUTH_TYPE_APP_ONLY);
+        let args = graph_app_args(&spec);
+        assert_eq!(args.email, "graph-user@contoso.example");
+        assert_eq!(args.mailbox, "graph-upn@contoso.example");
+        assert_eq!(args.tenant_id, "tenant-1");
+        assert_eq!(args.client_id, "client-id-1");
+        // secret 前后空白会被裁掉（宿主表单粘贴常见）
+        assert_eq!(args.client_secret, "s3cret-value");
+
+        // user_id 留空：规格层回落到邮箱，mailbox 即邮箱
+        let mut value = graph_app_lifecycle("conn-g2");
+        value["connection"]["external_config"]["user_id"] = json!("");
+        let spec = crate::hostconn::spec_from_lifecycle(&value).unwrap();
+        assert_eq!(graph_app_args(&spec).mailbox, "graph-user@contoso.example");
+    }
+
+    #[test]
+    fn graph_registration_json_matches_the_core_slot_shape() {
+        let spec = crate::hostconn::spec_from_lifecycle(&graph_app_lifecycle("conn-g")).unwrap();
+        let json_text = graph_registration_json(&graph_app_args(&spec));
+        let value: Value = serde_json::from_str(&json_text).unwrap();
+        assert_eq!(value["tenantId"], "tenant-1");
+        assert_eq!(value["clientId"], "client-id-1");
+        assert_eq!(value["clientSecret"], "s3cret-value");
+        // core 能原样解析回来（camelCase 契约）
+        let parsed: GraphAppRegistration = serde_json::from_str(&json_text).unwrap();
+        assert_eq!(parsed.client_secret, "s3cret-value");
+    }
+
+    #[test]
+    fn merge_graph_registration_keeps_old_fields_the_update_leaves_out() {
+        let current = || GraphAppRegistration {
+            tenant_id: "t-old".into(),
+            client_id: "c-old".into(),
+            client_secret: "s-old".into(),
+        };
+        // 只轮换 secret：tenant / client id 沿用
+        let merged = merge_graph_registration(Some(current()), "", "  ", " s-new ").unwrap();
+        assert_eq!(
+            (merged.tenant_id.as_str(), merged.client_id.as_str(), merged.client_secret.as_str()),
+            ("t-old", "c-old", "s-new")
+        );
+        // 换应用：给什么换什么
+        let merged = merge_graph_registration(Some(current()), "t-new", "c-new", "").unwrap();
+        assert_eq!(
+            (merged.tenant_id.as_str(), merged.client_id.as_str(), merged.client_secret.as_str()),
+            ("t-new", "c-new", "s-old")
+        );
+        // 当前注册读不到（宿主账户重启后未重连）：缺任何一项都要报错
+        assert!(merge_graph_registration(None, "t", "c", "").is_err());
+        assert!(merge_graph_registration(None, "", "c", "s").err().unwrap().contains("租户"));
+        assert!(merge_graph_registration(None, "t", "", "s").err().unwrap().contains("Client ID"));
+        assert!(merge_graph_registration(None, "t", "c", "s").is_ok());
+    }
+
+    #[test]
+    fn graph_browser_lifecycle_is_rejected_with_unsupported() {
         let dir = temp_dir("graph");
         std::env::set_var("DBX_MAIL_SECRET_FILE", "1");
         let app = test_app(&dir);
@@ -670,6 +1021,54 @@ mod tests {
         value["connection"]["external_config"]["client_id"] = json!("client-id");
         let error = connect(&app, &handle, &value).unwrap_err();
         assert_eq!(error.code, -32004);
+        assert!(
+            error.message.contains("插件工作台") && error.message.contains("纯后台"),
+            "话术应指向工作台授权与纯后台模式：{}",
+            error.message
+        );
+        // 没有建任何账户，也没有会话残留
+        assert!(app
+            .host_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty());
+    }
+
+    /// 宿主 Graph 连接的 client secret 只能留在内存覆盖层：新建账户后落过盘的
+    /// 注册信息被删掉，内存仍可读；断开后连内存也没有。
+    #[test]
+    fn graph_registration_overlay_is_memory_only_for_host_accounts() {
+        std::env::set_var("DBX_MAIL_SECRET_FILE", "1");
+        let dir = temp_dir("graph-overlay");
+        let store = Arc::new(crate::secrets::SecretStore::new(&dir));
+        let credentials = super::super::credentials::SecretCredentials::new(Arc::clone(&store));
+        let persisted = r#"{"tenantId":"t","clientId":"c","clientSecret":"persisted"}"#;
+        let overlay = r#"{"tenantId":"t","clientId":"c","clientSecret":"host-secret"}"#;
+        use flectar_mail_core::accounts::credentials::CredentialStore;
+        credentials.store(5, Slot::GraphApp, persisted).unwrap();
+        assert!(credentials.has_persisted(5, Slot::GraphApp));
+
+        credentials.adopt_host(5, Slot::GraphApp, overlay, true);
+        assert_eq!(credentials.load(5, Slot::GraphApp).unwrap(), overlay);
+        // has_persisted 不看内存覆盖层：持久化副本已删就是没有
+        assert!(!credentials.has_persisted(5, Slot::GraphApp));
+        // 持久化副本已删：换一个只读持久化的实例读不到
+        let reopened = super::super::credentials::SecretCredentials::new(Arc::new(
+            crate::secrets::SecretStore::new(&dir),
+        ));
+        assert!(reopened.load(5, Slot::GraphApp).is_err());
+        // 磁盘上任何文件里都不应出现 host secret 明文
+        for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+            let bytes = std::fs::read(entry.path()).unwrap_or_default();
+            assert!(
+                !String::from_utf8_lossy(&bytes).contains("host-secret"),
+                "secret 不应落盘：{:?}",
+                entry.path()
+            );
+        }
+
+        credentials.drop_host(5);
+        assert!(credentials.load(5, Slot::GraphApp).is_err());
     }
 
     /// 只造一个可用的 App，不启动 core（链接表与参数映射单测不碰网络）。

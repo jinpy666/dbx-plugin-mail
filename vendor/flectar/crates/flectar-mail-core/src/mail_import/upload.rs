@@ -120,6 +120,11 @@ impl crate::Core {
                 uploader: Box::new(sync::gmail::Uploader::new(self.sync_ctx(), config.clone())?),
                 insert: false,
             },
+            MailProtocol::Graph => {
+                return Err(CoreError::Other(
+                    "mail can't be uploaded to a Microsoft Graph account yet".into(),
+                ));
+            }
             MailProtocol::Pop3 | MailProtocol::Local => {
                 return Err(CoreError::Other(
                     "mail kept on this device is not uploaded".into(),
@@ -290,6 +295,11 @@ impl crate::Core {
                         )?),
                         insert: true,
                     },
+                    MailProtocol::Graph => {
+                        return Err(CoreError::Other(
+                            "mail can't be uploaded to a Microsoft Graph account yet".into(),
+                        ));
+                    }
                     MailProtocol::Pop3 | MailProtocol::Local => {
                         return Err(CoreError::Other(
                             "mail kept on this device is not uploaded".into(),

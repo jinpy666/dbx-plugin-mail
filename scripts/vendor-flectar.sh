@@ -118,6 +118,22 @@ cp "$src/THIRD_PARTY_NOTICES.md" "$VENDOR_DIR/THIRD_PARTY_NOTICES.md"
 cp "$src/crates/jmap-client/LICENSE-APACHE" "$VENDOR_DIR/jmap-client-LICENSE-APACHE"
 cp "$src/crates/jmap-client/LICENSE-MIT" "$VENDOR_DIR/jmap-client-LICENSE-MIT"
 
+# 迁移号守卫：本地补丁新增了 db/migrations/078_graph_app_only.sql（Graph 纯后台
+# 账户：重建 accounts 表放开协议约束 + folders/messages 的 Graph 列），迁移按
+# 数组顺序、序号即 user_version。上游一旦自己有了 >= 078 的迁移，两条线会在同一个
+# user_version 上分叉（已按上游序号建过库的用户会被悄悄跳过我们的迁移），必须人工
+# 重新编号——所以在叠补丁之前先拦住，而不是等到运行时。
+GRAPH_MIGRATION=78
+upstream_max_migration="$(
+  ls "$VENDOR_DIR/crates/flectar-mail-core/src/db/migrations/" \
+    | sed -n 's/^\([0-9][0-9]*\)_.*\.sql$/\1/p' | sort -n | tail -n1
+)"
+if [ -n "$upstream_max_migration" ] && [ "$((10#$upstream_max_migration))" -ge "$GRAPH_MIGRATION" ]; then
+  echo "ERROR: 上游已有迁移 ${upstream_max_migration}（>= $GRAPH_MIGRATION）；本地补丁的 078_graph_app_only.sql 需要重新编号" >&2
+  echo "       （同时改 db/migrations.rs 里的注册顺序与各处对 user_version 的假设），再更新 scripts/vendor-patches/。" >&2
+  exit 1
+fi
+
 # 本地补丁：scripts/vendor-patches/*.patch，按文件名顺序打在上游源码上
 # （-p1，相对 vendor/flectar/）。补丁文件自带 Subject 与理由；上游 bump 时
 # 任一补丁 apply 失败就必须人工复核，而不是静默丢掉。

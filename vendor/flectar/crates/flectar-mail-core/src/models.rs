@@ -49,6 +49,9 @@ pub enum AuthKind {
 pub enum MailProtocol {
     /// The Gmail REST API for synchronization, labels, drafts, and sending.
     Gmail,
+    /// The Microsoft Graph mail REST API, signed in as an application
+    /// (client credentials, no browser) against one mailbox.
+    Graph,
     /// IMAP access with SMTP submission.
     Imap,
     /// RFC 8620/8621 JMAP Mail and EmailSubmission.
@@ -66,6 +69,7 @@ impl MailProtocol {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Gmail => "gmail",
+            Self::Graph => "graph",
             Self::Imap => "imap",
             Self::Jmap => "jmap",
             Self::Pop3 => "pop3",
@@ -76,6 +80,7 @@ impl MailProtocol {
     pub fn parse(value: &str) -> Option<Self> {
         match value {
             "gmail" => Some(Self::Gmail),
+            "graph" => Some(Self::Graph),
             "imap" => Some(Self::Imap),
             "jmap" => Some(Self::Jmap),
             "pop3" => Some(Self::Pop3),
@@ -90,7 +95,7 @@ impl MailProtocol {
     pub const fn has_multi_mailbox_messages(self) -> bool {
         match self {
             Self::Gmail | Self::Jmap => true,
-            Self::Imap | Self::Pop3 | Self::Local => false,
+            Self::Graph | Self::Imap | Self::Pop3 | Self::Local => false,
         }
     }
 }
@@ -1092,7 +1097,7 @@ impl AccountConfig {
     pub fn sends_mail(&self) -> bool {
         match self.mail_protocol {
             MailProtocol::Imap | MailProtocol::Pop3 => !self.smtp_host.is_empty(),
-            MailProtocol::Gmail | MailProtocol::Jmap => true,
+            MailProtocol::Gmail | MailProtocol::Graph | MailProtocol::Jmap => true,
             MailProtocol::Local => false,
         }
     }
@@ -2319,6 +2324,24 @@ pub struct MessageSearchCursor {
 pub struct MessageSearchPage {
     pub messages: Vec<MessageSummary>,
     pub next_cursor: Option<MessageSearchCursor>,
+}
+
+/// The application registration of a Microsoft Graph account, and the
+/// mailbox it signs in to (client credentials: no browser, no refresh
+/// token). Deliberately no `Debug`: it would print the client secret.
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AddGraphAppAccountArgs {
+    /// The account's address, its unique name in the app.
+    pub email: String,
+    pub display_name: Option<String>,
+    /// The mailbox the application reads: its user principal name, or the
+    /// user's object id. Defaults to `email` when empty.
+    #[serde(default)]
+    pub mailbox: String,
+    pub tenant_id: String,
+    pub client_id: String,
+    pub client_secret: String,
 }
 
 // Deliberately no `Debug`: it would print the account password.

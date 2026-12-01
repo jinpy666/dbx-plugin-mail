@@ -65,6 +65,11 @@ pub mod search;
 pub mod server_rules;
 pub mod source;
 
+#[cfg(test)]
+mod graph_client_tests;
+#[cfg(test)]
+mod graph_sync_tests;
+
 use std::path::Path;
 use std::sync::Arc;
 
@@ -228,6 +233,10 @@ pub async fn start(
     let core = flectar_mail_core::Core::start_mail_ui_with_credentials(paths, store)
         .await
         .map_err(|error| format!("flectar-mail-core 启动失败：{error}"))?;
+    // 侧车没有窗口/开场动画：立刻放行 core 对既有账户 worker 的延迟拉起（默认
+    // 要等 UI ready，或 60 秒兜底），否则重启后账户要等一分钟才开始同步，期间
+    // `sync/now` 只会回 "not found: account"。
+    core.notify_ui_ready();
     // 代理数据面：装系统源（幂等，main 里更早已调过）+ 按持久化设置重放
     // 全局代理配置（core 启动路径已做过一次；这里走 backend 的刷新通道，
     // 顺带验证该通道可用）。之后设置保存路径走 core 的

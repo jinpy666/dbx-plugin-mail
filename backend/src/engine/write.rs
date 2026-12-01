@@ -274,6 +274,10 @@ pub fn account_update(app: &Arc<App>, handle: &EngineHandle, params: &Value) -> 
     // W6：服务器字段补丁解析放在最前——解析错误（-32602）在碰 core 之前
     // 就报出来；没有服务器字段时保持既有行为不变。
     let server_patch = super::server_edit::parse_server_patch(params)?;
+    // 纯后台 Graph 账户的应用注册（clientId/tenantId/clientSecret）轮换；
+    // helper 内部 block_on，必须放在下面的异步块之外。非 Graph 账户或没带
+    // 注册字段时返回 false，走既有流程。
+    super::hostconn::update_graph_registration(app, handle, id, params)?;
     let core = handle.core();
     let account = app.rt.block_on(async {
         let exists = core

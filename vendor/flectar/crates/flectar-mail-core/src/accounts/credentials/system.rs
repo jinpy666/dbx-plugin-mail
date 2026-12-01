@@ -478,6 +478,7 @@ fn system_delete_all(service: &str, account_id: i64) -> Result<()> {
         Slot::AccessToken,
         Slot::OAuthClientId,
         Slot::OAuthClientSecret,
+        Slot::GraphApp,
         Slot::OAuthBundle,
         Slot::AiApiKey,
         Slot::AccountCaldavPassword,

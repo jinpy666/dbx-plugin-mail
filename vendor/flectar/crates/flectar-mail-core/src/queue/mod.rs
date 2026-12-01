@@ -316,7 +316,7 @@ fn is_move_kind(kind: &str) -> bool {
 /// Mark an exhausted action failed and undo its optimistic move when it is
 /// still the newest intent for that message. A later queued move owns the
 /// visible location and must not be overwritten by an older failure.
-async fn fail_action(
+pub(crate) async fn fail_action(
     ctx: &SyncCtx,
     action: &repo::actions::PendingAction,
     message: String,
@@ -1330,7 +1330,11 @@ pub(crate) async fn build_outgoing(
 
 /// Another device's IMAP or POP3 message, as its shared record carries it,
 /// dated now: it goes out from this device as it would have from that one.
-async fn shared_outgoing(db: &crate::db::Db, account_id: i64, sync_id: &str) -> Result<Outgoing> {
+pub(crate) async fn shared_outgoing(
+    db: &crate::db::Db,
+    account_id: i64,
+    sync_id: &str,
+) -> Result<Outgoing> {
     let sync_id = sync_id.to_owned();
     let mime = db
         .read(move |conn| repo::synced_sends::mime(conn, &sync_id))
@@ -1606,7 +1610,7 @@ async fn send_action(
                 // Mail kept on this device is never sent.
                 MailProtocol::Local => false,
                 // These submit through their own APIs, which file sent mail.
-                MailProtocol::Gmail | MailProtocol::Jmap => false,
+                MailProtocol::Gmail | MailProtocol::Graph | MailProtocol::Jmap => false,
             };
 
             tx.execute(

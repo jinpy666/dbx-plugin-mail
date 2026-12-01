@@ -362,8 +362,10 @@ pub fn mail_open(app: &Arc<App>, handle: &EngineHandle, params: &Value) -> RpcRe
     .unwrap_or(Value::Null))
 }
 
-/// 新增账户。只接 IMAP/SMTP 密码账户；Graph/OAuth 由 legacy 路径处理，
-/// 这里显式返回 unsupported，避免把 OAuth 凭据误存进密码槽。
+/// 新增账户。IMAP/SMTP 密码账户，以及 Graph 纯后台（`provider=graph` +
+/// `clientSecret`，client credentials）账户；Graph 浏览器授权走
+/// `account/oauthBegin` 并在 `oauthState` 完成后回读，这里不重复建号，
+/// 避免把 OAuth 凭据误存进密码槽。
 ///
 /// 与 legacy 的差异：`smtpHost` 可以为空（只收不发，或本机 Dovecot 没有
 /// relay）；此时 core 会把 SMTP 端口归零并跳过 SMTP 校验。
@@ -379,11 +381,19 @@ pub fn account_add(app: &Arc<App>, handle: &EngineHandle, params: &Value) -> Rpc
         return super::oauth::account_from_state(app, handle, oauth_state.trim());
     }
     let provider = param_str(params, "provider");
-    let oauth_account = provider == "graph" || !param_str(params, "clientSecret").is_empty();
-    if oauth_account {
+    let client_secret = param_str(params, "clientSecret");
+    // Graph 纯后台（client credentials，无浏览器）：无 oauthState 且给了
+    // clientSecret。向导路径，注册信息按 core 的常规方式持久化保管
+    // （宿主连接才是只放内存的，见 [`super::hostconn`]）。
+    if provider == "graph" && !client_secret.trim().is_empty() {
+        return account_add_graph_app(app, handle, params, client_secret.trim());
+    }
+    // 其余 Graph 请求、或只给了 clientSecret 却不是 Graph：浏览器授权走
+    // account/oauthBegin，这里不把 OAuth 凭据误存进密码槽。
+    if provider == "graph" || !client_secret.trim().is_empty() {
         return Err(RpcError::new(
             -32004,
-            "unsupported：Graph 账户必须走浏览器授权（account/oauthBegin）；纯后台 client_credentials 上游不支持",
+            "unsupported：Graph 账户请先完成浏览器授权（account/oauthBegin），或填入 Client Secret 与目标邮箱做纯后台接入（仅 provider=graph）",
         ));
     }
     let email = param_str(params, "email").trim().to_string();
@@ -479,6 +489,68 @@ pub fn account_add(app: &Arc<App>, handle: &EngineHandle, params: &Value) -> Rpc
         }
         std::thread::sleep(Duration::from_millis(100));
     }
+    let converted = {
+        let configs = app
+            .rt
+            .block_on(core.list_account_configs())
+            .unwrap_or_default();
+        let config = configs.iter().find(|config| config.id == added.id);
+        convert::account(&added, config)
+    };
+    Ok(json!({
+        "account": converted,
+        "vault": app.secrets.backend(),
+        "warnings": Vec::<String>::new(),
+    }))
+}
+
+/// 向导的 Graph 纯后台建号：校验参数 → `add_graph_app_account`（联网探测
+/// 租户/应用/邮箱，失败不建账户；同邮箱已存在则重新登记）→ 等首次文件夹
+/// 发现 → 回读账户。校验话术与 legacy `accounts::add` 一致。
+fn account_add_graph_app(
+    app: &Arc<App>,
+    handle: &EngineHandle,
+    params: &Value,
+    client_secret: &str,
+) -> RpcResult {
+    let email = param_str(params, "email").trim().to_string();
+    if email.is_empty() || !email.contains('@') {
+        return Err(RpcError::invalid("请填写完整的邮箱地址"));
+    }
+    let client_id = param_str(params, "clientId").trim().to_string();
+    if client_id.is_empty() {
+        return Err(RpcError::invalid("请填写 Azure 应用的 Client ID"));
+    }
+    let tenant_id = param_str(params, "tenantId").trim().to_string();
+    if tenant_id.is_empty() {
+        return Err(RpcError::invalid("请填写租户 ID（纯后台接入需要具体的租户，不能用 common）"));
+    }
+    let mailbox = param_str(params, "userId").trim().to_string();
+    if mailbox.is_empty() {
+        return Err(RpcError::invalid("纯后台接入需要填写目标邮箱（userId）"));
+    }
+    let display_name = {
+        let value = param_str(params, "displayName").trim().to_string();
+        (!value.is_empty()).then_some(value)
+    };
+    let args = flectar_mail_core::models::AddGraphAppAccountArgs {
+        email,
+        display_name,
+        mailbox,
+        tenant_id,
+        client_id,
+        client_secret: client_secret.to_string(),
+    };
+    let core = handle.core();
+    let added = {
+        // 向导账户的注册照常持久化；持久化作用域只用来与宿主连接的「只进内存」
+        // 作用域互斥（同一时刻一个 Graph 建号在飞），并让 core 的 store 在该
+        // 账户正被宿主连接时同步更新内存覆盖项。
+        let _scope = handle.credentials().graph_scope(false);
+        app.rt.block_on(core.add_graph_app_account(args))
+    }
+    .map_err(|error| super::add_error("添加账户失败", error))?;
+    super::hostconn::wait_for_folders(app, handle, added.id);
     let converted = {
         let configs = app
             .rt

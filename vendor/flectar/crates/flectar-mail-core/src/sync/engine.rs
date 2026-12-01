@@ -471,6 +471,11 @@ pub fn spawn_account(ctx: SyncCtx, config: AccountConfig) -> AccountHandle {
                 None,
                 None,
             ),
+            MailProtocol::Graph => (
+                crate::sync::graph::spawn(ctx, config, rx, body_rx, settings_rx),
+                None,
+                None,
+            ),
             MailProtocol::Jmap => (
                 crate::jmap::sync::spawn(ctx, config, rx, body_rx, settings_rx),
                 None,
@@ -1823,7 +1828,7 @@ pub async fn status_for_account(db: &Db, account_id: i64) -> Result<SyncStatus> 
             )?,
             // POP3 downloads whole messages in its foreground sync, and
             // imported mail has nothing to download.
-            MailProtocol::Pop3 | MailProtocol::Local => (0, 0),
+            MailProtocol::Graph | MailProtocol::Pop3 | MailProtocol::Local => (0, 0),
         };
         let header_failed: i64 = conn.query_row(
             "SELECT COUNT(*)

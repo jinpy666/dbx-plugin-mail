@@ -266,7 +266,11 @@ impl Core {
 pub fn own_folder_ids(protocol: MailProtocol, folders: &[&FolderInfo]) -> HashSet<i64> {
     match protocol {
         MailProtocol::Imap => own_imap_folder_ids(folders),
-        MailProtocol::Gmail | MailProtocol::Jmap | MailProtocol::Pop3 | MailProtocol::Local => {
+        MailProtocol::Gmail
+        | MailProtocol::Graph
+        | MailProtocol::Jmap
+        | MailProtocol::Pop3
+        | MailProtocol::Local => {
             folders
                 .iter()
                 .filter(|folder| folder.selectable)

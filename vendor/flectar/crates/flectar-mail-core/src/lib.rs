@@ -22,6 +22,7 @@ pub mod files;
 pub mod googlecal;
 pub mod graph;
 pub mod graphcal;
+pub mod graphmail;
 mod http_body;
 pub mod imap;
 mod invitation_card;
@@ -112,8 +113,11 @@ const NOTIFICATION_BATCH: usize = 32;
 const NOTIFICATION_RETRY_MS: i64 = 60_000;
 /// Originals written durably before the transaction that refers to them
 /// commits. One nothing refers to was left by an interrupted write.
-const DURABLE_ORIGINAL_SUFFIXES: [&str; 2] =
-    [sync::pop3::ORIGINAL_SUFFIX, mail_import::ORIGINAL_SUFFIX];
+const DURABLE_ORIGINAL_SUFFIXES: [&str; 3] = [
+    sync::pop3::ORIGINAL_SUFFIX,
+    mail_import::ORIGINAL_SUFFIX,
+    sync::graph::plan::ORIGINAL_SUFFIX,
+];
 const MAX_CACHED_HEADER_BYTES: usize = 256 * 1024;
 const SEND_START_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 const SEND_STATUS_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
@@ -341,6 +345,7 @@ pub(crate) fn validate_portable_account(config: &PortableAccountConfig) -> Resul
     let account_kind = (config.provider, config.auth_kind);
     let supported = match config.mail_protocol {
         MailProtocol::Gmail => account_kind == (Provider::Gmail, AuthKind::Oauth2),
+        MailProtocol::Graph => account_kind == (Provider::Microsoft, AuthKind::Oauth2),
         MailProtocol::Imap => matches!(
             account_kind,
             (Provider::Generic, AuthKind::Password) | (Provider::Microsoft, AuthKind::Oauth2)
@@ -374,6 +379,8 @@ pub(crate) fn validate_portable_account(config: &PortableAccountConfig) -> Resul
     let complete = match config.mail_protocol {
         // Provider presets own the server settings of OAuth accounts.
         MailProtocol::Gmail => true,
+        // The username is the mailbox the application signs in to.
+        MailProtocol::Graph => !config.username.trim().is_empty(),
         MailProtocol::Imap if config.provider == Provider::Microsoft => true,
         // An account without an SMTP server only receives mail (#252).
         MailProtocol::Imap | MailProtocol::Pop3 => {
@@ -400,7 +407,7 @@ pub(crate) fn validate_portable_account(config: &PortableAccountConfig) -> Resul
 fn folder_path_delimiter(protocol: MailProtocol, folder: &repo::folders::Folder) -> String {
     match protocol {
         MailProtocol::Jmap => " / ".to_owned(),
-        MailProtocol::Gmail | MailProtocol::Imap => {
+        MailProtocol::Gmail | MailProtocol::Graph | MailProtocol::Imap => {
             folder.delimiter.clone().unwrap_or_else(|| "/".into())
         }
         MailProtocol::Pop3 | MailProtocol::Local => repo::folders::DEVICE_DELIMITER.to_owned(),
@@ -511,7 +518,94 @@ fn folder_exists() -> CoreError {
     CoreError::Other("a folder with this name already exists".into())
 }
 
-/// Gmail mail is only reachable through Google sign-in.
+/// Microsoft Graph mail is only reachable through an application registration.
+fn graph_needs_app_registration() -> CoreError {
+    CoreError::Auth("Microsoft Graph accounts sign in with an application registration, not a password".into())
+}
+
+/// A Graph application account has no user to send to a browser: it signs
+/// in with its registration, and a rejected secret is replaced by editing
+/// the account.
+fn graph_has_no_browser_sign_in() -> CoreError {
+    CoreError::Auth(
+        "this account signs in with a Microsoft Graph application registration, not in a browser; \
+         enter a new client secret in the account's settings instead"
+            .into(),
+    )
+}
+
+fn graph_folders_are_read_only() -> CoreError {
+    CoreError::Other("folders of Microsoft Graph accounts can't be changed from here yet".into())
+}
+
+/// The origin Graph accounts record as their server; no connection is made
+/// to it through the account's host and port columns.
+const GRAPH_API_HOST: &str = "graph.microsoft.com";
+const GRAPH_API_PORT: u16 = 443;
+
+/// The application registration a form carries, cleaned and checked before
+/// anything reaches the network or the credential store. The secret keeps
+/// every character it has except the whitespace a paste adds around it.
+fn normalize_graph_app_registration(
+    tenant_id: &str,
+    client_id: &str,
+    client_secret: &str,
+) -> Result<oauth::tokens::GraphAppRegistration> {
+    if tenant_id.trim().is_empty() {
+        return Err(CoreError::Auth("enter the tenant ID".into()));
+    }
+    // The tenant becomes one path segment of the token URL, so the token
+    // module's own rule decides what is acceptable.
+    let tenant_id = oauth::tokens::urlencoding_tenant(tenant_id)?;
+    let client_id = client_id.trim();
+    if client_id.is_empty() {
+        return Err(CoreError::Auth("enter the application (client) ID".into()));
+    }
+    if client_id.len() > 128
+        || !client_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        return Err(CoreError::Auth(
+            "the application (client) ID is not valid".into(),
+        ));
+    }
+    let client_secret = client_secret.trim();
+    if client_secret.is_empty() {
+        return Err(CoreError::Auth("enter the client secret".into()));
+    }
+    // A secret is one line; a control character inside it is a paste of
+    // something else, and would corrupt the saved registration or the form.
+    if client_secret.len() > 1024 || client_secret.chars().any(char::is_control) {
+        return Err(CoreError::Auth("the client secret is not valid".into()));
+    }
+    Ok(oauth::tokens::GraphAppRegistration {
+        tenant_id,
+        client_id: client_id.to_owned(),
+        client_secret: client_secret.to_owned(),
+    })
+}
+
+/// The mailbox becomes a path segment of every request (`/users/{mailbox}`),
+/// so it is a user principal name or an object id and nothing that could
+/// reach a different path or query.
+fn validate_graph_mailbox(mailbox: &str) -> Result<()> {
+    if mailbox.is_empty() || mailbox.len() > 512 {
+        return Err(CoreError::Auth(
+            "enter the mailbox the application reads (its user principal name)".into(),
+        ));
+    }
+    if !mailbox
+        .chars()
+        .all(|c| c.is_alphanumeric() || matches!(c, '@' | '.' | '_' | '-' | '+' | '\''))
+    {
+        return Err(CoreError::Auth(format!(
+            "{mailbox} is not a mailbox name: use the user principal name or the object ID"
+        )));
+    }
+    Ok(())
+}
+
 fn gmail_needs_google_sign_in() -> CoreError {
     CoreError::Auth("Gmail accounts sign in with Google, not with a password".into())
 }
@@ -1877,6 +1971,12 @@ impl Core {
                 repo::folders::forget_server_only_unseen(&transaction, account_id)?;
                 match config.mail_protocol {
                     MailProtocol::Gmail => repo::gmail::expire_history(&transaction, account_id)?,
+                    MailProtocol::Graph => {
+                        transaction.execute(
+                            "UPDATE folders SET graph_delta_link = NULL WHERE account_id = ?1",
+                            rusqlite::params![account_id],
+                        )?;
+                    }
                     MailProtocol::Jmap => {
                         transaction.execute(
                             "UPDATE jmap_sync_state SET email_state = NULL, count_state = NULL
@@ -1959,7 +2059,10 @@ impl Core {
                 let mut config = repo::accounts::get_config(&tx, account_id)?
                     .ok_or_else(|| CoreError::NotFound(format!("account {account_id}")))?;
                 match config.mail_protocol {
-                    MailProtocol::Gmail | MailProtocol::Imap | MailProtocol::Jmap => {}
+                    MailProtocol::Gmail
+                    | MailProtocol::Graph
+                    | MailProtocol::Imap
+                    | MailProtocol::Jmap => {}
                     MailProtocol::Pop3 => {
                         return Err(CoreError::Other(
                             "POP3 accounts keep sent mail on this device".into(),
@@ -2000,6 +2103,7 @@ impl Core {
                 match config.mail_protocol {
                     MailProtocol::Imap => {}
                     MailProtocol::Gmail
+                    | MailProtocol::Graph
                     | MailProtocol::Jmap
                     | MailProtocol::Pop3
                     | MailProtocol::Local => {
@@ -2479,6 +2583,7 @@ impl Core {
                 match config.mail_protocol {
                     MailProtocol::Pop3 => {}
                     MailProtocol::Gmail
+                    | MailProtocol::Graph
                     | MailProtocol::Imap
                     | MailProtocol::Jmap
                     | MailProtocol::Local => {
@@ -2524,6 +2629,7 @@ impl Core {
                 .map(drop)
                 .map_err(|error| error.to_string()),
             MailProtocol::Gmail => Err(gmail_needs_google_sign_in().to_string()),
+            MailProtocol::Graph => Err(graph_needs_app_registration().to_string()),
             MailProtocol::Local => Err(local_mail_has_no_server().to_string()),
         };
         match result {
@@ -2581,6 +2687,276 @@ impl Core {
             .await?;
         check_smtp(args, id).await?;
         Ok(probe)
+    }
+
+    /// Adds (or re-registers) a Microsoft Graph application account: checks
+    /// that the application can read the mailbox, stores its registration,
+    /// then starts its worker. Nothing is written when the check fails, and
+    /// the check's own message (sign-in or permission) is returned as it is.
+    ///
+    /// An account with the same address that already is a Graph account is
+    /// re-registered in place: it keeps its id, cached mail and read state,
+    /// and only takes the new registration (and name). It can't be pointed at
+    /// another mailbox, because the ids of the mail already downloaded
+    /// belong to the old one.
+    pub async fn add_graph_app_account(&self, args: AddGraphAppAccountArgs) -> Result<Account> {
+        let email = normalize_account_email(&args.email)
+            .ok_or_else(|| CoreError::Auth("enter a valid email address".into()))?;
+        let display_name = args
+            .display_name
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty());
+        if display_name.as_ref().is_some_and(|name| name.len() > 512) {
+            return Err(CoreError::Auth("an account field is too long".into()));
+        }
+        let registration = normalize_graph_app_registration(
+            &args.tenant_id,
+            &args.client_id,
+            &args.client_secret,
+        )?;
+        let requested_mailbox = args.mailbox.trim().to_owned();
+
+        credentials::check_available_async(self.credentials.clone()).await?;
+        self.recover_incomplete_account_credentials().await?;
+
+        let existing = self
+            .db
+            .read({
+                let email = email.clone();
+                move |conn| repo::accounts::find_by_mailbox(conn, &email)
+            })
+            .await?;
+        let existing_config = match &existing {
+            Some(existing) => {
+                if existing.provider != Provider::Microsoft
+                    || existing.auth_kind != AuthKind::Oauth2
+                    || existing.mail_protocol != MailProtocol::Graph
+                {
+                    return Err(CoreError::Auth(format!(
+                        "{} is already connected through {} ({}); remove it before adding it through a Microsoft Graph application",
+                        existing.email,
+                        existing.provider.as_str(),
+                        existing.mail_protocol.as_str().to_ascii_uppercase()
+                    )));
+                }
+                // Edited under the spelling it was added with: the update
+                // below would take another spelling for another user.
+                if !existing.email.eq_ignore_ascii_case(&email) {
+                    return Err(CoreError::Auth(format!(
+                        "{} is already added",
+                        existing.email
+                    )));
+                }
+                let id = existing.id;
+                Some(
+                    self.db
+                        .read(move |conn| repo::accounts::get_config(conn, id))
+                        .await?
+                        .ok_or_else(|| CoreError::NotFound("account".into()))?,
+                )
+            }
+            None => None,
+        };
+
+        // An edit that leaves the mailbox empty keeps the one the account
+        // reads, which isn't always its address.
+        let mailbox = if !requested_mailbox.is_empty() {
+            requested_mailbox
+        } else if let Some(config) = &existing_config {
+            config.username.clone()
+        } else {
+            email.clone()
+        };
+        validate_graph_mailbox(&mailbox)?;
+        if let Some(config) = &existing_config
+            && !config.username.eq_ignore_ascii_case(&mailbox)
+        {
+            return Err(CoreError::Auth(format!(
+                "{} reads the mailbox {}, which the mail it already holds belongs to; remove the account and add it again to read {mailbox}",
+                config.email, config.username
+            )));
+        }
+
+        // Verify the registration before storing anything. An edit checks
+        // it through the account's own proxy and server timeout.
+        let (owner, timeout) = match &existing_config {
+            Some(config) => (
+                config.proxy_owner(),
+                config.settings.connection.server_timeout(),
+            ),
+            None => (net::proxy::Owner::App, net::timeouts::STANDARD),
+        };
+        net::timeouts::scope(
+            timeout,
+            graphmail::probe_registration(owner, &registration, &mailbox),
+        )
+        .await?;
+
+        if let Some(config) = existing_config {
+            let id = config.id;
+            self.replace_graph_app_registration(id, display_name, &registration)
+                .await?;
+            return self
+                .db
+                .read(move |conn| repo::accounts::get(conn, id))
+                .await?
+                .ok_or_else(|| CoreError::NotFound("account".into()));
+        }
+
+        // The row stays hidden in its setup state until the registration is
+        // saved, so a failure below leaves no account that can never sync.
+        let id = self
+            .db
+            .write(move |conn| {
+                let transaction = conn.transaction()?;
+                let id = repo::accounts::insert_with_sync_state(
+                    &transaction,
+                    &repo::accounts::NewAccount {
+                        email: &email,
+                        display_name: display_name.as_deref(),
+                        avatar_url: None,
+                        provider: Provider::Microsoft,
+                        auth_kind: AuthKind::Oauth2,
+                        mail_protocol: MailProtocol::Graph,
+                        username: &mailbox,
+                        jmap_url: "",
+                        jmap_account_id: None,
+                        incoming_host: GRAPH_API_HOST,
+                        incoming_port: GRAPH_API_PORT,
+                        smtp_host: GRAPH_API_HOST,
+                        smtp_port: GRAPH_API_PORT,
+                    },
+                    // OAuth accounts must record encrypted connections, and
+                    // Graph is HTTPS only. A Graph message is downloaded whole,
+                    // one request each, at a few a second, so the history starts
+                    // at a month: a mailbox of automated mail can hold thousands
+                    // of messages a month and a first sync of six should not be
+                    // what someone waits for. The account's settings widen it.
+                    &AccountSettings {
+                        mail_history: MailHistory::OneMonth,
+                        ..AccountSettings::new(MailConnectionSettings::new(
+                            ConnectionSecurity::Tls,
+                            ConnectionSecurity::Tls,
+                        ))
+                    },
+                    repo::accounts::CREDENTIAL_SETUP_STATE,
+                )?;
+                transaction.commit()?;
+                Ok(id)
+            })
+            .await?;
+
+        // Unlike a password or an OAuth sign-in, the registration is never
+        // handed to Flectar Mail Sync (no `share_fresh_sign_in`): it holds a
+        // client secret that reads a whole mailbox.
+        if let Err(error) = self
+            .tokens
+            .store_graph_app_registration(id, &registration)
+            .await
+        {
+            self.rollback_incomplete_account_credentials(id).await;
+            return Err(error);
+        }
+
+        if let Err(error) = self
+            .db
+            .write(move |conn| repo::accounts::set_sync_state(conn, id, "idle"))
+            .await
+        {
+            self.rollback_incomplete_account_credentials(id).await;
+            return Err(error);
+        }
+
+        let cfg = self
+            .db
+            .read(move |conn| repo::accounts::get_config(conn, id))
+            .await?
+            .ok_or_else(|| CoreError::NotFound("account".into()))?;
+        self.spawn_actor(cfg).await;
+
+        self.db
+            .read(move |conn| repo::accounts::get(conn, id))
+            .await?
+            .ok_or_else(|| CoreError::NotFound("account".into()))
+    }
+
+    /// Forgets the application token cached for a Graph account, so that
+    /// once its registration is no longer held (a host connection that was
+    /// disconnected) nothing can keep reading the mailbox with an old token.
+    pub async fn forget_graph_app_token(&self, account_id: i64) {
+        self.tokens.invalidate_graph_app_token(account_id).await;
+    }
+
+    /// Replaces the application registration of Graph account `account_id`
+    /// (the host rotates the client secret, or moves to another
+    /// application): checks that the new registration can read the account's
+    /// mailbox, saves it and restarts the account's worker. Nothing changes
+    /// when the check or the save fails.
+    pub async fn update_graph_app_registration(
+        &self,
+        account_id: i64,
+        tenant_id: &str,
+        client_id: &str,
+        client_secret: &str,
+    ) -> Result<()> {
+        let registration = normalize_graph_app_registration(tenant_id, client_id, client_secret)?;
+        credentials::check_available_async(self.credentials.clone()).await?;
+        let config = self
+            .db
+            .read(move |conn| repo::accounts::get_config(conn, account_id))
+            .await?
+            .ok_or_else(|| CoreError::NotFound("account".into()))?;
+        if config.mail_protocol != MailProtocol::Graph {
+            return Err(CoreError::Auth(format!(
+                "{} doesn't sign in with a Microsoft Graph application registration",
+                config.email
+            )));
+        }
+        net::timeouts::scope(
+            config.settings.connection.server_timeout(),
+            graphmail::probe_registration(config.proxy_owner(), &registration, &config.username),
+        )
+        .await?;
+        self.replace_graph_app_registration(account_id, None, &registration)
+            .await
+    }
+
+    /// Saves a registration that has been checked for Graph account `id`,
+    /// takes a new name if one came with it, and restarts the account's
+    /// worker so it signs in with the registration at once.
+    async fn replace_graph_app_registration(
+        &self,
+        id: i64,
+        display_name: Option<String>,
+        registration: &oauth::tokens::GraphAppRegistration,
+    ) -> Result<()> {
+        // A refused save leaves the old registration, and the worker that
+        // runs with it, as they were.
+        self.tokens
+            .store_graph_app_registration(id, registration)
+            .await?;
+        self.db
+            .write(move |conn| {
+                let transaction = conn.transaction()?;
+                repo::accounts::update_oauth_identity(
+                    &transaction,
+                    id,
+                    display_name.as_deref(),
+                    None,
+                )?;
+                // A rejected secret left the account waiting for one.
+                repo::accounts::set_sync_state(&transaction, id, "idle")?;
+                let config = repo::accounts::get_config(&transaction, id)?
+                    .ok_or_else(|| CoreError::NotFound("account".into()))?;
+                repo::sender_identities::ensure_primary(&transaction, &config)?;
+                transaction.commit()?;
+                Ok(())
+            })
+            .await?;
+        // New credentials: work in the background may sign in at once.
+        self.pace.account(id).signed_in();
+        self.restart_actor(id).await;
+        Ok(())
     }
 
     pub async fn add_account_password(&self, args: AddPasswordAccountArgs) -> Result<Account> {
@@ -2666,6 +3042,7 @@ impl Core {
                     crate::jmap::client::normalize_base_url(&args.jmap_url, &args.email)?;
             }
             MailProtocol::Gmail => return Err(gmail_needs_google_sign_in()),
+            MailProtocol::Graph => return Err(graph_needs_app_registration()),
             MailProtocol::Local => return Err(local_mail_has_no_server()),
         }
 
@@ -2776,6 +3153,7 @@ impl Core {
                 None
             }
             MailProtocol::Gmail => return Err(gmail_needs_google_sign_in()),
+            MailProtocol::Graph => return Err(graph_needs_app_registration()),
             MailProtocol::Local => return Err(local_mail_has_no_server()),
         };
         let is_new_account = existing.is_none();
@@ -3133,6 +3511,14 @@ impl Core {
                     existing.provider.as_str()
                 )));
             }
+            // Signing in as the mailbox of a Graph application account would
+            // store the user's tokens in an account that never uses them.
+            if existing.mail_protocol == MailProtocol::Graph {
+                return Err(CoreError::Auth(format!(
+                    "{} is already connected through a Microsoft Graph application; remove it before signing in with Microsoft",
+                    existing.email
+                )));
+            }
             return self.reconnect(existing, outcome).await;
         }
 
@@ -3216,6 +3602,11 @@ impl Core {
             .read(move |conn| repo::accounts::get(conn, account_id))
             .await?
             .ok_or_else(|| CoreError::NotFound("account".into()))?;
+        // A Graph application account is repaired with a new client secret,
+        // not with a browser sign-in that would store a user's tokens in it.
+        if account.mail_protocol == MailProtocol::Graph {
+            return Err(graph_has_no_browser_sign_in());
+        }
         // Only OAuth mailboxes reauth through the browser; password/IMAP
         // accounts recover by re-entering credentials in the account editor.
         let google_scopes;
@@ -3634,7 +4025,8 @@ impl Core {
             .read(|conn| {
                 let mut statement = conn.prepare(
                     "SELECT raw_path FROM messages
-                     WHERE raw_path LIKE '%' || ?1 OR raw_path LIKE '%' || ?2",
+                     WHERE raw_path LIKE '%' || ?1 OR raw_path LIKE '%' || ?2
+                        OR raw_path LIKE '%' || ?3",
                 )?;
                 let paths = statement
                     .query_map(DURABLE_ORIGINAL_SUFFIXES, |row| row.get::<_, String>(0))?
@@ -3660,6 +4052,9 @@ impl Core {
                         .iter()
                         .any(|suffix| name.ends_with(suffix))
                 }) && !stored.contains(&name)
+                    // The copy of a Graph message being sent is kept by its
+                    // action until the send finishes, not by a message row.
+                    && !name.to_str().is_some_and(|name| name.contains(".outgoing."))
                     && file.file_type().await?.is_file()
                 {
                     tokio::fs::remove_file(file.path()).await?;
@@ -3894,7 +4289,10 @@ impl Core {
     ) -> Result<MailExport> {
         match self.account_protocol(account_id).await? {
             MailProtocol::Pop3 | MailProtocol::Local => {}
-            MailProtocol::Gmail | MailProtocol::Imap | MailProtocol::Jmap => {
+            MailProtocol::Gmail
+            | MailProtocol::Graph
+            | MailProtocol::Imap
+            | MailProtocol::Jmap => {
                 return Err(CoreError::Other(
                     "only POP3 accounts and mail kept on this device are here alone".into(),
                 ));
@@ -5547,6 +5945,7 @@ impl Core {
                     })
                     .await?
             }
+            MailProtocol::Graph => return Err(graph_folders_are_read_only()),
             MailProtocol::Jmap => {
                 let config = self.folder_account_config(account_id).await?;
                 let secret =
@@ -5760,6 +6159,7 @@ impl Core {
                 sync::gmail::rename_user_folder(&self.sync_ctx(), &config, folder_id, &full_name)
                     .await?;
             }
+            MailProtocol::Graph => return Err(graph_folders_are_read_only()),
             MailProtocol::Jmap => {
                 let config = self.folder_account_config(account_id).await?;
                 let secret =
@@ -5875,6 +6275,7 @@ impl Core {
                         .await?;
                 }
             }
+            MailProtocol::Graph => return Err(graph_folders_are_read_only()),
             MailProtocol::Jmap => {
                 let config = self.folder_account_config(account_id).await?;
                 let secret =
@@ -7209,7 +7610,10 @@ impl Core {
                 // recipient lists must never cause a plaintext server upload.
                 let uploads_drafts = match mail_protocol {
                     MailProtocol::Gmail | MailProtocol::Jmap => true,
-                    MailProtocol::Imap | MailProtocol::Pop3 | MailProtocol::Local => false,
+                    MailProtocol::Graph
+                    | MailProtocol::Imap
+                    | MailProtocol::Pop3
+                    | MailProtocol::Local => false,
                 };
                 let sync_remote_account = if !security.enabled() && uploads_drafts {
                     tx.execute(
@@ -7551,7 +7955,10 @@ impl Core {
                         )?;
                         nudge_account = Some(row.0);
                     }
-                    MailProtocol::Imap | MailProtocol::Pop3 | MailProtocol::Local => {
+                    MailProtocol::Graph
+                    | MailProtocol::Imap
+                    | MailProtocol::Pop3
+                    | MailProtocol::Local => {
                         // Purely local drafts have no remote copy to preserve.
                         staged_paths = repo::messages::take_draft_attachment_paths(conn, draft_id)?;
                         repo::messages::delete(conn, draft_id)?;
@@ -7869,6 +8276,7 @@ impl Core {
             // Imported mail has no other copy here to restore from.
             MailProtocol::Pop3
             | MailProtocol::Gmail
+            | MailProtocol::Graph
             | MailProtocol::Imap
             | MailProtocol::Jmap
             | MailProtocol::Local => {
@@ -8762,10 +9170,11 @@ impl Core {
         // which already succeeded locally. Skipped when the account has a
         // calendar connection: the sync task pushes the event to its calendar
         // (and a second direct POST would duplicate the event in Outlook).
-        if account
-            .as_ref()
-            .is_some_and(|account| account.provider == Provider::Microsoft)
-        {
+        // A Graph application account has no user token to write with.
+        if account.as_ref().is_some_and(|account| {
+            account.provider == Provider::Microsoft
+                && account.mail_protocol != MailProtocol::Graph
+        }) {
             let has_connection = self
                 .calendar_db
                 .read(move |conn| repo::caldav::account_has_connections(conn, account_id))
@@ -9528,6 +9937,13 @@ impl Core {
             .ok_or_else(|| CoreError::NotFound("account".into()))?;
         if account.provider != Provider::Microsoft {
             return Err(CoreError::Auth("needs a Microsoft account".into()));
+        }
+        // An application token is not a user's, and widening consent would
+        // store a user's tokens in the account.
+        if account.mail_protocol == MailProtocol::Graph {
+            return Err(CoreError::Auth(
+                "this isn't available for Microsoft Graph application accounts, which have no user sign-in".into(),
+            ));
         }
 
         let extra_scopes = [scope];

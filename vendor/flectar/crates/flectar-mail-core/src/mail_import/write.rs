@@ -227,6 +227,11 @@ impl crate::Core {
         let protocol = self.account_protocol(account_id).await?;
         match protocol {
             MailProtocol::Pop3 | MailProtocol::Local => {}
+            MailProtocol::Graph => {
+                return Err(CoreError::Other(
+                    "mail can't be imported into a Microsoft Graph account yet".into(),
+                ));
+            }
             MailProtocol::Gmail | MailProtocol::Imap | MailProtocol::Jmap => {
                 return self
                     .upload_mail(

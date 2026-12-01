@@ -379,7 +379,7 @@ impl crate::Core {
                 MailProtocol::Imap => self.fetch_from_imap(run, source).await?,
                 MailProtocol::Jmap => self.fetch_from_jmap(run, source).await?,
                 MailProtocol::Gmail => self.fetch_from_gmail(run, source).await?,
-                MailProtocol::Pop3 | MailProtocol::Local => {
+                MailProtocol::Graph | MailProtocol::Pop3 | MailProtocol::Local => {
                     return Err(CoreError::NotFound("the message's original".into()));
                 }
             },
@@ -537,6 +537,9 @@ impl crate::Core {
                     transfer.received_at,
                 )
                 .await?),
+            MailProtocol::Graph => Err(CoreError::Other(
+                "mail can't be copied into a Microsoft Graph account yet".into(),
+            )),
             MailProtocol::Imap | MailProtocol::Jmap | MailProtocol::Gmail => {
                 match self
                     .upload_to_folder(
@@ -622,7 +625,7 @@ impl crate::Core {
                 }
                 Ok(())
             }
-            MailProtocol::Gmail => {
+            MailProtocol::Gmail | MailProtocol::Graph => {
                 let in_trash = self
                     .db
                     .read(move |conn| {

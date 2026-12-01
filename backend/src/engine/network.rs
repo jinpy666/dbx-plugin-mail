@@ -302,13 +302,18 @@ fn parse_account_proxy(value: &Value) -> Result<AccountProxy, RpcError> {
 /// Gmail/Microsoft/JMAP 是真服务端；IMAP 走应用自管的 Sieve 脚本；POP3/
 /// 本地账户没有服务端能力。
 pub(crate) fn server_auto_reply_kind(provider: &str, protocol: MailProtocol) -> &'static str {
+    // 纯后台 Graph 账户：core 的自动回复走委派令牌的 /me/mailboxSettings，
+    // 应用令牌没有 /me 语义，不对外声明该能力。
+    if protocol == MailProtocol::Graph {
+        return "none";
+    }
     match provider {
         "gmail" | "microsoft" => "server",
         _ => match protocol {
             MailProtocol::Jmap => "server",
             MailProtocol::Gmail => "server",
             MailProtocol::Imap => "sieve",
-            MailProtocol::Pop3 | MailProtocol::Local => "none",
+            MailProtocol::Graph | MailProtocol::Pop3 | MailProtocol::Local => "none",
         },
     }
 }

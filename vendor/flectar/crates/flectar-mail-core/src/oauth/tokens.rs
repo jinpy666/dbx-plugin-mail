@@ -17,6 +17,17 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
+/// What a Microsoft Graph account signs in with: the Entra application and
+/// its secret, for the tenant that owns the mailbox. Deliberately no
+/// `Debug`: it would print the client secret.
+#[derive(Clone, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GraphAppRegistration {
+    pub tenant_id: String,
+    pub client_id: String,
+    pub client_secret: String,
+}
+
 #[derive(Clone)]
 struct CachedToken {
     access_token: String,
@@ -33,6 +44,11 @@ pub struct TokenProvider {
     refresh_locks: Arc<Mutex<HashMap<i64, Arc<Mutex<()>>>>>,
     credentials: CredentialStoreHandle,
     oauth_platform: OAuthRedirectBrokerHandle,
+    /// Counts the times a Graph application token was forgotten or its
+    /// registration replaced. A token requested before the count changed
+    /// is used once but never cached, so a disconnect or a rotation that
+    /// lands while a request is in flight is not undone by its answer.
+    graph_app_epoch: Arc<std::sync::atomic::AtomicU64>,
 }
 
 const PLATFORM_GOOGLE_PREFIX: &str = "flectar-platform-google-v1:";
@@ -155,6 +171,7 @@ impl TokenProvider {
             refresh_locks: Arc::default(),
             credentials,
             oauth_platform,
+            graph_app_epoch: Arc::default(),
         }
     }
 
@@ -172,6 +189,7 @@ impl TokenProvider {
             Some(lock) => Some(lock.lock().await),
             None => None,
         };
+        self.graph_app_epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.cache.lock().await.remove(&account_id);
         self.refresh_locks.lock().await.remove(&account_id);
     }
@@ -231,6 +249,89 @@ impl TokenProvider {
                 expires_at_ms,
             },
         );
+        Ok(())
+    }
+
+    /// An application token for the Microsoft Graph account `account_id`
+    /// (client credentials against the registration in `Slot::GraphApp`),
+    /// cached until shortly before it expires.
+    pub async fn graph_app_token(&self, account_id: i64) -> Result<String> {
+        const MARGIN_MS: i64 = 5 * 60 * 1000;
+        let fresh = |cache: &HashMap<i64, CachedToken>| {
+            cache
+                .get(&account_id)
+                .filter(|token| token.expires_at_ms - crate::models::now_ms() > MARGIN_MS)
+                .map(|token| token.access_token.clone())
+        };
+        if let Some(token) = fresh(&*self.cache.lock().await) {
+            return Ok(token);
+        }
+        // One request at a time per account; whoever waited finds the token
+        // the first caller got.
+        let refresh_lock = self.refresh_lock(account_id).await;
+        let _refresh_guard = refresh_lock.lock().await;
+        if let Some(token) = fresh(&*self.cache.lock().await) {
+            return Ok(token);
+        }
+
+        let epoch = self.graph_app_epoch.load(std::sync::atomic::Ordering::SeqCst);
+        let registration = self.graph_app_registration(account_id).await?;
+        let (access_token, expires_in) =
+            request_graph_app_token(Owner::Account(account_id), &registration).await?;
+        let mut cache = self.cache.lock().await;
+        // Forgotten or rotated while the request was out: this token serves
+        // its caller once and is not kept.
+        if self.graph_app_epoch.load(std::sync::atomic::Ordering::SeqCst) == epoch {
+            cache.insert(
+                account_id,
+                CachedToken {
+                    access_token: access_token.clone(),
+                    expires_at_ms: crate::models::now_ms() + expires_in * 1000,
+                },
+            );
+        }
+        Ok(access_token)
+    }
+
+    /// The application registration saved for a Graph account.
+    async fn graph_app_registration(&self, account_id: i64) -> Result<GraphAppRegistration> {
+        let encoded =
+            credentials::load_async(self.credentials.clone(), account_id, Slot::GraphApp).await?;
+        let registration: GraphAppRegistration = serde_json::from_str(&encoded).map_err(|_| {
+            CoreError::Auth(
+                "the saved Microsoft Graph application registration is invalid; add the account again"
+                    .into(),
+            )
+        })?;
+        if registration.tenant_id.trim().is_empty()
+            || registration.client_id.trim().is_empty()
+            || registration.client_secret.is_empty()
+        {
+            return Err(CoreError::Auth(
+                "the saved Microsoft Graph application registration is incomplete".into(),
+            ));
+        }
+        Ok(registration)
+    }
+
+    /// Drop a rejected application token so the next request asks for a new one.
+    pub async fn invalidate_graph_app_token(&self, account_id: i64) {
+        self.graph_app_epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.cache.lock().await.remove(&account_id);
+    }
+
+    /// Save the registration a Graph account signs in with.
+    pub async fn store_graph_app_registration(
+        &self,
+        account_id: i64,
+        registration: &GraphAppRegistration,
+    ) -> Result<()> {
+        let encoded = serde_json::to_string(registration)
+            .map_err(|error| CoreError::Auth(format!("could not save the registration: {error}")))?;
+        credentials::store_async(self.credentials.clone(), account_id, Slot::GraphApp, encoded)
+            .await?;
+        self.graph_app_epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.cache.lock().await.remove(&account_id);
         Ok(())
     }
 
@@ -568,6 +669,83 @@ pub async fn post_form(owner: Owner, url: &str, form: &[(String, String)]) -> Re
         ));
     }
     Ok(body)
+}
+
+/// One client-credentials request: an application token for Microsoft Graph
+/// and its lifetime in seconds. Nothing is cached or stored, so a
+/// registration can be tried before the account that will own it exists.
+pub async fn request_graph_app_token(
+    owner: Owner,
+    registration: &GraphAppRegistration,
+) -> Result<(String, i64)> {
+    let url = format!(
+        "{}/{}/oauth2/v2.0/token",
+        crate::graphmail::endpoints::authority_base(),
+        urlencoding_tenant(&registration.tenant_id)?
+    );
+    let form = vec![
+        ("grant_type".to_string(), "client_credentials".to_string()),
+        ("client_id".to_string(), registration.client_id.trim().to_string()),
+        ("client_secret".to_string(), registration.client_secret.clone()),
+        (
+            "scope".to_string(),
+            "https://graph.microsoft.com/.default".to_string(),
+        ),
+    ];
+    let body = post_form(owner, &url, &form).await?;
+    let token: TokenResponse = serde_json::from_str(&body).map_err(|_| {
+        if token_error_is_transient(&body) {
+            CoreError::Network("the Microsoft token service is temporarily unavailable".into())
+        } else {
+            // A wrong secret, tenant or consent is something the person who
+            // owns the registration has to fix; it is not a sign-in a
+            // browser could redo.
+            CoreError::Auth(format!(
+                "Microsoft Graph application sign-in failed: {}",
+                graph_app_error_summary(&body)
+            ))
+        }
+    })?;
+    validate_token_fields(&token.access_token, token.expires_in, None)?;
+    Ok((token.access_token, token.expires_in.unwrap_or(3600)))
+}
+
+/// A tenant is an id (GUID) or a verified domain; either way it becomes one
+/// path segment of the token URL, so anything else is refused rather than
+/// escaped.
+pub(crate) fn urlencoding_tenant(tenant: &str) -> Result<String> {
+    let tenant = tenant.trim();
+    // `.` and `..` would be folded away by the URL parser, so a tenant must
+    // have something to name: every dot-separated label is alphanumerics
+    // and dashes, and none is empty.
+    let valid = !tenant.is_empty()
+        && tenant.len() <= 253
+        && tenant.split('.').all(|label| {
+            !label.is_empty()
+                && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        });
+    if valid {
+        Ok(tenant.to_owned())
+    } else {
+        Err(CoreError::Auth("the tenant id is not valid".into()))
+    }
+}
+
+/// The part of a token error worth showing: Microsoft's `error` code and the
+/// first line of `error_description` (which starts with the AADSTS code),
+/// never the whole body.
+fn graph_app_error_summary(body: &str) -> String {
+    let value: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+    let code = value["error"].as_str().unwrap_or("unknown_error");
+    let description = value["error_description"]
+        .as_str()
+        .and_then(|text| text.lines().next())
+        .unwrap_or_default();
+    if description.is_empty() {
+        code.to_owned()
+    } else {
+        crate::http_body::single_line_excerpt(&format!("{code}: {description}"), 300)
+    }
 }
 
 fn token_error_requires_reauth(body: &str) -> bool {

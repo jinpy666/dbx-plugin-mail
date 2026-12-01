@@ -274,6 +274,11 @@ fn server_payload(
         "jmap" => Ok(mailbox
             .folder_id
             .map(|folder_id| serde_json::json!({ "folderId": folder_id, "before": now }))),
+        // Graph marks the folder's messages read one by one, up to the time
+        // the user asked.
+        "graph" => Ok(mailbox
+            .folder_id
+            .map(|folder_id| serde_json::json!({ "folderId": folder_id, "before": now }))),
         "gmail" => Ok(mailbox.gmail_label.as_ref().map(|(label, _)| {
             serde_json::json!({
                 "folderId": mailbox.folder_id,
