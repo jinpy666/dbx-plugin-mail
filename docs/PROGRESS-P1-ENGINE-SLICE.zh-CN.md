@@ -100,10 +100,14 @@ src/components/RulesPanel.tsx 设置 → 规则：列表与编辑器
 
 1. `contacts/*`、`account/test` 仍走 legacy；`mail/import|export` 显式返回
    `-32004`（不写 legacy 表）。
-2. Graph 已由 core 的浏览器授权接管；**纯后台 `client_credentials` 不再提供**
-   （上游没有该模式），宿主生命周期里的 Graph 连接返回 `-32004`，需在插件
-   向导内授权。旧库遗留 Graph 账户需重新授权一次；`engine/status` 会给出
-   `legacyGraphAccounts`/`warning`。
+2. Graph 浏览器授权由 core 接管；**纯后台 `client_credentials` 已在默认引擎补上**
+   （core 的 `MailProtocol::Graph` + `add_graph_app_account`：宿主连接
+   `kind=graph`/`auth_mode=app` 与向导 `account/add` + `clientSecret` 都直接建号，
+   不再返回 `-32004`；`auth_mode=browser` 的宿主连接仍 `-32004`，需在插件工作台
+   授权）。旧库遗留的浏览器授权 Graph 账户需重新授权一次，旧纯后台账户由迁移
+   用旧 secret 重新登记（联网探测失败记入 `engine/migration.failed`，下次启动重试）；
+   `engine/status` 会给出 `legacyGraphAccounts`/`warning`。端到端见
+   `scripts/graph-app-engine-check.mjs`（`npm run graph-app-check`，需 debug 构建）。
 3. 宿主连接凭据在 flectar 模式只驻 core `CredentialStore` 的内存覆盖层（来源
    DBX 连接存储）；新建的宿主账户会删除 add 时落下的持久化副本，disconnect
    即丢弃。disconnect 同时以 `CheckInterval::Manual` 停自动检查，账户/缓存保留。

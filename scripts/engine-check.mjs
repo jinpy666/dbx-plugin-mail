@@ -677,14 +677,34 @@ try {
   const expired = await call('account/oauthStatus', { state })
   check('取消后状态过期', expired?.status === 'expired')
 
+  // Graph 纯后台（client credentials）已由默认引擎接入，端到端见 graph-app-engine-check.mjs；
+  // 这里只留不联网的静态面：授权方式不全时明确报错。
   await expectError(
-    'Graph 建号必须走浏览器授权',
+    'Graph 建号：既无浏览器授权也无 client secret → -32004',
     call('account/add', { provider: 'graph', email: 'user@example.com' }),
     -32004,
     '浏览器授权',
   )
   await expectError(
-    'Graph 宿主连接明确不支持',
+    'Graph 纯后台建号缺 Client ID → -32602',
+    call('account/add', { provider: 'graph', email: 'user@example.com', clientSecret: 'x', userId: 'user@example.com', tenantId: 't' }),
+    -32602,
+    'Client ID',
+  )
+  await expectError(
+    'Graph 纯后台建号缺目标邮箱 → -32602',
+    call('account/add', { provider: 'graph', email: 'user@example.com', clientSecret: 'x', clientId: 'c', tenantId: 't' }),
+    -32602,
+    '目标邮箱',
+  )
+  await expectError(
+    '只给 clientSecret 却不是 Graph → -32004',
+    call('account/add', { email: 'user@example.com', clientSecret: 'x', imapHost: 'imap.example.com' }),
+    -32004,
+    '浏览器授权',
+  )
+  await expectError(
+    'Graph 浏览器授权模式的宿主连接明确不支持（指向插件工作台）',
     call('connection/connect', {
       connection: {
         id: 'conn-graph',
@@ -700,7 +720,7 @@ try {
       runtime: { host: '127.0.0.1', port: 993 },
     }),
     -32004,
-    '浏览器授权',
+    '工作台',
   )
   await expectError('导入在 flectar 模式不支持', call('mail/import', { ids: [1] }), -32004, 'unsupported')
   await expectError('导出在 flectar 模式不支持', call('mail/export', { ids: [1] }), -32004, 'unsupported')

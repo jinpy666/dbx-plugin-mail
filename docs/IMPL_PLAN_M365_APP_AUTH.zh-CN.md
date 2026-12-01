@@ -6,6 +6,15 @@
 > 与**机密客户端授权码**（token 交换/刷新携带 `clientSecret`）。
 > 触发背景：真实验收只给了 clientId + clientSecret + tenantId + userId 四件套，
 > 且租户应用已配置应用程序权限并完成管理员同意。
+>
+> **状态补充（默认引擎）**：下文「变更面」描述的是 **legacy 实现**（`MAIL_ENGINE=legacy`，
+> 保留为参照与回退）。默认引擎（flectar core）已补上纯后台：core 新增
+> `MailProtocol::Graph` 与 `Core::add_graph_app_account`（探测租户/邮箱 → 登记应用注册
+> → 起同步 worker），注册信息（tenant/client/secret 的 JSON）存凭据槽 `Slot::GraphApp`；
+> 宿主连接（`kind=graph`/`auth_mode=app`）与向导 `account/add` + `clientSecret` 都走它，
+> 宿主连接的 secret 同样只驻内存覆盖层；旧库 `oauth2_app` 账户由 `engine/migrate.rs`
+> 用旧 secret 重新登记。机密客户端授权码（浏览器授权 + secret）在默认引擎仍不提供。
+> 端到端冒烟：`npm run graph-app-check`（`scripts/graph-app-engine-check.mjs`，debug 构建）。
 
 ## 0. 关键决策
 

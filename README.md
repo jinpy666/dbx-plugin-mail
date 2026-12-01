@@ -73,11 +73,15 @@
 新引擎（`flectar-mail-core`）用 **OAuth2 令牌登录 Outlook 的 IMAP/SMTP**，与密码
 账户共用同一套同步、会话、附件、草稿与发件箱实现。
 
-- **浏览器授权（唯一方式）**：授权码 + PKCE（公共客户端，无 secret）。core 在
+- **浏览器授权**：授权码 + PKCE（公共客户端，无 secret）。core 在
   `127.0.0.1` 回环端口接收回调，refresh token 存入系统凭据库/AES 加密文件，
   access token 只驻内存并到期刷新。授权成功后账户即建立，无需再建号。
-- **纯后台 `client_credentials` 不再提供**：目标项目没有该模式；需要无人值守
-  的场景请等待上游支持。
+- **纯后台 `client_credentials`**：无浏览器交互，用 Azure 应用的 Client ID /
+  Tenant ID / Client Secret 直接读写指定邮箱（需管理员同意的应用程序权限
+  `Mail.ReadWrite` / `Mail.Send`）。可在向导里添加，也可在 DBX 连接管理器里建
+  `kind=graph`、`auth_mode=app` 的连接——后者的 secret 只留内存，不落盘。纯后台账户
+  直接走 Graph REST API（`/users/{目标邮箱}`）收发；浏览器授权的账户不能在
+  DBX 连接管理器里直接连接，需在插件工作台里完成 Microsoft 登录。
 
 - **自备 Azure 应用**（向导里填 Client ID；也可用环境变量
   `FLECTAR_MAIL_MS_CLIENT_ID` 在构建/启动时注入）：
@@ -214,6 +218,7 @@ npm install
 npm run build          # vite → ui/（单文件 bundle，不可拆包）
 npm run backend        # cargo build --release → backend/target/release/backend[.exe]
 npm run engine-check   # 默认引擎冒烟（启动 / 能力表 / 设置 / OAuth URL 与取消 / 不支持项）
+npm run graph-app-check # 默认引擎 + mock Graph：纯后台收发 / 宿主连接 / 迁移 / secret 不落盘（需 debug 构建）
 npm run sidecar-check  # 旧实现 + mock Graph 冒烟（显式 MAIL_ENGINE=legacy，需 debug 构建）
 npm run pack           # scripts/package.mjs → release/<id>-<version>-<当前平台>.dbxp（本地只能打当前平台）
 ```
@@ -255,7 +260,8 @@ dbx-mail/
 
 ## 6. 已知限制
 
-- 向导只创建 IMAP/SMTP 与 Microsoft OAuth 账户；POP3/JMAP 能力由 core 提供但暂无 UI。Microsoft 365 / Outlook.com 走 OAuth 登录 Outlook IMAP/SMTP（见 §1.1），纯后台 `client_credentials` 不再提供。
+- 向导只创建 IMAP/SMTP 与 Microsoft OAuth 账户；POP3/JMAP 能力由 core 提供但暂无 UI。Microsoft 365 / Outlook.com 走 Graph：浏览器授权（见 §1.1）或纯后台 `client_credentials`（向导 / 宿主连接）；机密客户端授权码（浏览器授权 + secret）不提供。
+- 纯后台 Graph 账户（`client_credentials`）目前：文件夹只读（不能新建/重命名/删除）、草稿只存本地、没有服务端搜索 / 服务端规则 / 自动回复 / 日历与联系人；邮件逐封下载原文（Exchange 限每邮箱 4 并发，约每秒几封），所以默认只同步最近 **1 个月**，可在账户设置里调大。
 - 富文本编辑器使用 `document.execCommand`，是本机 Chromium 的行为，功能足够但已废弃；后续可换可编辑层。
 - 会话聚合依赖邮件头的 `References` / `In-Reply-To`，主题相同但无引用头的邮件不会合并。
 - 搜索为 SQLite `LIKE`（不是 FTS5）：几千封邮件的本地缓存下足够快，超过十万封需要换 FTS。

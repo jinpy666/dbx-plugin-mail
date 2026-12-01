@@ -61,6 +61,10 @@
   邮箱地址；`auth_type=oauth2_app` 且 `sync_enabled=true`，connect 时换令牌
   验证成功后即后台首拉。
 - Graph 账户无 host/port 语义这一点不变；IMAP/SMTP 生命周期行为零改动。
+- 默认引擎（flectar）下两种模式的落地：`app` 走 core `add_graph_app_account`
+  （联网探测、secret 只进 `Slot::GraphApp` 的内存覆盖层、重启后由宿主重发
+  `connection/connect` 恢复）；`browser` 不建空壳账户，直接 `-32004` 并指向插件
+  工作台授权。上文「建授权壳」描述的是 legacy 行为。
 
 ### 1.2 fields 与后端账户参数对齐（snake_case），SMTP 复用同一套凭据
 

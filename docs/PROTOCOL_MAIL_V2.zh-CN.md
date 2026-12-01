@@ -358,13 +358,17 @@ manifest `io.dbx.mail.connection` 的表单契约（字段 key 全部向后兼�
 - **旧库账户自动迁移**：引擎启动后后台读 `dbx-mail.db`，按邮箱导入 core
   （`import_account_configs`），IMAP 密码写 `Password` 槽、Graph 委托账户把
   `oauth2:<email>` 的 refresh token 写成 `OAuthBundle` v1，然后
-  `resume_account` 启动同步。宿主连接账户、纯后台账户、机密客户端账户跳过并
-  在报告里给原因；重复启动幂等，上次失败的会补写凭据。
-- **Graph 账户走 core 的浏览器授权**（公共客户端 + PKCE，固定 `common` 租户）。
-  授权应用 id 来自向导输入（持久化到 core 设置）或运行时环境
-  `FLECTAR_MAIL_MS_CLIENT_ID`。纯后台 `client_credentials` 不再提供——上游
-  没有该模式。旧库遗留的 Graph 账户不会被 core 接管，需重新授权一次；
-  `engine/status` 的 `legacyGraphAccounts`/`warning` 会提示数量。
+  `resume_account` 启动同步。纯后台（`oauth2_app`）账户读旧 client secret
+  （`graphsecret:<email>`）调 `add_graph_app_account` 重新登记（联网探测，失败
+  记 `failed` 并保留旧行）。宿主连接账户、机密客户端账户跳过并在报告里给原因；
+  重复启动幂等，上次失败的会补写凭据/重新登记。
+- **Graph 账户两种接入**：①浏览器授权（公共客户端 + PKCE，固定 `common` 租户；
+  授权应用 id 来自向导输入或运行时环境 `FLECTAR_MAIL_MS_CLIENT_ID`）；②纯后台
+  `client_credentials`（core `MailProtocol::Graph`：Provider Microsoft + Oauth2 +
+  Graph 传输，`username` 为目标邮箱 UPN，注册信息 JSON 存 `Slot::GraphApp`，经
+  `Core::add_graph_app_account` 探测后建号）。旧库遗留的浏览器授权 Graph 账户不会被
+  core 接管，需重新授权一次；`engine/status` 的 `legacyGraphAccounts`/`warning`
+  会提示数量。
 - `legacy` 下 `capabilities/get` 的 `domains` 只含 `mail: v1`，
   `features` 不含新增项。
 - 旧前端（v1）忽略 `event` 通知即可；`capabilities/get` 未实现时回退 `ping`。
@@ -383,7 +387,7 @@ manifest `io.dbx.mail.connection` 的表单契约（字段 key 全部向后兼�
 | 方法 | 说明 |
 | --- | --- |
 | `app/bootstrap` | core 账户/文件夹/设置/计数；未读用 `mailbox_badge_counts`，作用域兼容 `accountId`/`connectionId` |
-| `account/add` | IMAP/SMTP 密码账户直接建号；带 `oauthState` 时只回读 core 已建好的 Graph 账户；W6 起接受连接设置透传（§3.8） |
+| `account/add` | IMAP/SMTP 密码账户直接建号；带 `oauthState` 时只回读 core 已建好的 Graph 账户；`provider:"graph"` + `clientSecret` + `userId`（+ `tenantId`/`clientId`）为纯后台建号（`add_graph_app_account`，注册信息持久化保管）；graph 缺 secret、或只有 secret 不是 graph 仍 `-32004`；W6 起接受连接设置透传（§3.8） |
 | `account/oauthBegin\|Status\|Cancel` | core `start_oauth` / `reauth_account`：插件转发授权 URL、轮询后台结果、取消并唤醒回调 |
 | `sync/status` | core 事件（`sync/progress`/`sync/status`/`account/state`）维护的进度快照；`log` 为空 |
 | `engine/migration` | 旧库账户/授权迁移报告（`imported`/`repaired`/`skipped`/`failed` + 原因）；`engine/status.migration` 同一份 |
@@ -510,8 +514,15 @@ W4-E 新增工具（均默认引擎专属，legacy 返回 `-32004`）：
   「发信未测试（未配置 SMTP）」；SMTP 独立凭据（`smtp_username` config /
   `smtp_password` secret）非空时用独立凭据探测发信。POP3/JMAP 没有
   IMAP 探测通道，返回引导文案（凭据校验在 `connection/connect` 建号时完成）。
-- `connection/connect` 的 Graph 分支在 flectar 模式返回 `-32004`：宿主连接生命周期
-  里没有浏览器交互；Graph 账户在插件向导里用 `account/oauthBegin` 完成授权。
+- `connection/connect` 的 Graph 分支：`auth_mode=app`（纯后台）走 core
+  `add_graph_app_account`（幂等：同邮箱 Graph 账户原地重新登记，保留缓存与已读状态；
+  联网探测，secret 错误直接失败且不建账户），client secret 只放内存覆盖层
+  （`Slot::GraphApp` 注册 JSON；core 调用被包在「只进内存」写入作用域里，宿主的
+  注册信息从不落盘，崩溃/被杀也无副本；复用向导/迁移账户时它们自己持久化的注册
+  原样保留，断开后账户回落到自己的注册，所以断开对这类账户**不等于撤销访问**，
+  `connection/disconnect` 的响应会带说明）；
+  `auth_mode=browser` 返回 `-32004`——宿主连接生命周期里没有浏览器交互，授权在
+  插件工作台里用 `account/oauthBegin` 完成。
 
 已知降级（core 模型不提供或本期未映射）：
 
@@ -540,9 +551,9 @@ W4-E 新增工具（均默认引擎专属，legacy 返回 `-32004`）：
 | 宿主连接 SMTP 独立凭据（W10） | `smtp_username`（binding:config）/`smtp_password`（binding:secret）同「内存覆盖层」语义（core `Slot::SmtpPassword` / legacy 会话表）；空值=沿用共享凭据，且表单无法区分「未填」与「清除」——空值一律不动已存值，清除走插件内服务器设置 | 独立发信凭据不落盘；断开后回落共享凭据 |
 | 宿主连接端点重应用（W10） | 复用分支检测端点/加密/用户名/jmap_url/SMTP/协议漂移，有漂移走 `add_account_password` 同邮箱编辑；宿主来源账户（`host-links` 命中）编辑后删除重落的持久化密码副本维持「凭据只在内存」，向导复用账户保留持久化副本（编辑已把它更新为宿主当前值，断开仍可用） | 宿主在表单改服务器/端口后重连即生效，不再需要删号重建 |
 | 宿主连接断开 | 置 `CheckInterval::Manual` + `push=false`，丢弃内存凭据，账户/缓存保留 | 重连即恢复自动检查 |
-| 旧库迁移失败 | 留在 `engine/migration.failed`，不阻断启动；修复旧库后重启会重试 | 纯后台/机密客户端 Graph 账户需重新授权 |
-| 宿主 Graph 连接 | `connection/connect` 返回 `-32004`（生命周期无浏览器交互） | Graph 账户在插件向导里完成授权 |
-| 纯后台 Graph（client_credentials） | 不再提供（上游无此模式） | 需要委托账号登录；企业自动化场景需等上游支持 |
+| 旧库迁移失败 | 留在 `engine/migration.failed`，不阻断启动；修复旧库后重启会重试（纯后台账户的联网探测失败也走这里） | 机密客户端 Graph 账户需重新授权 |
+| 宿主 Graph 连接（浏览器授权模式） | `connection/connect` 返回 `-32004`（生命周期无浏览器交互） | 在插件工作台里完成授权；或改用 `auth_mode=app` 纯后台 |
+| 纯后台 Graph（client_credentials） | 已支持（向导 / 宿主连接 / 旧库迁移）；宿主连接的 secret 只在内存，重启后需宿主重发 `connection/connect` | 重新指向别的目标邮箱需删号重建（已缓存邮件 id 属于旧邮箱） |
 | 旧库 Graph 账户 | 不自动迁移；`engine/status.legacyGraphAccounts` 告警 | 重新授权一次即可由新引擎接管 |
 
 验证基线：`cargo test` **133 项全绿**；`npm run engine-check`（默认引擎，26 项）全部通过；

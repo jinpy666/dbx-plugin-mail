@@ -17,6 +17,7 @@
     "backend": "cargo build --release --manifest-path backend/Cargo.toml",
     "sidecar-check": "node scripts/sidecar-check.mjs",
     "engine-check": "node scripts/engine-check.mjs",
+    "graph-app-check": "node scripts/graph-app-engine-check.mjs",
     "sanitize-check": "node scripts/sanitize-check.mjs",
     "pack": "node scripts/package.mjs",
     "pack:cli": "dbx-plugin package . --output-dir release"

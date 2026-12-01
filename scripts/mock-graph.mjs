@@ -38,6 +38,8 @@ const nextId = () => `mock-${++serial}`
 
 /** 文件夹与邮件夹具（reset 时重建） */
 let state
+// 当前请求的用户路径前缀（/v1.0/me 或 /v1.0/users/{id}）：delta 的 nextLink/deltaLink 要回到同一前缀，像真实 Graph 一样
+let userPrefix = '/v1.0/me'
 function resetState() {
   serial = 0
   const m1 = { id: nextId(), conversation: 'conv-weekly', received: '2024-01-01T10:00:00Z', seen: false, flagged: false, hasAttachments: false,
@@ -61,6 +63,8 @@ function resetState() {
     // delta 队列：注入的变化等下一次带 deltaLink 的请求消费
     deltaQueue: [],
     deltaConsumed: 0,
+    // 每个 delta 请求的记录：{ folderId, token, filter }（/__test/deltaRequests 读）
+    deltaRequests: [],
     // OAuth 状态
     challenges: new Map(), // code → {challenge, state}
     usedCodes: new Set(),
@@ -69,9 +73,24 @@ function resetState() {
     usedRefresh: new Set(),
     currentAccess: null,
     accessSeq: 0,
+    // client_credentials 发出的应用令牌都保持有效（并发刷新/多 actor 不会互相踢掉）
+    appTokens: new Set(),
+    // 收到的 Graph 请求（`METHOD 原始路径`），/__test/requests 读取
+    requests: [],
     appSecret: 'app-secret-check', // client_credentials 校验用
     // 收到的发送内容（校验线程头）
     sentMimes: [],
+    // 测试开关（/__test/config 改，reset 恢复默认；默认行为与不加这些开关时完全一致）：
+    // moveGivesNewId：move 之后邮件换新 id（真实 Graph 的行为）；
+    // sendDropsAnswer：sendMail 收下邮件、但不回应就断开连接（客户端读不到 202）；
+    // sentCopyDelayMs：sendMail 的「已发送」副本延迟这么久才出现（Exchange 归档有延迟）。
+    //
+    // 边缘同步用（graph-app-edge-sync-check.mjs，默认全部关闭、行为不变）：
+    // valueFaults：{ <邮件 id>: { status, times } }，GET $value 先回这个状态码 times 次（-1 = 一直）；
+    // deltaGone：{ folderId, times }，带 $deltatoken 的 delta 请求回 410（syncStateNotFound）times 次；
+    // writeFaultStatus：非 0 时 PATCH / move / delete / permanentDelete 一律回这个状态码；
+    // emptyFresh：文件夹 id，其全量读取（无 delta 令牌）回空页。
+    config: { moveGivesNewId: false, sendDropsAnswer: false, sentCopyDelayMs: 0, valueFaults: {}, deltaGone: { folderId: '', times: 0 }, writeFaultStatus: 0, emptyFresh: '' },
     // sidecar 回调地址（authorize 时注册）
     lastAuthorizeQuery: null,
   }
@@ -153,8 +172,54 @@ export function startMockGraph() {
         if (path === '/__test/sent') {
           return json(response, 200, { items: state.sentMimes })
         }
+        if (path === '/__test/requests') {
+          return json(response, 200, { items: state.requests })
+        }
+        if (path === '/__test/state') {
+          // 服务端当前邮箱快照（校验旗标 / 移动 / 删除是否真的推到了服务器）
+          const subjectOf = (message) => decodeEncodedWord((message.mime.match(/^Subject:\s*(.*)$/m) || [, ''])[1].trim())
+          return json(response, 200, {
+            folders: state.folders.map((item) => ({
+              id: item.id,
+              wellKnown: item.wellKnown,
+              messages: item.messages.map((message) => ({ id: message.id, subject: subjectOf(message), seen: message.seen, flagged: message.flagged })),
+            })),
+          })
+        }
+        if (path === '/__test/deltaRequests') {
+          return json(response, 200, { items: state.deltaRequests })
+        }
         if (path === '/__test/deltaConsumed') {
           return json(response, 200, { count: state.deltaConsumed })
+        }
+        if (path === '/__test/config') {
+          // 合并测试开关（见 resetState 里 config 的说明）；GET 读回当前值
+          if (request.method === 'POST') Object.assign(state.config, JSON.parse(body.toString() || '{}'))
+          return json(response, 200, state.config)
+        }
+        if (path === '/__test/dropFolder') {
+          // 模拟另一个客户端删掉了某个文件夹（其中的邮件一并消失；不产生 delta，本机文件夹表不变）
+          const spec = JSON.parse(body.toString() || '{}')
+          state.folders = state.folders.filter((item) => item.id !== spec.id)
+          return json(response, 200, { ok: true })
+        }
+        if (path === '/__test/relocate') {
+          // 模拟「另一个客户端」把邮件挪到别的文件夹：邮件换新 id，源文件夹出 removed、目标文件夹出 upsert
+          const spec = JSON.parse(body.toString() || '{}')
+          for (const item of state.folders) {
+            const index = item.messages.findIndex((entry) => entry.id === spec.id)
+            if (index < 0) continue
+            const [message] = item.messages.splice(index, 1)
+            item.total = item.messages.length
+            state.deltaQueue.push({ kind: 'remove', folderId: item.id, id: spec.id })
+            message.id = nextId()
+            const target = folder(spec.toFolderId)
+            target.messages.unshift(message)
+            target.total = target.messages.length
+            state.deltaQueue.push({ kind: 'upsert', folderId: target.id, message })
+            return json(response, 200, { id: message.id })
+          }
+          return json(response, 404, { error: 'unknown message' })
         }
         if (path === '/__test/inject') {
           // 注入增量：新邮件 / 删除 / 旗标变化（均按 folderId 归属到具体文件夹）
@@ -162,20 +227,26 @@ export function startMockGraph() {
           if (spec.newMessage) {
             const message = {
               id: nextId(),
-              received: '2024-01-01T11:00:00Z',
-              seen: false,
+              // received：ISO 时间（边缘检查需要落在邮件历史窗口里）；seen：已读
+              received: spec.newMessage.received || '2024-01-01T11:00:00Z',
+              seen: Boolean(spec.newMessage.seen),
               flagged: false,
               hasAttachments: false,
               mime: mime({
                 subject: spec.newMessage.subject || '第四封：增量新邮件',
                 from: '增量 <delta@example.com>',
                 to: 'user@example.com',
-                messageId: `<${nextId()}@example.com>`,
+                messageId: spec.newMessage.messageId ? `<${spec.newMessage.messageId}>` : `<${nextId()}@example.com>`,
                 date: 'Mon, 1 Jan 2024 11:00:00 +0000',
               }),
             }
             folder(spec.folderId).messages.unshift(message)
-            state.deltaQueue.push({ kind: 'upsert', folderId: spec.folderId, message })
+            // silent：只出现在文件夹里（全量读取看得到），不进增量队列
+            if (!spec.newMessage.silent) state.deltaQueue.push({ kind: 'upsert', folderId: spec.folderId, message })
+          }
+          if (spec.silentRemoveId) {
+            // 服务端删除了邮件，但没有任何增量记录（delta 状态过期后的「空窗」）
+            for (const item of state.folders) item.messages = item.messages.filter((message) => message.id !== spec.silentRemoveId)
           }
           if (spec.removeId) {
             let owner = null
@@ -255,6 +326,7 @@ export function startMockGraph() {
               return json(response, 401, { error: 'invalid_client', error_description: 'client_secret 校验失败' })
             }
             state.currentAccess = `at-${++state.accessSeq}`
+            state.appTokens.add(state.currentAccess)
             return json(response, 200, {
               token_type: 'Bearer',
               scope: 'https://graph.microsoft.com/.default',
@@ -268,8 +340,10 @@ export function startMockGraph() {
         /* ---------- Graph：鉴权 ---------- */
         if (path.startsWith('/v1.0/')) {
           // 纯后台接入走 /v1.0/users/{id}/...，与 /me 同构，归一化后共用路由
+          if (state.requests.length < 5000) state.requests.push(`${request.method} ${decodeURIComponent(path)}`)
+          userPrefix = (path.match(/^\/v1\.0\/users\/[^/]+/) || ['/v1.0/me'])[0]
           path = path.replace(/^\/v1\.0\/users\/[^/]+/, '/v1.0/me')
-          if (bearer !== state.currentAccess) {
+          if (bearer !== state.currentAccess && !state.appTokens.has(bearer)) {
             return json(response, 401, { error: { code: 'InvalidAuthenticationToken', message: `token 过期（收到 ${bearer || '空'}，期望 ${state.currentAccess}）` } })
           }
           if (path === '/v1.0/me') {
@@ -281,7 +355,8 @@ export function startMockGraph() {
           {
             const folderMatch = path.match(/^\/v1\.0\/me\/mailFolders\/([^/]+)(\/.*)?$/)
             if (folderMatch) {
-              const item = folder(folderMatch[1])
+              // 路径段可以是文件夹 id，也可以是 Graph 的知名名称（inbox / sentitems ...）
+              const item = folder(folderMatch[1]) || state.folders.find((entry) => entry.wellKnown && entry.wellKnown === folderMatch[1])
               if (!item) return json(response, 404, { error: { code: 'ErrorItemNotFound', message: '文件夹不存在' } })
               const rest = folderMatch[2] || ''
               if (rest === '' ) {
@@ -293,12 +368,37 @@ export function startMockGraph() {
               }
               if (rest === '/messages' && request.method === 'GET') {
                 const top = Number(url.searchParams.get('$top') || 100)
-                return json(response, 200, { value: item.messages.slice(0, top).map(messageJson) })
+                // `$filter=internetMessageId eq '<…>'`（客户端按 Message-ID 在「已发送」里找邮件）
+                const wanted = (url.searchParams.get('$filter') || '').match(/^internetMessageId eq '(.*)'$/)
+                const messageIdOf = (message) => (message.mime.match(/^Message-ID:\s*(.+?)\s*$/im) || [])[1] || ''
+                const matching = wanted ? item.messages.filter((message) => messageIdOf(message) === wanted[1].replace(/''/g, "'")) : item.messages
+                return json(response, 200, { value: matching.slice(0, top).map(messageJson) })
               }
               if (rest === '/messages/delta' && request.method === 'GET') {
                 return handleDelta(item, url, base, response)
               }
             }
+          }
+          if (path === '/v1.0/me/sendMail' && request.method === 'POST') {
+            // 一步发送：text/plain 的 base64 MIME（模拟 SaveToSentItems：副本进「已发送」）
+            const raw = Buffer.from(body.toString().trim(), 'base64').toString('utf8')
+            if (!raw.includes('\r\n\r\n') && !raw.includes('\n\n')) {
+              return json(response, 400, { error: { code: 'ErrorMimeContentInvalid', message: 'MIME 无法解析' } })
+            }
+            const sentFolder = folder('f-sent')
+            const message = { id: nextId(), conversation: `conv-${serial}`, received: '2024-01-01T12:00:00Z', seen: true, flagged: false, hasAttachments: false, mime: raw }
+            const fileCopy = () => {
+              sentFolder.messages.unshift(message)
+              sentFolder.total = sentFolder.messages.length
+              state.deltaQueue.push({ kind: 'upsert', folderId: 'f-sent', message })
+            }
+            // 默认：立刻归档副本。sentCopyDelayMs>0：Exchange 过一会儿才把副本放进「已发送」
+            if (state.config.sentCopyDelayMs > 0) setTimeout(fileCopy, state.config.sentCopyDelayMs)
+            else fileCopy()
+            state.sentMimes.push(raw)
+            // sendDropsAnswer：邮件已收下，但连接在回 202 之前断掉（客户端无从得知结果）
+            if (state.config.sendDropsAnswer) return request.socket.destroy()
+            return json(response, 202, {})
           }
           {
             // /v1.0/me/messages/{id}/... 或 /v1.0/me/messages（建草稿）
@@ -346,17 +446,27 @@ function folderJson(item) {
 
 function handleDelta(item, url, base, response) {
   const deltaToken = url.searchParams.get('$deltatoken')
+  state.deltaRequests.push({ folderId: item.id, token: Boolean(deltaToken), filter: url.searchParams.get('$filter') || '' })
+  // emptyFresh：该文件夹的全量读取（无 delta 令牌）回空页——「读漏了」的可疑响应
+  if (!deltaToken && !url.searchParams.get('$skiptoken') && state.config.emptyFresh && state.config.emptyFresh === item.id) {
+    return json(response, 200, { value: [], '@odata.deltaLink': `${base}${userPrefix}/mailFolders/${item.id}/messages/delta?$deltatoken=dl-1` })
+  }
+  const gone = state.config.deltaGone
+  if (deltaToken && gone && gone.times !== 0 && (!gone.folderId || gone.folderId === item.id)) {
+    if (gone.times > 0) gone.times -= 1
+    return json(response, 410, { error: { code: 'syncStateNotFound', message: 'The sync state generation is not found.' } })
+  }
   const skipToken = url.searchParams.get('$skiptoken')
   if (!deltaToken && !skipToken) {
     // 基线第一页：全部消息 + nextLink 指向第二页（验证翻页）
     return json(response, 200, {
       value: item.messages.map(messageJson),
-      '@odata.nextLink': `${base}/v1.0/me/mailFolders/${item.id}/messages/delta?$skiptoken=page2`,
+      '@odata.nextLink': `${base}${userPrefix}/mailFolders/${item.id}/messages/delta?$skiptoken=page2`,
     })
   }
   if (skipToken === 'page2') {
     // 基线第二页：空 + deltaLink
-    return json(response, 200, { value: [], '@odata.deltaLink': `${base}/v1.0/me/mailFolders/${item.id}/messages/delta?$deltatoken=dl-1` })
+    return json(response, 200, { value: [], '@odata.deltaLink': `${base}${userPrefix}/mailFolders/${item.id}/messages/delta?$deltatoken=dl-1` })
   }
   // 增量页：消费该文件夹的变更（按 folderId 过滤）
   const changes = state.deltaQueue
@@ -383,13 +493,16 @@ function handleDelta(item, url, base, response) {
   state.deltaConsumed += mapped.length
   return json(response, 200, {
     value: mapped,
-    '@odata.deltaLink': `${base}/v1.0/me/mailFolders/${item.id}/messages/delta?$deltatoken=dl-2`,
+    '@odata.deltaLink': `${base}${userPrefix}/mailFolders/${item.id}/messages/delta?$deltatoken=dl-2`,
   })
 }
 
 function handleMessage(messageMatch, request, body, url, response, base) {
   const id = messageMatch[1]
   const action = messageMatch[2] || ''
+  if (id && state.config.writeFaultStatus && (request.method === 'PATCH' || request.method === 'DELETE' || action === '/move' || action === '/permanentDelete')) {
+    return json(response, state.config.writeFaultStatus, { error: { code: 'MockFault', message: 'mock fault on a write' } })
+  }
 
   if (!id) {
     // POST /v1.0/me/messages：JSON 建草稿 或 MIME 建草稿（text/plain body）
@@ -420,6 +533,11 @@ function handleMessage(messageMatch, request, body, url, response, base) {
     return json(response, 404, { error: { code: 'ErrorItemNotFound', message: '草稿不存在' } })
   }
   if (action === '/$value' && request.method === 'GET') {
+    const fault = state.config.valueFaults?.[id]
+    if (fault && fault.times !== 0) {
+      if (fault.times > 0) fault.times -= 1
+      return json(response, fault.status, { error: { code: fault.code || 'MockFault', message: 'mock fault on $value' } })
+    }
     for (const item of state.folders) {
       const message = item.messages.find((entry) => entry.id === id)
       if (message) {
@@ -456,6 +574,14 @@ function handleMessage(messageMatch, request, body, url, response, base) {
         const [message] = item.messages.splice(index, 1)
         item.total = item.messages.length
         const target = folder(spec.destinationId)
+        // 目标文件夹不存在（被另一个客户端删了）：真实 Graph 回 404，而不是让邮件消失
+        if (!target) {
+          item.messages.splice(index, 0, message)
+          item.total = item.messages.length
+          return json(response, 404, { error: { code: 'ErrorItemNotFound', message: '目标文件夹不存在' } })
+        }
+        // moveGivesNewId：真实 Graph 的移动会让邮件换新 id（默认保持旧 id）
+        if (state.config.moveGivesNewId) message.id = nextId()
         target.messages.unshift(message)
         target.total = target.messages.length
         state.deltaQueue.push({ kind: 'remove', id, folderId: item.id })
@@ -473,6 +599,19 @@ function handleMessage(messageMatch, request, body, url, response, base) {
         if (typeof spec.isRead === 'boolean') message.seen = spec.isRead
         if (spec.flag) message.flagged = spec.flag.flagStatus === 'flagged'
         return json(response, 200, messageJson(message))
+      }
+    }
+    return json(response, 404, { error: { code: 'ErrorItemNotFound', message: '邮件不存在' } })
+  }
+  if (action === '/permanentDelete' && request.method === 'POST') {
+    // 彻底删除：从所在文件夹移除，并让下一轮 delta 带出 removed
+    for (const item of state.folders) {
+      const index = item.messages.findIndex((entry) => entry.id === id)
+      if (index >= 0) {
+        item.messages.splice(index, 1)
+        item.total = item.messages.length
+        state.deltaQueue.push({ kind: 'remove', id, folderId: item.id })
+        return json(response, 204, {})
       }
     }
     return json(response, 404, { error: { code: 'ErrorItemNotFound', message: '邮件不存在' } })
