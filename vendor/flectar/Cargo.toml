@@ -1,5 +1,5 @@
 # 由 scripts/vendor-flectar.sh 生成，请勿手改。
-# 上游：https://github.com/flectar/mail @ f825d45cd422284e9ed9dad3e20662157f57f107
+# 上游：https://github.com/flectar/mail @ 9d738e3910f7531994179f05dc54e84c53260548
 
 [workspace]
 members = ["crates/flectar-mail-core", "crates/jmap-client"]

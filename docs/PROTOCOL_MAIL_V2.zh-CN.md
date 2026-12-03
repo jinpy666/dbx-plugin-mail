@@ -1,7 +1,7 @@
 # 邮件协议 v2（引擎对齐版）
 
 状态：**P0 冻结草案**（2026-11-28）
-上游基线：`flectar/mail` @ `f825d45cd422284e9ed9dad3e20662157f57f107`，
+上游基线：`flectar/mail` @ `9d738e3910f7531994179f05dc54e84c53260548`，
 `flectar-mail-core 0.2.29` + 本地补丁 crate `crates/jmap-client 0.4.2`。
 适用插件：`io.dbx.mail`（dbx-mail）。
 
@@ -34,7 +34,7 @@
   "engine": {
     "name": "flectar-mail-core",
     "version": "0.2.29",
-    "commit": "f825d45cd422284e9ed9dad3e20662157f57f107",
+    "commit": "9d738e3910f7531994179f05dc54e84c53260548",
     "backend": "flectar|legacy"
   },
   "domains": {
@@ -199,7 +199,7 @@
 | `rule` 自动回复 | `rules/autoReply`（读/写） | 设置项 + `AutoReplyChanged` 事件 |
 | `identity/*` | `identity/list`、`identity/save`、`identity/setDefault`、`identity/remove`、`identity/autoCopies` | `list_sender_identities`、`save_sender_identity`、`set_default_sender_identity`、`remove_sender_identity`、`set_automatic_copies` |
 | `signature/*` | `signature/list`、`signature/save`、`signature/delete` | `settings.signature_list`（经 `get/set_settings`） |
-| `label/*` | `label/list`、`label/save`、`label/delete` | `list_labels`、`save_label`、`delete_label` |
+| `label/*` | `label/list`、`label/save`、`label/delete` | `list_labels`、`save_label`、`delete_label`；`label/save` 可选 `listVisibility`（`show` / `showIfUnread` / `hide`，Gmail 标签列表可见性，上游 #253，写 `set_label_list_visibility`） |
 | `snippet/*` | `snippet/list`、`snippet/save`、`snippet/use` | `list_snippets`、`save_snippet`、`use_snippet` |
 | `backup/*` | `backup/snapshot`、`backup/exportAccount`、`backup/importAccounts` | `create_database_snapshot`、`export_account_mail`、`import_account_configs` |
 | `cache/*` | `cache/usage`、`cache/release` | `db.cache_usage`、`release_cache_memory` |
@@ -280,12 +280,18 @@ core 会 `SELECT INBOX`）服务器掐断连接时返回可读中文：「服务
 - 顶层可选参数 `proxyPassword`（**不在** `settings` 里）：缺省 = 保留已存
   密码，空串 = 清除，非空 = 设为新密码。代理不在 core 全局 Settings 里，
   走独立的 `set_network_settings` API，先于全局设置生效。
+- `messageView`（`original` / `reader` / `plainText`，上游 #544）：打开邮件时的
+  默认显示方式；`plainTextFixedWidth`（bool）：纯文本是否等宽显示；`corners`
+  （`square` / `small` / `default` / `large` / `larger`）：界面圆角。三者读写
+  core 全局 Settings，缺省取上游默认值。
 
 `account/settings` v1 视图新增 `plainTextReplies`（bool，缺省 true——纯文本
 邮件的回复保持纯文本）；`account/settingsSet` 接受该键，与 `messageFormat`
 共用 core 的一个存储字段，合成一次 `set_account_message_format` 写入（两个
-键无论先后都不互相覆盖）。本地邮件账户在 core 配置列表之外，读写仍按
-账户不存在处理。
+键无论先后都不互相覆盖）。另新增 `replyBelowQuote`（bool，缺省 false）：
+回复写在被引用原邮件之后（上游 #544），`account/settingsSet` 走
+`set_account_reply_below_quote` 单独写入。本地邮件账户在 core 配置列表之外，
+读写仍按账户不存在处理。
 
 **W8 补充**：
 
@@ -445,8 +451,8 @@ manifest `io.dbx.mail.connection` 的表单契约（字段 key 全部向后兼�
 | `account/exportMail\|importPreview\|import` | core `export_account_mail`（仅 POP3/本地）、`mail_import::scan_folder`+`import_mail`（Thunderbird/Apple/Outlook/mbox/备份，两阶段）、`import_account_configs` |
 | `calendar/*`（19 方法） | connections 三源（CalDAV 同步；Google/Microsoft/Teams 复用 oauth begin/poll 形状）、list/save/default、events（core 已展开重复实例）、eventSave/Delete、rsvp/invitationAdd/invitation、sync、settings（邀请策略）；重复规则/事件提醒/日历改名删除为显式降级 |
 | `contact/*`（17 方法） | CardDAV 同步（google 两段式 pending+connectStatus）、list/save/delete、suggest/autocomplete、photo、vCard importPreview/import/export、resolve（revision 乐观锁）、addressbooks、clearSuggestions |
-| `ai/*`（17 方法） | core `ai_*` 全量：status/settings/key/models、summarize/quickReplies/draft/rewrite/answer/signature/learnVoice/command/ask/planAutomation、usage；隐私开关为插件侧布尔（`ai-privacy.json`，默认关），未配置/未授权分别以 `AI_NOT_CONFIGURED`/`AI_PRIVACY_DISABLED` 前缀 -32000 |
-| `translation/*`（6 方法） | 独立翻译域：settings/key（deepl/libretranslate/model，密钥只写不读）/targets/offer（本地检测零外发）/translate（core 净化管线 HTML） |
+| `ai/*` | AI 生成由 **DBX 内置 AI** 完成（前端 `host.ai.listModels` / `host.ai.generateText`，清单权限 `host.ai`）；sidecar 不再保存地址/密钥、不再外发。保留 `ai/status {available,privacy}`、`ai/privacySet {allow}`；生成拆两步：`ai/prepare {kind,...}` → `{prompt,state}`（kind = summarize/quickReplies/draft/rewrite/answer/signature/learnVoice/command/ask/planAutomation），`ai/complete {kind,raw,state}` → 旧 `ai/*` 同形结果。隐私开关为插件侧布尔（`ai-privacy.json`，默认关），关闭时以 `AI_PRIVACY_DISABLED` 前缀 -32000；无模型由前端以 `AI_NOT_CONFIGURED` 提示。`ask` 为单轮 RAG（保留种子检索与引用，不再多轮工具检索）；`usage` 移除（宿主不返回 token）；翻译的 `model` 服务随直连 AI 移除，保留 DeepL / LibreTranslate |
+| `translation/*`（6 方法） | 独立翻译域：settings/key（deepl/libretranslate，密钥只写不读；`model` 服务已随直连 AI 移除，设置时返回 -32602）/targets/offer（本地检测零外发）/translate（core 净化管线 HTML） |
 | `files/*`（8 方法） | JMAP/WebDAV 存储域（core FilesService）：capabilities/list/search（附件 FTS）/download/upload/offlineSet；-32006 过大、-32007 无链接服务；legacy -32004 |
 | `link/*`（3 方法） | core `links`：list/add（Nextcloud 应用密码直连）/remove/share（≤5GB） |
 | `agent/*`（7 方法） | core `update_agent_access`/`agent_activity`/`undo_agent_activity`：三开关（readable/writable/draftsOnly，哨兵区分未配置）、工具目录 20 条、活动日志（含 refused）与撤销/清空；W4-E 追加 `agent/config`/`agent/configSet`（见下节） |

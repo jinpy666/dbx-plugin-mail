@@ -29,7 +29,7 @@ import { useComposer } from '../stores/composer'
 import type { Composer } from '../stores/composer'
 import { useMail } from '../stores/mail'
 import { useUI } from '../stores/ui'
-import { cancelOutbox } from '../lib/rpc'
+import { accountSettings, cancelOutbox } from '../lib/rpc'
 import { identityList, signatureList, snippetList, snippetUse } from '../lib/rpc/identity'
 import { ComposerAi } from './ai/ComposerAi'
 import { useContactSuggest, insertSuggestion } from './composer/useContactSuggest'
@@ -67,6 +67,58 @@ export function beforeSendChecksEnabled(): boolean {
 /** 正文/主题提到附件的关键词（中英，覆盖 attach/attached/enclosed/附件/随附） */
 const ATTACHMENT_HINT_RE = /\battach|\benclos|附件|随附/i
 
+/**
+ * 引用块之后、签名之前的落笔空段落（回复置于引文下方时用）。
+ * 引用块后面若还是签名块，先在二者之间补一个空段落，避免光标落进签名里。
+ */
+function replySlotAfterQuote(element: HTMLElement): HTMLElement | null {
+  const quote = element.querySelector('blockquote')
+  if (!quote) return null
+  const next = quote.nextElementSibling
+  if (
+    next instanceof HTMLElement &&
+    next.tagName === 'P' &&
+    !next.hasAttribute('data-signature')
+  ) {
+    return next
+  }
+  const slot = document.createElement('p')
+  slot.appendChild(document.createElement('br'))
+  element.insertBefore(slot, next)
+  return slot
+}
+
+/**
+ * 打开回复后首次点击正文时的光标落点：
+ * - below=true：引用块之后（回复写在引文下方）；
+ * - below=false：正文最前（回复写在引文上方）。
+ */
+function placeReplyCaret(element: HTMLElement, below: boolean): void {
+  const range = document.createRange()
+  if (below) {
+    const slot = replySlotAfterQuote(element)
+    if (!slot) return
+    range.setStart(slot, 0)
+  } else {
+    const first = element.firstElementChild
+    if (
+      first instanceof HTMLElement &&
+      first.tagName === 'P' &&
+      !first.hasAttribute('data-signature') &&
+      !first.textContent?.trim()
+    ) {
+      range.setStart(first, 0)
+    } else {
+      // 正文最前没有可落笔的空段落时，退到容器起点
+      range.setStart(element, 0)
+    }
+  }
+  range.collapse(true)
+  const selection = window.getSelection()
+  selection?.removeAllRanges()
+  selection?.addRange(range)
+}
+
 function ComposerWindow({ composer, stacked }: { composer: Composer; stacked: boolean }) {
   const locale = useUI((state) => state.locale)
   // C02 等价：撰写器拼写检查走浏览器/系统词典（ui store 外观偏好）。
@@ -83,6 +135,8 @@ function ComposerWindow({ composer, stacked }: { composer: Composer; stacked: bo
   const bodyRef = useRef<HTMLDivElement | null>(null)
   const fileRef = useRef<HTMLInputElement | null>(null)
   const caretPlaced = useRef(false)
+  // 账户级「回复置于引文之后」：null = 尚未取到（按 false 顶部回复处理）
+  const [replyBelowQuote, setReplyBelowQuote] = useState<boolean | null>(null)
   const [menuOpen, setMenuOpen] = useState(false)
   const [askDiscard, setAskDiscard] = useState(false)
   const [dragOver, setDragOver] = useState(false)
@@ -176,9 +230,37 @@ function ComposerWindow({ composer, stacked }: { composer: Composer; stacked: bo
     }
   }, [composer.accountId])
 
+  // 打开回复时异步读一次账户级「回复置于引文之后」；不阻塞撰写器打开，
+  // 也避免每次输入都发请求。读不到时按 false（顶部回复）处理。
+  useEffect(() => {
+    if (composer.mode !== 'reply' && composer.mode !== 'replyAll') {
+      setReplyBelowQuote(null)
+      return
+    }
+    let alive = true
+    setReplyBelowQuote(null)
+    accountSettings(composer.accountId)
+      .then(({ settings }) => {
+        if (alive) setReplyBelowQuote(Boolean(settings.replyBelowQuote))
+      })
+      .catch(() => {
+        if (alive) setReplyBelowQuote(false)
+      })
+    return () => {
+      alive = false
+    }
+  }, [composer.key, composer.accountId, composer.mode])
+
   // 回复/转发：把账户的「回复默认签名」插到引用块之前（core 同款插入点）。
   useEffect(() => {
     if (composer.mode === 'new' || replySignatureDone.current) return
+    // 回复模式要等设置取回，才知道签名该放引用块前还是后。
+    if (
+      (composer.mode === 'reply' || composer.mode === 'replyAll') &&
+      replyBelowQuote === null
+    ) {
+      return
+    }
     if (!signatureItems.length && !sigListFailed.current) return
     replySignatureDone.current = true
     const element = bodyRef.current
@@ -193,13 +275,30 @@ function ComposerWindow({ composer, stacked }: { composer: Composer; stacked: bo
     if (!node) return
     const quote = element.querySelector('blockquote')
     if (quote) {
-      quote.parentNode?.insertBefore(node, quote)
+      if (replyBelowQuote === true) {
+        // 引用下方回复：签名留在引用之后（正文末尾），并保证引用后有空段落落笔。
+        // 撰写器初始的空段落留在引用上方会多出一条空行；无内容时移除。
+        const first = element.firstElementChild
+        if (
+          first instanceof HTMLElement &&
+          first.tagName === 'P' &&
+          first !== quote &&
+          !first.textContent?.trim() &&
+          !first.querySelector('img, table')
+        ) {
+          first.remove()
+        }
+        replySlotAfterQuote(element)
+        element.appendChild(node)
+      } else {
+        quote.parentNode?.insertBefore(node, quote)
+      }
     } else {
       element.appendChild(node)
     }
     patch(composer.key, { html: element.innerHTML })
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [signatureItems, signatureDefaults, composer.mode, composer.key])
+  }, [signatureItems, signatureDefaults, composer.mode, composer.key, replyBelowQuote])
 
   useEffect(() => {
     const element = bodyRef.current
@@ -874,13 +973,19 @@ function ComposerWindow({ composer, stacked }: { composer: Composer; stacked: bo
           data-placeholder={t(locale, 'composer.body')}
           onInput={syncBody}
           onMouseUp={() => {
-            // 第一次点击正文时把光标放到签名之前，别让用户写在签名下面。
+            // 第一次点击正文时决定落笔处：回复按账户设置放在引文上方或下方；
+            // 其他模式仍放到签名之前，别让用户写在签名下面。
             // 必须在 mouseup 里做：点击的默认行为会在 focus 之后重新定位光标。
             if (caretPlaced.current) return
             caretPlaced.current = true
             const element = bodyRef.current
-            const signature = element?.querySelector('[data-signature]')
-            if (!element || !signature) return
+            if (!element) return
+            if (composer.mode === 'reply' || composer.mode === 'replyAll') {
+              placeReplyCaret(element, replyBelowQuote === true)
+              return
+            }
+            const signature = element.querySelector('[data-signature]')
+            if (!signature) return
             const range = document.createRange()
             const anchor = signature.previousElementSibling
             if (anchor) {

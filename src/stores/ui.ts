@@ -10,12 +10,13 @@ import {
   applyAppearanceCss,
   DEFAULT_CUSTOM_THEME,
   normalizeAccentPreset,
+  normalizeCorners,
   normalizeCustomTheme,
   normalizeTextSize,
   pickHostAccentToken,
   setHostAccentToken,
 } from '../lib/appearance'
-import type { CustomThemeSetting, InterfaceTextSize, ThemePreset } from '../lib/rpc'
+import type { Corners, CustomThemeSetting, InterfaceTextSize, ThemePreset } from '../lib/rpc'
 import { createPluginKvStore } from '../../shared/frontend/pluginStorage'
 
 export type DialogName = 'settings' | 'wizard' | 'shortcuts' | null
@@ -65,6 +66,7 @@ interface PersistedUI {
   accentPreset: ThemePreset
   customTheme: CustomThemeSetting
   interfaceTextSize: InterfaceTextSize
+  corners: Corners
   showAvatars: boolean
   messageColors: Record<string, string>
   spellcheck: boolean
@@ -107,6 +109,7 @@ function loadPersisted(): Partial<PersistedUI> {
       accentPreset: normalizeAccentPreset(parsed.accentPreset),
       customTheme: normalizeCustomTheme(parsed.customTheme),
       interfaceTextSize: normalizeTextSize(parsed.interfaceTextSize),
+      corners: normalizeCorners(parsed.corners),
       showAvatars: parsed.showAvatars !== false,
       messageColors,
       spellcheck: parsed.spellcheck !== false,
@@ -148,6 +151,8 @@ interface UIState {
   customTheme: CustomThemeSetting
   /** 界面字号：小/中/大（根字号缩放） */
   interfaceTextSize: InterfaceTextSize
+  /** 界面圆角：直角/小/默认/大/更大（上游 #570） */
+  corners: Corners
   /** 列表/阅读器显示发件人头像（后端 settings 的镜像） */
   showAvatars: boolean
   /** 消息颜色：发件人邮箱 → 颜色（纯界面偏好，无后端等价键） */
@@ -174,6 +179,7 @@ interface UIState {
   setAccentPreset: (preset: ThemePreset) => void
   setCustomTheme: (theme: CustomThemeSetting) => void
   setInterfaceTextSize: (size: InterfaceTextSize) => void
+  setCorners: (corners: Corners) => void
   setShowAvatars: (value: boolean) => void
   setMessageColors: (colors: Record<string, string>) => void
   setSpellcheck: (value: boolean) => void
@@ -187,6 +193,7 @@ function snapshot(state: UIState): PersistedUI {
     accentPreset: state.accentPreset,
     customTheme: state.customTheme,
     interfaceTextSize: state.interfaceTextSize,
+    corners: state.corners,
     showAvatars: state.showAvatars,
     messageColors: state.messageColors,
     spellcheck: state.spellcheck,
@@ -203,6 +210,7 @@ export const useUI = create<UIState>((set, get) => ({
   accentPreset: persisted.accentPreset ?? 'default',
   customTheme: persisted.customTheme ?? DEFAULT_CUSTOM_THEME,
   interfaceTextSize: persisted.interfaceTextSize ?? 'medium',
+  corners: persisted.corners ?? 'default',
   showAvatars: persisted.showAvatars ?? true,
   messageColors: persisted.messageColors ?? {},
   spellcheck: persisted.spellcheck ?? true,
@@ -291,6 +299,10 @@ export const useUI = create<UIState>((set, get) => ({
     set({ interfaceTextSize })
     persist(snapshot(get()))
   },
+  setCorners: (corners) => {
+    set({ corners })
+    persist(snapshot(get()))
+  },
   setShowAvatars: (showAvatars) => {
     set({ showAvatars })
     persist(snapshot(get()))
@@ -312,8 +324,10 @@ export const useUI = create<UIState>((set, get) => ({
  * 模块加载即应用一次（首帧前生效），之后订阅 store 变化跟随；
  * applyAppearanceCss 内部对相同内容幂等跳过。
  */
-function applyAppearanceState(state: Pick<UIState, 'accentPreset' | 'customTheme' | 'interfaceTextSize'>): void {
-  applyAppearanceCss(state.accentPreset, state.customTheme, state.interfaceTextSize)
+function applyAppearanceState(
+  state: Pick<UIState, 'accentPreset' | 'customTheme' | 'interfaceTextSize' | 'corners'>,
+): void {
+  applyAppearanceCss(state.accentPreset, state.customTheme, state.interfaceTextSize, state.corners)
 }
 applyAppearanceState(useUI.getState())
 useUI.subscribe((state) => applyAppearanceState(state))
@@ -339,6 +353,10 @@ export function syncAppearanceFromSettings(settings: Partial<SettingsShape> | un
     const size = normalizeTextSize(settings.interfaceTextSize)
     if (size !== state.interfaceTextSize) patch.interfaceTextSize = size
   }
+  if (settings.corners !== undefined) {
+    const corners = normalizeCorners(settings.corners)
+    if (corners !== state.corners) patch.corners = corners
+  }
   if (settings.customTheme !== undefined) {
     const theme = normalizeCustomTheme(settings.customTheme)
     if (JSON.stringify(theme) !== JSON.stringify(state.customTheme)) patch.customTheme = theme
@@ -355,6 +373,7 @@ type SettingsShape = {
   themePreset: ThemePreset
   customTheme: CustomThemeSetting
   interfaceTextSize: InterfaceTextSize
+  corners?: Corners
 }
 
 /** 当前 Profile 允许的账户；空 accountIds 表示全部 */
@@ -395,6 +414,7 @@ export const uiStorageReady: Promise<void> = uiStorage.ready.then(() => {
     accentPreset: stored.accentPreset ?? state.accentPreset,
     customTheme: stored.customTheme ?? state.customTheme,
     interfaceTextSize: stored.interfaceTextSize ?? state.interfaceTextSize,
+    corners: stored.corners ?? state.corners,
     showAvatars: stored.showAvatars ?? state.showAvatars,
     messageColors: stored.messageColors ?? state.messageColors,
     spellcheck: stored.spellcheck ?? state.spellcheck,

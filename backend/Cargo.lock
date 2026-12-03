@@ -633,7 +633,7 @@ dependencies = [
 
 [[package]]
 name = "dbx-mail-backend"
-version = "0.1.19"
+version = "0.2.0"
 dependencies = [
  "aes-gcm",
  "async-channel 2.5.0",
@@ -928,6 +928,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tracing",
+ "unicode-width",
  "url",
  "webpki-roots 1.0.11",
  "whatlang",
@@ -3329,6 +3330,12 @@ checksum = "75cd3fb03d5288b3ba9a1ee103ac7e9cbb59f0b03d64f8ddfcc04dd42758a85d"
 dependencies = [
  "tinyvec",
 ]
+
+[[package]]
+name = "unicode-width"
+version = "0.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ca718471876992059f251e33aafc334346ada08042b7661dd1fe313a9bced557"
 
 [[package]]
 name = "universal-hash"

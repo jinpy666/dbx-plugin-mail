@@ -23,7 +23,9 @@
 
 use std::sync::Arc;
 
-use flectar_mail_core::models::{CustomTheme, InterfaceTextSize, ListDensity, MarkRead};
+use flectar_mail_core::models::{
+    Corners, CustomTheme, InterfaceTextSize, ListDensity, MarkRead, MessageView,
+};
 use flectar_mail_core::net::proxy::{ProxyMode, ProxySettings};
 use flectar_mail_core::ProxyPassword;
 use serde_json::{json, Value};
@@ -60,6 +62,13 @@ pub fn view(
             "interfaceTextSize".into(),
             json!(interface_text_size_v1(settings.interface_text_size)),
         );
+        // 上游 #544：消息默认显示方式、纯文本等宽字体、界面圆角。
+        object.insert("messageView".into(), json!(settings.message_view.as_str()));
+        object.insert(
+            "plainTextFixedWidth".into(),
+            json!(settings.plain_text_fixed_width),
+        );
+        object.insert("corners".into(), json!(settings.corners.as_str()));
         // W6：应用级网络代理（与 core 设置页的 Network 页同源）。
         object.insert(
             "networkProxy".into(),
@@ -168,6 +177,19 @@ pub(crate) fn apply_patch(settings: &mut flectar_mail_core::models::Settings, pa
     if let Some(value) = patch.get("interfaceTextSize").and_then(Value::as_str) {
         if let Some(size) = interface_text_size_from_v1(value) {
             settings.interface_text_size = size;
+        }
+    }
+    if let Some(value) = patch.get("messageView").and_then(Value::as_str) {
+        if let Some(view) = MessageView::parse(value) {
+            settings.message_view = view;
+        }
+    }
+    if let Some(value) = patch.get("plainTextFixedWidth").and_then(Value::as_bool) {
+        settings.plain_text_fixed_width = value;
+    }
+    if let Some(value) = patch.get("corners").and_then(Value::as_str) {
+        if let Some(corners) = Corners::parse(value) {
+            settings.corners = corners;
         }
     }
     if let Some(value) = patch.get("locale").and_then(Value::as_str) {
@@ -353,6 +375,9 @@ mod tests {
                 "groupMailByDate": false,
                 "themePreset": "purple",
                 "interfaceTextSize": "large",
+                "messageView": "plainText",
+                "plainTextFixedWidth": true,
+                "corners": "large",
                 // v1 独有键：接受但不改 core
                 "syncScope": "all",
                 "pageSize": 80,
@@ -371,6 +396,9 @@ mod tests {
         assert!(!settings.group_mail_by_date);
         assert_eq!(settings.theme_preset, "purple");
         assert_eq!(settings.interface_text_size, InterfaceTextSize::Large);
+        assert_eq!(settings.message_view, MessageView::PlainText);
+        assert!(settings.plain_text_fixed_width);
+        assert_eq!(settings.corners, Corners::Large);
     }
 
     #[test]

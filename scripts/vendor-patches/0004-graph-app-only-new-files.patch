@@ -1,9 +1,10 @@
 Subject: flectar-mail-core: Microsoft Graph application mail — new files (REST client, sync actor, migration 078)
 
 纯新增文件，见 0003 的说明：
-- db/migrations/078_graph_app_only.sql：重建 accounts 放开 mail_protocol/provider 约束，
-  folders/messages 加 graph_id、delta 链接、change key。迁移号 078 是顺序号：上游一旦有
-  >= 078 的迁移，scripts/vendor-flectar.sh 会在叠补丁前报错，需人工重新编号。
+- db/migrations/080_graph_app_only.sql：重建 accounts 放开 mail_protocol/provider 约束，
+  folders/messages 加 graph_id、delta 链接、change key。迁移号 080 排在本地列表末尾；
+  GraphAppOnly 在 accounts 已含 graph 协议时不重建，兼容旧库里按 078 跑过 Graph 的
+  user_version=78 profile。上游若再新增 080，需把本迁移后移并更新 vendor 守卫。
 - graphmail/{mod,endpoints,search,folders,drafts}.rs：Graph 邮件 REST 客户端（每邮箱
   并发闸、well-known 缓存、delta、$value、flag/move/delete/send、find_in_sent）、
   `$search` 分页、文件夹增删改、草稿 MIME 上传/删除（按 Message-ID 幂等）。
@@ -11,8 +12,273 @@ Subject: flectar-mail-core: Microsoft Graph application mail — new files (REST
 - sync/graph/：同步 actor（folders/round/ingest/plan/failures/search_ops）+ 动作队列
   与发信（actions.rs、actions/send.rs；草稿回写、发送前撤掉服务器草稿）。
 
+diff --git a/crates/flectar-mail-core/src/db/migrations/080_graph_app_only.sql b/crates/flectar-mail-core/src/db/migrations/080_graph_app_only.sql
+new file mode 100644
+index 0000000..2592342
+--- /dev/null
++++ b/crates/flectar-mail-core/src/db/migrations/080_graph_app_only.sql
+@@ -0,0 +1,124 @@
++-- Microsoft Graph mail: an application signs in (client credentials, no
++-- browser) to one mailbox and reads and writes it through the Graph REST
++-- API. The account is provider 'microsoft', auth_kind 'oauth2', protocol
++-- 'graph'; `username` is the mailbox (user principal name) and the
++-- application registration lives in the credential store. Graph mail
++-- needs no server host or port, so incoming_/smtp_ columns hold the
++-- Graph origin only as a placeholder.
++--
++-- 'graph' joins the protocols accounts.mail_protocol allows, which takes a
++-- rebuild of accounts; everything that depended on the old table is
++-- recreated exactly as it was.
++
++CREATE TABLE accounts_new (
++  id INTEGER PRIMARY KEY,
++  email TEXT UNIQUE,
++  display_name TEXT,
++  provider TEXT CHECK (provider IN ('generic', 'gmail', 'microsoft')),
++  auth_kind TEXT CHECK (auth_kind IN ('password', 'oauth2')),
++  mail_protocol TEXT NOT NULL
++    CHECK (mail_protocol IN ('gmail', 'graph', 'imap', 'jmap', 'pop3', 'local')),
++  username TEXT,
++  jmap_url TEXT NOT NULL DEFAULT '',
++  jmap_account_id TEXT,
++  incoming_host TEXT,
++  incoming_port INTEGER CHECK (incoming_port BETWEEN 0 AND 65535),
++  smtp_host TEXT,
++  smtp_port INTEGER CHECK (smtp_port BETWEEN 0 AND 65535),
++  sync_state TEXT NOT NULL DEFAULT 'idle',
++  sync_error TEXT,
++  created_at INTEGER NOT NULL,
++  settings_json TEXT,
++  sort_order INTEGER NOT NULL DEFAULT 0,
++  avatar_url TEXT,
++  can_create_top_level_mailbox INTEGER NOT NULL DEFAULT 1
++    CHECK (can_create_top_level_mailbox IN (0, 1)),
++  caught_up_at INTEGER,
++  sync_retry_at INTEGER,
++  sync_id TEXT
++    CHECK (sync_id IS NULL OR (length(sync_id) = 32 AND sync_id NOT GLOB '*[^0-9a-f]*')),
++  jmap_max_delayed_send INTEGER NOT NULL DEFAULT 0
++    CHECK (jmap_max_delayed_send >= 0),
++  name TEXT CHECK (name IS NULL OR length(name) > 0),
++  CHECK ((provider = 'gmail') = (mail_protocol = 'gmail')),
++  CHECK (provider <> 'microsoft' OR mail_protocol IN ('imap', 'graph')),
++  CHECK (mail_protocol <> 'graph' OR provider = 'microsoft'),
++  CHECK (mail_protocol NOT IN ('jmap', 'pop3') OR provider = 'generic'),
++  CHECK ((mail_protocol = 'local') = (email IS NULL)),
++  CHECK ((mail_protocol = 'local') = (provider IS NULL)),
++  CHECK ((mail_protocol = 'local') = (auth_kind IS NULL)),
++  CHECK ((mail_protocol = 'local') = (username IS NULL)),
++  CHECK ((mail_protocol = 'local') = (incoming_host IS NULL)),
++  CHECK ((mail_protocol = 'local') = (incoming_port IS NULL)),
++  CHECK ((mail_protocol = 'local') = (smtp_host IS NULL)),
++  CHECK ((mail_protocol = 'local') = (smtp_port IS NULL)),
++  CHECK ((mail_protocol = 'local') = (settings_json IS NULL))
++);
++
++INSERT INTO accounts_new (
++  id, email, display_name, provider, auth_kind, mail_protocol, username,
++  jmap_url, jmap_account_id, incoming_host, incoming_port, smtp_host,
++  smtp_port, sync_state, sync_error, created_at, settings_json, sort_order,
++  avatar_url, can_create_top_level_mailbox, caught_up_at, sync_retry_at,
++  sync_id, jmap_max_delayed_send, name
++)
++SELECT
++  id, email, display_name, provider, auth_kind, mail_protocol, username,
++  jmap_url, jmap_account_id, incoming_host, incoming_port, smtp_host,
++  smtp_port, sync_state, sync_error, created_at, settings_json, sort_order,
++  avatar_url, can_create_top_level_mailbox, caught_up_at, sync_retry_at,
++  sync_id, jmap_max_delayed_send, name
++FROM accounts;
++
++-- Renaming the new table re-checks every view, and one reading the dropped
++-- table would fail that check, so the view over accounts is recreated.
++DROP VIEW directory_accounts;
++DROP TABLE accounts;
++ALTER TABLE accounts_new RENAME TO accounts;
++
++CREATE INDEX idx_accounts_sort_order ON accounts(sort_order, id);
++CREATE UNIQUE INDEX idx_accounts_one_local ON accounts(mail_protocol)
++  WHERE mail_protocol = 'local';
++CREATE UNIQUE INDEX idx_accounts_sync_id ON accounts(sync_id)
++  WHERE sync_id IS NOT NULL;
++
++CREATE TRIGGER contact_learning_account_created
++AFTER INSERT ON accounts
++BEGIN
++  INSERT INTO contact_learning_state (account_id, outgoing_since, incoming_since)
++  VALUES (
++    NEW.id,
++    0,
++    CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)
++  );
++END;
++
++CREATE TRIGGER accounts_sync_id
++AFTER INSERT ON accounts
++WHEN NEW.sync_id IS NULL AND NEW.mail_protocol <> 'local'
++BEGIN
++  UPDATE accounts SET sync_id = lower(hex(randomblob(16))) WHERE id = NEW.id;
++END;
++
++CREATE VIEW directory_accounts AS
++SELECT o.entry_id AS contact_id, b.account_id
++FROM carddav_objects o JOIN carddav_addressbooks b ON b.id = o.addressbook_id
++WHERE o.entry_id IS NOT NULL
++UNION ALL
++SELECT e.id, a.id FROM contact_entries e CROSS JOIN accounts a
++WHERE a.mail_protocol <> 'local'
++  AND NOT EXISTS (SELECT 1 FROM carddav_objects o WHERE o.entry_id = e.id)
++UNION ALL
++SELECT -contact_id, account_id FROM contact_accounts;
++
++-- Graph identifies folders and messages by opaque ids and follows changes
++-- with one delta link per folder.
++ALTER TABLE folders ADD COLUMN graph_id TEXT;
++ALTER TABLE folders ADD COLUMN graph_delta_link TEXT;
++CREATE UNIQUE INDEX idx_folders_graph_id
++  ON folders(account_id, graph_id) WHERE graph_id IS NOT NULL;
++
++ALTER TABLE messages ADD COLUMN graph_id TEXT;
++ALTER TABLE messages ADD COLUMN graph_change_key TEXT;
++CREATE INDEX idx_messages_graph_id
++  ON messages(account_id, graph_id) WHERE graph_id IS NOT NULL;
+diff --git a/crates/flectar-mail-core/src/graphmail/drafts.rs b/crates/flectar-mail-core/src/graphmail/drafts.rs
+new file mode 100644
+index 0000000..430ff06
+--- /dev/null
++++ b/crates/flectar-mail-core/src/graphmail/drafts.rs
+@@ -0,0 +1,128 @@
++//! Drafts on the server: a draft of this device filed in the mailbox's
++//! Drafts folder, and one taken away again.
++//!
++//! Graph has no way to replace a draft's MIME (`PATCH` cannot change the
++//! message file), so a draft that is saved again is deleted first and made
++//! anew; the caller does that. What is here is the two requests themselves.
++//!
++//! An upload is made idempotent by its `Message-ID`: a `POST /messages` whose
++//! answer was lost may already have filed the draft, so before posting, the
++//! Drafts folder is asked for a message with the same `Message-ID`. A retry
++//! then adopts that draft instead of filing a second one.
++
++use super::{FailureScope, GraphMailApi};
++use crate::error::{CoreError, Result};
++use percent_encoding::utf8_percent_encode;
++use reqwest::Method;
++use serde_json::Value;
++
++/// Files `mime` (`POST .../messages`) as a draft and returns the id Graph
++/// gave it. Graph files it in Drafts by itself. If Drafts already holds a
++/// message with the same `Message-ID`, that one's id is returned instead of
++/// filing the message again.
++pub(crate) async fn upload(api: &GraphMailApi, mime: &[u8]) -> Result<String> {
++    if mime.is_empty() {
++        return Err(CoreError::Other("cannot upload an empty message".into()));
++    }
++    if let Some(message_id) = message_id_of(mime)
++        && let Some(existing) = find_in_drafts(api, &message_id).await?
++    {
++        return Ok(existing);
++    }
++    let created = api
++        .send_mime_json(
++            Method::POST,
++            api.url("messages"),
++            mime,
++            FailureScope::Mailbox,
++        )
++        .await?;
++    created
++        .get("id")
++        .and_then(Value::as_str)
++        .filter(|id| !id.is_empty())
++        .map(str::to_owned)
++        .ok_or_else(|| CoreError::Network("Microsoft Graph did not name the created draft".into()))
++}
++
++/// Deletes the draft `id` for good (a draft is never in Deleted Items). A
++/// draft another client already removed is gone, which is what was asked, so
++/// a 404 is success.
++pub(crate) async fn discard(api: &GraphMailApi, id: &str) -> Result<()> {
++    let url = api.url(&format!("messages/{}", super::path_segment(id)?));
++    match api.send_bare(Method::DELETE, url, FailureScope::Item).await {
++        Ok(()) | Err(CoreError::NotFound(_)) => Ok(()),
++        Err(error) => Err(error),
++    }
++}
++
++/// The Graph id of the draft in Drafts whose `Message-ID` is
++/// `internet_message_id`, if there is one. Drafts is asked for by its
++/// well-known name in the one request, as Sent Items is in `find_in_sent`.
++async fn find_in_drafts(api: &GraphMailApi, internet_message_id: &str) -> Result<Option<String>> {
++    let url = draft_lookup_url(&api.user_url(), internet_message_id)?;
++    let Some(page) = api.get_json_if_present(&url).await? else {
++        return Ok(None);
++    };
++    Ok(page
++        .get("value")
++        .and_then(Value::as_array)
++        .and_then(|items| items.first())
++        .and_then(|item| item.get("id"))
++        .and_then(Value::as_str)
++        .filter(|id| !id.is_empty())
++        .map(str::to_owned))
++}
++
++/// The `Message-ID` of the message file `mime`, with its angle brackets, as
++/// the send path's `build_outgoing` writes it. `None` when the file cannot be
++/// read or has no `Message-ID`; the upload then cannot be looked up first.
++fn message_id_of(mime: &[u8]) -> Option<String> {
++    crate::mime::parse_message(mime)
++        .ok()
++        .and_then(|parsed| parsed.headers.message_id)
++}
++
++/// The lookup of one draft of the Drafts folder by its `Message-ID`. Built as
++/// `sent_lookup_url` builds the Sent Items one: the id is taken with or
++/// without its angle brackets, sits in an OData string literal (a quote is
++/// doubled) in a filter that is percent-encoded whole.
++fn draft_lookup_url(user_url: &str, internet_message_id: &str) -> Result<String> {
++    let given = internet_message_id.trim();
++    let unprefixed = given.strip_prefix('<').unwrap_or(given);
++    let bare = unprefixed.strip_suffix('>').unwrap_or(unprefixed);
++    if bare.is_empty()
++        || given.len() > super::MAX_MESSAGE_ID_LEN
++        || given.chars().any(char::is_control)
++    {
++        return Err(CoreError::Other(
++            "the Message-ID to look for is empty, too long or has control characters".into(),
++        ));
++    }
++    let filter = format!("internetMessageId eq '<{}>'", bare.replace('\'', "''"));
++    Ok(format!(
++        "{user_url}/mailFolders/drafts/messages?$filter={}&$select=id&$top=1",
++        utf8_percent_encode(&filter, super::SEGMENT)
++    ))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn graph_draft_lookup_url_keeps_the_message_id_in_one_query_value() {
++        let url = draft_lookup_url("https://graph.example/v1.0/users/m", "<a'b@example.test>")
++            .expect("a lookup url");
++        assert!(url.starts_with("https://graph.example/v1.0/users/m/mailFolders/drafts/messages?"));
++        assert!(url.contains("internetMessageId%20eq%20%27%3Ca%27%27b%40example.test%3E%27"));
++    }
++
++    #[test]
++    fn graph_draft_message_id_is_read_from_the_file() {
++        let mime = b"From: someone@example.test\r\nTo: other@example.test\r\nMessage-ID: <draft-1@example.test>\r\nSubject: x\r\n\r\nbody\r\n";
++        // mail-parser hands the id over without its angle brackets; the
++        // lookup adds them back, as Graph reports them.
++        assert_eq!(message_id_of(mime).as_deref(), Some("draft-1@example.test"));
++    }
++}
 diff --git a/crates/flectar-mail-core/src/graphmail/endpoints.rs b/crates/flectar-mail-core/src/graphmail/endpoints.rs
 new file mode 100644
+index 0000000..1e22787
 --- /dev/null
 +++ b/crates/flectar-mail-core/src/graphmail/endpoints.rs
 @@ -0,0 +1,40 @@
@@ -56,8 +322,215 @@ new file mode 100644
 +    let base = graph_base();
 +    url == base || url.starts_with(&format!("{base}/"))
 +}
+diff --git a/crates/flectar-mail-core/src/graphmail/folders.rs b/crates/flectar-mail-core/src/graphmail/folders.rs
+new file mode 100644
+index 0000000..33c45a8
+--- /dev/null
++++ b/crates/flectar-mail-core/src/graphmail/folders.rs
+@@ -0,0 +1,200 @@
++//! Changing a Graph mailbox's folder tree: a folder made, renamed, or
++//! deleted for good.
++
++use super::{FailureScope, GraphMailApi, SERVICE, path_segment};
++use crate::error::{CoreError, Result};
++use reqwest::Method;
++use serde_json::{Value, json};
++
++/// Graph refuses a display name longer than this.
++const MAX_NAME_CHARS: usize = 255;
++/// Graph keeps one folder per name among siblings and refuses a second.
++#[cfg(test)]
++const DUPLICATE_NAME_CODE: &str = "ErrorDuplicateDisplayName";
++
++/// The name a folder is made or renamed with, checked before any request:
++/// Graph's display names are one leaf, never a path.
++fn checked_name(name: &str) -> Result<&str> {
++    let name = name.trim();
++    if name.is_empty() {
++        return Err(CoreError::Other("folder name cannot be empty".into()));
++    }
++    if name.chars().count() > MAX_NAME_CHARS {
++        return Err(CoreError::Other(format!(
++            "folder name cannot be longer than {MAX_NAME_CHARS} characters"
++        )));
++    }
++    if name.contains('/') {
++        return Err(CoreError::Other(
++            "folder names cannot contain the hierarchy separator \"/\"".into(),
++        ));
++    }
++    if name.chars().any(char::is_control) {
++        return Err(CoreError::Other(
++            "folder name cannot contain control characters".into(),
++        ));
++    }
++    Ok(name)
++}
++
++/// The id of a folder a request addresses, checked before it is put in a url.
++fn checked_id(id: &str) -> Result<&str> {
++    let id = id.trim();
++    if id.is_empty() {
++        return Err(CoreError::Other(
++            "a Microsoft Graph folder id is missing".into(),
++        ));
++    }
++    Ok(id)
++}
++
++/// The body of a folder's creation: its name, and the folder it goes inside
++/// unless it is top level.
++fn create_body(name: &str, parent_id: Option<&str>) -> Value {
++    match parent_id {
++        Some(parent_id) => json!({ "displayName": name, "parentFolderId": parent_id }),
++        None => json!({ "displayName": name }),
++    }
++}
++
++/// The body of a folder's rename.
++fn rename_body(name: &str) -> Value {
++    json!({ "displayName": name })
++}
++
++fn folder_url(api: &GraphMailApi, id: &str) -> Result<String> {
++    Ok(format!("{}/mailFolders/{}", api.user_url(), path_segment(id)?))
++}
++
++/// Creates a folder named `name` under `parent_id` (top level when `None`)
++/// and returns the id Graph gave it.
++pub(crate) async fn create(
++    api: &GraphMailApi,
++    name: &str,
++    parent_id: Option<&str>,
++) -> Result<String> {
++    let name = checked_name(name)?;
++    let parent_id = parent_id.map(checked_id).transpose()?;
++    let created = api
++        .send_json(
++            Method::POST,
++            api.url("mailFolders"),
++            create_body(name, parent_id),
++            FailureScope::Item,
++        )
++        .await?;
++    created
++        .get("id")
++        .and_then(Value::as_str)
++        .filter(|id| !id.is_empty())
++        .map(str::to_owned)
++        .ok_or_else(|| CoreError::Network(format!("{SERVICE} did not name the created folder")))
++}
++
++/// Renames the folder `id` to `name`.
++pub(crate) async fn rename(api: &GraphMailApi, id: &str, name: &str) -> Result<()> {
++    let name = checked_name(name)?;
++    let url = folder_url(api, checked_id(id)?)?;
++    api.send_json(Method::PATCH, url, rename_body(name), FailureScope::Item)
++        .await
++        .map(|_| ())
++}
++
++/// Deletes the folder `id` and the mail in it for good.
++pub(crate) async fn delete(api: &GraphMailApi, id: &str) -> Result<()> {
++    let url = folder_url(api, checked_id(id)?)?;
++    api.send_bare(Method::DELETE, url, FailureScope::Item)
++        .await
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn graph_folder_create_body_top_level_has_no_parent() {
++        assert_eq!(
++            create_body("Projects", None),
++            json!({ "displayName": "Projects" })
++        );
++    }
++
++    #[test]
++    fn graph_folder_create_body_nested_names_the_parent() {
++        assert_eq!(
++            create_body("2026", Some("AAMkADparent=")),
++            json!({ "displayName": "2026", "parentFolderId": "AAMkADparent=" })
++        );
++    }
++
++    #[test]
++    fn graph_folder_rename_body_is_the_display_name() {
++        assert_eq!(rename_body("Archive"), json!({ "displayName": "Archive" }));
++    }
++
++    #[test]
++    fn graph_folder_names_are_checked_before_a_request() {
++        assert_eq!(checked_name("  Projects  ").unwrap(), "Projects");
++        assert!(matches!(
++            checked_name("   "),
++            Err(CoreError::Other(message)) if message.contains("empty")
++        ));
++        assert!(matches!(
++            checked_name(&"x".repeat(MAX_NAME_CHARS + 1)),
++            Err(CoreError::Other(message)) if message.contains("255")
++        ));
++        assert_eq!(
++            checked_name(&"x".repeat(MAX_NAME_CHARS)).unwrap().len(),
++            MAX_NAME_CHARS
++        );
++        assert!(matches!(
++            checked_name("Archive/2026"),
++            Err(CoreError::Other(message)) if message.contains("separator")
++        ));
++        assert!(matches!(
++            checked_name("bad\u{7}name"),
++            Err(CoreError::Other(message)) if message.contains("control")
++        ));
++    }
++
++    #[test]
++    fn graph_folder_ids_are_checked_before_a_request() {
++        assert_eq!(checked_id(" AAMkAD= ").unwrap(), "AAMkAD=");
++        assert!(matches!(
++            checked_id("   "),
++            Err(CoreError::Other(message)) if message.contains("missing")
++        ));
++        assert!(path_segment(".").is_err());
++    }
++
++    #[test]
++    fn graph_folder_rename_or_delete_of_a_missing_folder_is_not_found() {
++        // What a 404 from `PATCH`/`DELETE .../mailFolders/{id}` becomes;
++        // a missing folder is not a temporary failure to retry.
++        let error = crate::graphmail::classify_failure(
++            404,
++            "ErrorItemNotFound",
++            "The specified object was not found in the store.",
++            None,
++            FailureScope::Item,
++        );
++        assert!(matches!(error, CoreError::NotFound(_)), "{error:?}");
++    }
++
++    #[test]
++    fn graph_folder_duplicate_name_is_other_with_graphs_code() {
++        let error = crate::graphmail::classify_failure(
++            409,
++            DUPLICATE_NAME_CODE,
++            "A folder with the specified display name already exists.",
++            None,
++            FailureScope::Item,
++        );
++        match error {
++            CoreError::Other(message) => {
++                assert!(message.contains(DUPLICATE_NAME_CODE), "{message}");
++            }
++            other => panic!("expected CoreError::Other, got {other:?}"),
++        }
++    }
++}
 diff --git a/crates/flectar-mail-core/src/graphmail/mod.rs b/crates/flectar-mail-core/src/graphmail/mod.rs
 new file mode 100644
+index 0000000..d861f6b
 --- /dev/null
 +++ b/crates/flectar-mail-core/src/graphmail/mod.rs
 @@ -0,0 +1,1202 @@
@@ -1263,346 +1736,9 @@ new file mode 100644
 +        None => Ok(None),
 +    }
 +}
-diff --git a/crates/flectar-mail-core/src/graphmail/folders.rs b/crates/flectar-mail-core/src/graphmail/folders.rs
-new file mode 100644
---- /dev/null
-+++ b/crates/flectar-mail-core/src/graphmail/folders.rs
-@@ -0,0 +1,200 @@
-+//! Changing a Graph mailbox's folder tree: a folder made, renamed, or
-+//! deleted for good.
-+
-+use super::{FailureScope, GraphMailApi, SERVICE, path_segment};
-+use crate::error::{CoreError, Result};
-+use reqwest::Method;
-+use serde_json::{Value, json};
-+
-+/// Graph refuses a display name longer than this.
-+const MAX_NAME_CHARS: usize = 255;
-+/// Graph keeps one folder per name among siblings and refuses a second.
-+#[cfg(test)]
-+const DUPLICATE_NAME_CODE: &str = "ErrorDuplicateDisplayName";
-+
-+/// The name a folder is made or renamed with, checked before any request:
-+/// Graph's display names are one leaf, never a path.
-+fn checked_name(name: &str) -> Result<&str> {
-+    let name = name.trim();
-+    if name.is_empty() {
-+        return Err(CoreError::Other("folder name cannot be empty".into()));
-+    }
-+    if name.chars().count() > MAX_NAME_CHARS {
-+        return Err(CoreError::Other(format!(
-+            "folder name cannot be longer than {MAX_NAME_CHARS} characters"
-+        )));
-+    }
-+    if name.contains('/') {
-+        return Err(CoreError::Other(
-+            "folder names cannot contain the hierarchy separator \"/\"".into(),
-+        ));
-+    }
-+    if name.chars().any(char::is_control) {
-+        return Err(CoreError::Other(
-+            "folder name cannot contain control characters".into(),
-+        ));
-+    }
-+    Ok(name)
-+}
-+
-+/// The id of a folder a request addresses, checked before it is put in a url.
-+fn checked_id(id: &str) -> Result<&str> {
-+    let id = id.trim();
-+    if id.is_empty() {
-+        return Err(CoreError::Other(
-+            "a Microsoft Graph folder id is missing".into(),
-+        ));
-+    }
-+    Ok(id)
-+}
-+
-+/// The body of a folder's creation: its name, and the folder it goes inside
-+/// unless it is top level.
-+fn create_body(name: &str, parent_id: Option<&str>) -> Value {
-+    match parent_id {
-+        Some(parent_id) => json!({ "displayName": name, "parentFolderId": parent_id }),
-+        None => json!({ "displayName": name }),
-+    }
-+}
-+
-+/// The body of a folder's rename.
-+fn rename_body(name: &str) -> Value {
-+    json!({ "displayName": name })
-+}
-+
-+fn folder_url(api: &GraphMailApi, id: &str) -> Result<String> {
-+    Ok(format!("{}/mailFolders/{}", api.user_url(), path_segment(id)?))
-+}
-+
-+/// Creates a folder named `name` under `parent_id` (top level when `None`)
-+/// and returns the id Graph gave it.
-+pub(crate) async fn create(
-+    api: &GraphMailApi,
-+    name: &str,
-+    parent_id: Option<&str>,
-+) -> Result<String> {
-+    let name = checked_name(name)?;
-+    let parent_id = parent_id.map(checked_id).transpose()?;
-+    let created = api
-+        .send_json(
-+            Method::POST,
-+            api.url("mailFolders"),
-+            create_body(name, parent_id),
-+            FailureScope::Item,
-+        )
-+        .await?;
-+    created
-+        .get("id")
-+        .and_then(Value::as_str)
-+        .filter(|id| !id.is_empty())
-+        .map(str::to_owned)
-+        .ok_or_else(|| CoreError::Network(format!("{SERVICE} did not name the created folder")))
-+}
-+
-+/// Renames the folder `id` to `name`.
-+pub(crate) async fn rename(api: &GraphMailApi, id: &str, name: &str) -> Result<()> {
-+    let name = checked_name(name)?;
-+    let url = folder_url(api, checked_id(id)?)?;
-+    api.send_json(Method::PATCH, url, rename_body(name), FailureScope::Item)
-+        .await
-+        .map(|_| ())
-+}
-+
-+/// Deletes the folder `id` and the mail in it for good.
-+pub(crate) async fn delete(api: &GraphMailApi, id: &str) -> Result<()> {
-+    let url = folder_url(api, checked_id(id)?)?;
-+    api.send_bare(Method::DELETE, url, FailureScope::Item)
-+        .await
-+}
-+
-+#[cfg(test)]
-+mod tests {
-+    use super::*;
-+
-+    #[test]
-+    fn graph_folder_create_body_top_level_has_no_parent() {
-+        assert_eq!(
-+            create_body("Projects", None),
-+            json!({ "displayName": "Projects" })
-+        );
-+    }
-+
-+    #[test]
-+    fn graph_folder_create_body_nested_names_the_parent() {
-+        assert_eq!(
-+            create_body("2026", Some("AAMkADparent=")),
-+            json!({ "displayName": "2026", "parentFolderId": "AAMkADparent=" })
-+        );
-+    }
-+
-+    #[test]
-+    fn graph_folder_rename_body_is_the_display_name() {
-+        assert_eq!(rename_body("Archive"), json!({ "displayName": "Archive" }));
-+    }
-+
-+    #[test]
-+    fn graph_folder_names_are_checked_before_a_request() {
-+        assert_eq!(checked_name("  Projects  ").unwrap(), "Projects");
-+        assert!(matches!(
-+            checked_name("   "),
-+            Err(CoreError::Other(message)) if message.contains("empty")
-+        ));
-+        assert!(matches!(
-+            checked_name(&"x".repeat(MAX_NAME_CHARS + 1)),
-+            Err(CoreError::Other(message)) if message.contains("255")
-+        ));
-+        assert_eq!(
-+            checked_name(&"x".repeat(MAX_NAME_CHARS)).unwrap().len(),
-+            MAX_NAME_CHARS
-+        );
-+        assert!(matches!(
-+            checked_name("Archive/2026"),
-+            Err(CoreError::Other(message)) if message.contains("separator")
-+        ));
-+        assert!(matches!(
-+            checked_name("bad\u{7}name"),
-+            Err(CoreError::Other(message)) if message.contains("control")
-+        ));
-+    }
-+
-+    #[test]
-+    fn graph_folder_ids_are_checked_before_a_request() {
-+        assert_eq!(checked_id(" AAMkAD= ").unwrap(), "AAMkAD=");
-+        assert!(matches!(
-+            checked_id("   "),
-+            Err(CoreError::Other(message)) if message.contains("missing")
-+        ));
-+        assert!(path_segment(".").is_err());
-+    }
-+
-+    #[test]
-+    fn graph_folder_rename_or_delete_of_a_missing_folder_is_not_found() {
-+        // What a 404 from `PATCH`/`DELETE .../mailFolders/{id}` becomes;
-+        // a missing folder is not a temporary failure to retry.
-+        let error = crate::graphmail::classify_failure(
-+            404,
-+            "ErrorItemNotFound",
-+            "The specified object was not found in the store.",
-+            None,
-+            FailureScope::Item,
-+        );
-+        assert!(matches!(error, CoreError::NotFound(_)), "{error:?}");
-+    }
-+
-+    #[test]
-+    fn graph_folder_duplicate_name_is_other_with_graphs_code() {
-+        let error = crate::graphmail::classify_failure(
-+            409,
-+            DUPLICATE_NAME_CODE,
-+            "A folder with the specified display name already exists.",
-+            None,
-+            FailureScope::Item,
-+        );
-+        match error {
-+            CoreError::Other(message) => {
-+                assert!(message.contains(DUPLICATE_NAME_CODE), "{message}");
-+            }
-+            other => panic!("expected CoreError::Other, got {other:?}"),
-+        }
-+    }
-+}
-diff --git a/crates/flectar-mail-core/src/graphmail/drafts.rs b/crates/flectar-mail-core/src/graphmail/drafts.rs
-new file mode 100644
---- /dev/null
-+++ b/crates/flectar-mail-core/src/graphmail/drafts.rs
-@@ -0,0 +1,128 @@
-+//! Drafts on the server: a draft of this device filed in the mailbox's
-+//! Drafts folder, and one taken away again.
-+//!
-+//! Graph has no way to replace a draft's MIME (`PATCH` cannot change the
-+//! message file), so a draft that is saved again is deleted first and made
-+//! anew; the caller does that. What is here is the two requests themselves.
-+//!
-+//! An upload is made idempotent by its `Message-ID`: a `POST /messages` whose
-+//! answer was lost may already have filed the draft, so before posting, the
-+//! Drafts folder is asked for a message with the same `Message-ID`. A retry
-+//! then adopts that draft instead of filing a second one.
-+
-+use super::{FailureScope, GraphMailApi};
-+use crate::error::{CoreError, Result};
-+use percent_encoding::utf8_percent_encode;
-+use reqwest::Method;
-+use serde_json::Value;
-+
-+/// Files `mime` (`POST .../messages`) as a draft and returns the id Graph
-+/// gave it. Graph files it in Drafts by itself. If Drafts already holds a
-+/// message with the same `Message-ID`, that one's id is returned instead of
-+/// filing the message again.
-+pub(crate) async fn upload(api: &GraphMailApi, mime: &[u8]) -> Result<String> {
-+    if mime.is_empty() {
-+        return Err(CoreError::Other("cannot upload an empty message".into()));
-+    }
-+    if let Some(message_id) = message_id_of(mime)
-+        && let Some(existing) = find_in_drafts(api, &message_id).await?
-+    {
-+        return Ok(existing);
-+    }
-+    let created = api
-+        .send_mime_json(
-+            Method::POST,
-+            api.url("messages"),
-+            mime,
-+            FailureScope::Mailbox,
-+        )
-+        .await?;
-+    created
-+        .get("id")
-+        .and_then(Value::as_str)
-+        .filter(|id| !id.is_empty())
-+        .map(str::to_owned)
-+        .ok_or_else(|| CoreError::Network("Microsoft Graph did not name the created draft".into()))
-+}
-+
-+/// Deletes the draft `id` for good (a draft is never in Deleted Items). A
-+/// draft another client already removed is gone, which is what was asked, so
-+/// a 404 is success.
-+pub(crate) async fn discard(api: &GraphMailApi, id: &str) -> Result<()> {
-+    let url = api.url(&format!("messages/{}", super::path_segment(id)?));
-+    match api.send_bare(Method::DELETE, url, FailureScope::Item).await {
-+        Ok(()) | Err(CoreError::NotFound(_)) => Ok(()),
-+        Err(error) => Err(error),
-+    }
-+}
-+
-+/// The Graph id of the draft in Drafts whose `Message-ID` is
-+/// `internet_message_id`, if there is one. Drafts is asked for by its
-+/// well-known name in the one request, as Sent Items is in `find_in_sent`.
-+async fn find_in_drafts(api: &GraphMailApi, internet_message_id: &str) -> Result<Option<String>> {
-+    let url = draft_lookup_url(&api.user_url(), internet_message_id)?;
-+    let Some(page) = api.get_json_if_present(&url).await? else {
-+        return Ok(None);
-+    };
-+    Ok(page
-+        .get("value")
-+        .and_then(Value::as_array)
-+        .and_then(|items| items.first())
-+        .and_then(|item| item.get("id"))
-+        .and_then(Value::as_str)
-+        .filter(|id| !id.is_empty())
-+        .map(str::to_owned))
-+}
-+
-+/// The `Message-ID` of the message file `mime`, with its angle brackets, as
-+/// the send path's `build_outgoing` writes it. `None` when the file cannot be
-+/// read or has no `Message-ID`; the upload then cannot be looked up first.
-+fn message_id_of(mime: &[u8]) -> Option<String> {
-+    crate::mime::parse_message(mime)
-+        .ok()
-+        .and_then(|parsed| parsed.headers.message_id)
-+}
-+
-+/// The lookup of one draft of the Drafts folder by its `Message-ID`. Built as
-+/// `sent_lookup_url` builds the Sent Items one: the id is taken with or
-+/// without its angle brackets, sits in an OData string literal (a quote is
-+/// doubled) in a filter that is percent-encoded whole.
-+fn draft_lookup_url(user_url: &str, internet_message_id: &str) -> Result<String> {
-+    let given = internet_message_id.trim();
-+    let unprefixed = given.strip_prefix('<').unwrap_or(given);
-+    let bare = unprefixed.strip_suffix('>').unwrap_or(unprefixed);
-+    if bare.is_empty()
-+        || given.len() > super::MAX_MESSAGE_ID_LEN
-+        || given.chars().any(char::is_control)
-+    {
-+        return Err(CoreError::Other(
-+            "the Message-ID to look for is empty, too long or has control characters".into(),
-+        ));
-+    }
-+    let filter = format!("internetMessageId eq '<{}>'", bare.replace('\'', "''"));
-+    Ok(format!(
-+        "{user_url}/mailFolders/drafts/messages?$filter={}&$select=id&$top=1",
-+        utf8_percent_encode(&filter, super::SEGMENT)
-+    ))
-+}
-+
-+#[cfg(test)]
-+mod tests {
-+    use super::*;
-+
-+    #[test]
-+    fn graph_draft_lookup_url_keeps_the_message_id_in_one_query_value() {
-+        let url = draft_lookup_url("https://graph.example/v1.0/users/m", "<a'b@example.test>")
-+            .expect("a lookup url");
-+        assert!(url.starts_with("https://graph.example/v1.0/users/m/mailFolders/drafts/messages?"));
-+        assert!(url.contains("internetMessageId%20eq%20%27%3Ca%27%27b%40example.test%3E%27"));
-+    }
-+
-+    #[test]
-+    fn graph_draft_message_id_is_read_from_the_file() {
-+        let mime = b"From: someone@example.test\r\nTo: other@example.test\r\nMessage-ID: <draft-1@example.test>\r\nSubject: x\r\n\r\nbody\r\n";
-+        // mail-parser hands the id over without its angle brackets; the
-+        // lookup adds them back, as Graph reports them.
-+        assert_eq!(message_id_of(mime).as_deref(), Some("draft-1@example.test"));
-+    }
-+}
 diff --git a/crates/flectar-mail-core/src/graphmail/search.rs b/crates/flectar-mail-core/src/graphmail/search.rs
 new file mode 100644
+index 0000000..428bc3f
 --- /dev/null
 +++ b/crates/flectar-mail-core/src/graphmail/search.rs
 @@ -0,0 +1,269 @@
@@ -1875,137 +2011,9 @@ new file mode 100644
 +        assert!(matches!(error, crate::error::CoreError::Network(_)));
 +    }
 +}
-diff --git a/crates/flectar-mail-core/src/db/migrations/078_graph_app_only.sql b/crates/flectar-mail-core/src/db/migrations/078_graph_app_only.sql
-new file mode 100644
---- /dev/null
-+++ b/crates/flectar-mail-core/src/db/migrations/078_graph_app_only.sql
-@@ -0,0 +1,124 @@
-+-- Microsoft Graph mail: an application signs in (client credentials, no
-+-- browser) to one mailbox and reads and writes it through the Graph REST
-+-- API. The account is provider 'microsoft', auth_kind 'oauth2', protocol
-+-- 'graph'; `username` is the mailbox (user principal name) and the
-+-- application registration lives in the credential store. Graph mail
-+-- needs no server host or port, so incoming_/smtp_ columns hold the
-+-- Graph origin only as a placeholder.
-+--
-+-- 'graph' joins the protocols accounts.mail_protocol allows, which takes a
-+-- rebuild of accounts; everything that depended on the old table is
-+-- recreated exactly as it was.
-+
-+CREATE TABLE accounts_new (
-+  id INTEGER PRIMARY KEY,
-+  email TEXT UNIQUE,
-+  display_name TEXT,
-+  provider TEXT CHECK (provider IN ('generic', 'gmail', 'microsoft')),
-+  auth_kind TEXT CHECK (auth_kind IN ('password', 'oauth2')),
-+  mail_protocol TEXT NOT NULL
-+    CHECK (mail_protocol IN ('gmail', 'graph', 'imap', 'jmap', 'pop3', 'local')),
-+  username TEXT,
-+  jmap_url TEXT NOT NULL DEFAULT '',
-+  jmap_account_id TEXT,
-+  incoming_host TEXT,
-+  incoming_port INTEGER CHECK (incoming_port BETWEEN 0 AND 65535),
-+  smtp_host TEXT,
-+  smtp_port INTEGER CHECK (smtp_port BETWEEN 0 AND 65535),
-+  sync_state TEXT NOT NULL DEFAULT 'idle',
-+  sync_error TEXT,
-+  created_at INTEGER NOT NULL,
-+  settings_json TEXT,
-+  sort_order INTEGER NOT NULL DEFAULT 0,
-+  avatar_url TEXT,
-+  can_create_top_level_mailbox INTEGER NOT NULL DEFAULT 1
-+    CHECK (can_create_top_level_mailbox IN (0, 1)),
-+  caught_up_at INTEGER,
-+  sync_retry_at INTEGER,
-+  sync_id TEXT
-+    CHECK (sync_id IS NULL OR (length(sync_id) = 32 AND sync_id NOT GLOB '*[^0-9a-f]*')),
-+  jmap_max_delayed_send INTEGER NOT NULL DEFAULT 0
-+    CHECK (jmap_max_delayed_send >= 0),
-+  name TEXT CHECK (name IS NULL OR length(name) > 0),
-+  CHECK ((provider = 'gmail') = (mail_protocol = 'gmail')),
-+  CHECK (provider <> 'microsoft' OR mail_protocol IN ('imap', 'graph')),
-+  CHECK (mail_protocol <> 'graph' OR provider = 'microsoft'),
-+  CHECK (mail_protocol NOT IN ('jmap', 'pop3') OR provider = 'generic'),
-+  CHECK ((mail_protocol = 'local') = (email IS NULL)),
-+  CHECK ((mail_protocol = 'local') = (provider IS NULL)),
-+  CHECK ((mail_protocol = 'local') = (auth_kind IS NULL)),
-+  CHECK ((mail_protocol = 'local') = (username IS NULL)),
-+  CHECK ((mail_protocol = 'local') = (incoming_host IS NULL)),
-+  CHECK ((mail_protocol = 'local') = (incoming_port IS NULL)),
-+  CHECK ((mail_protocol = 'local') = (smtp_host IS NULL)),
-+  CHECK ((mail_protocol = 'local') = (smtp_port IS NULL)),
-+  CHECK ((mail_protocol = 'local') = (settings_json IS NULL))
-+);
-+
-+INSERT INTO accounts_new (
-+  id, email, display_name, provider, auth_kind, mail_protocol, username,
-+  jmap_url, jmap_account_id, incoming_host, incoming_port, smtp_host,
-+  smtp_port, sync_state, sync_error, created_at, settings_json, sort_order,
-+  avatar_url, can_create_top_level_mailbox, caught_up_at, sync_retry_at,
-+  sync_id, jmap_max_delayed_send, name
-+)
-+SELECT
-+  id, email, display_name, provider, auth_kind, mail_protocol, username,
-+  jmap_url, jmap_account_id, incoming_host, incoming_port, smtp_host,
-+  smtp_port, sync_state, sync_error, created_at, settings_json, sort_order,
-+  avatar_url, can_create_top_level_mailbox, caught_up_at, sync_retry_at,
-+  sync_id, jmap_max_delayed_send, name
-+FROM accounts;
-+
-+-- Renaming the new table re-checks every view, and one reading the dropped
-+-- table would fail that check, so the view over accounts is recreated.
-+DROP VIEW directory_accounts;
-+DROP TABLE accounts;
-+ALTER TABLE accounts_new RENAME TO accounts;
-+
-+CREATE INDEX idx_accounts_sort_order ON accounts(sort_order, id);
-+CREATE UNIQUE INDEX idx_accounts_one_local ON accounts(mail_protocol)
-+  WHERE mail_protocol = 'local';
-+CREATE UNIQUE INDEX idx_accounts_sync_id ON accounts(sync_id)
-+  WHERE sync_id IS NOT NULL;
-+
-+CREATE TRIGGER contact_learning_account_created
-+AFTER INSERT ON accounts
-+BEGIN
-+  INSERT INTO contact_learning_state (account_id, outgoing_since, incoming_since)
-+  VALUES (
-+    NEW.id,
-+    0,
-+    CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)
-+  );
-+END;
-+
-+CREATE TRIGGER accounts_sync_id
-+AFTER INSERT ON accounts
-+WHEN NEW.sync_id IS NULL AND NEW.mail_protocol <> 'local'
-+BEGIN
-+  UPDATE accounts SET sync_id = lower(hex(randomblob(16))) WHERE id = NEW.id;
-+END;
-+
-+CREATE VIEW directory_accounts AS
-+SELECT o.entry_id AS contact_id, b.account_id
-+FROM carddav_objects o JOIN carddav_addressbooks b ON b.id = o.addressbook_id
-+WHERE o.entry_id IS NOT NULL
-+UNION ALL
-+SELECT e.id, a.id FROM contact_entries e CROSS JOIN accounts a
-+WHERE a.mail_protocol <> 'local'
-+  AND NOT EXISTS (SELECT 1 FROM carddav_objects o WHERE o.entry_id = e.id)
-+UNION ALL
-+SELECT -contact_id, account_id FROM contact_accounts;
-+
-+-- Graph identifies folders and messages by opaque ids and follows changes
-+-- with one delta link per folder.
-+ALTER TABLE folders ADD COLUMN graph_id TEXT;
-+ALTER TABLE folders ADD COLUMN graph_delta_link TEXT;
-+CREATE UNIQUE INDEX idx_folders_graph_id
-+  ON folders(account_id, graph_id) WHERE graph_id IS NOT NULL;
-+
-+ALTER TABLE messages ADD COLUMN graph_id TEXT;
-+ALTER TABLE messages ADD COLUMN graph_change_key TEXT;
-+CREATE INDEX idx_messages_graph_id
-+  ON messages(account_id, graph_id) WHERE graph_id IS NOT NULL;
 diff --git a/crates/flectar-mail-core/src/sync/graph/actions.rs b/crates/flectar-mail-core/src/sync/graph/actions.rs
 new file mode 100644
+index 0000000..23e8078
 --- /dev/null
 +++ b/crates/flectar-mail-core/src/sync/graph/actions.rs
 @@ -0,0 +1,1258 @@
@@ -3267,8 +3275,1030 @@ new file mode 100644
 +        assert_eq!(plan_for("append_sent"), Plan::Local);
 +    }
 +}
+diff --git a/crates/flectar-mail-core/src/sync/graph/actions/send.rs b/crates/flectar-mail-core/src/sync/graph/actions/send.rs
+new file mode 100644
+index 0000000..8c13155
+--- /dev/null
++++ b/crates/flectar-mail-core/src/sync/graph/actions/send.rs
+@@ -0,0 +1,589 @@
++//! Sending from a Graph account: a queued draft, and the read receipts that
++//! answer a request.
++//!
++//! The message goes out as the one RFC 5322 file the SMTP path builds, through
++//! `sendMail`. Graph answers `202 Accepted` without naming the message, and
++//! files a copy in the mailbox's Sent Items by itself, which sync brings in. So
++//! the draft becomes the Sent row exactly as the SMTP path does it (same
++//! Message-ID, original kept), with no Graph id yet: when sync meets the copy
++//! in Sent Items it links it to that row (see `ingest::local_copy_of_sent`)
++//! instead of adding a second one.
++
++use super::super::plan::ORIGINAL_SUFFIX;
++use super::tolerate_missing;
++use crate::db::repo;
++use crate::error::{CoreError, Result};
++use crate::events::CoreEvent;
++use crate::graphmail::GraphMailApi;
++use crate::models::{AccountConfig, SenderDeliveryStatus, now_ms, roles};
++use crate::queue::{Outgoing, build_outgoing, shared_outgoing};
++use crate::sync::engine::SyncCtx;
++use rusqlite::{OptionalExtension, params};
++use tokio::time::{Duration, Instant};
++
++/// How long to wait before each look in Sent Items for a message whose send
++/// ended without an answer. Exchange files the copy some seconds after it takes
++/// the message, so the looks are spaced out.
++const SENT_COPY_WAITS: [Duration; 3] = [
++    Duration::from_secs(3),
++    Duration::from_secs(8),
++    Duration::from_secs(20),
++];
++/// All the time the looks may take, whatever the requests add to the waits.
++const SENT_COPY_BUDGET: Duration = Duration::from_secs(45);
++
++/// Send the draft the `send` action names.
++pub(super) async fn send_draft(
++    ctx: &SyncCtx,
++    config: &AccountConfig,
++    api: &GraphMailApi,
++    action: &repo::actions::PendingAction,
++) -> Result<()> {
++    let Some(draft_id) = action.payload["draftId"].as_i64() else {
++        return Err(CoreError::NotFound("the draft of a queued send".into()));
++    };
++    let action_id = action.id;
++    let account_id = config.id;
++    // A note left by an earlier try belongs to that try: this one starts afresh.
++    if action.payload["smtpEndOfData"].as_bool() == Some(true) {
++        ctx.db
++            .write(move |conn| repo::actions::forget_end_of_data(conn, action_id))
++            .await?;
++    }
++    // A send queued before the account stopped sending fails for good.
++    if !config.sends_mail() {
++        return Err(CoreError::NotFound(format!(
++            "a way to send mail for {}",
++            config.email
++        )));
++    }
++    tracing::info!(account_id, draft_id, "graph send: starting");
++
++    // Another device's message, kept here as a draft: it goes out as that
++    // device built it, protected there if at all.
++    let shared = action.payload["asIs"].as_bool() == Some(true);
++    let outgoing = match action.payload["syncedSend"].as_str().filter(|_| shared) {
++        Some(sync_id) => shared_outgoing(&ctx.db, account_id, sync_id).await?,
++        None => build_outgoing(&ctx.db, &ctx.paths, account_id, draft_id).await?,
++    };
++    let Outgoing {
++        message_id: msg_id,
++        raw,
++        from,
++        recipients,
++        security_recipients,
++        ..
++    } = outgoing;
++    let raw = if shared {
++        raw
++    } else {
++        crate::mail_security::protect_draft(&ctx.db, account_id, draft_id, raw, security_recipients)
++            .await?
++    };
++    if recipients.is_empty() {
++        return Err(CoreError::NotFound("a recipient for the message".into()));
++    }
++
++    // Persist the exact protected MIME and the Message-ID before the request.
++    // A retry then sends the same message, so the copy in Sent Items can be
++    // recognized by its Message-ID. The file is the row's original for good
++    // (it becomes the Sent row's), named like the originals sync downloads.
++    let bare_id = msg_id.trim_matches(['<', '>']).to_owned();
++    let raw_path = ctx
++        .paths
++        .mail_dir(account_id)
++        .join(format!("{draft_id}.outgoing{ORIGINAL_SUFFIX}"));
++    crate::file_io::write_atomic(&raw_path, &raw, "outgoing MIME snapshot").await?;
++    let snapshot_path = raw_path.to_string_lossy().into_owned();
++    let stable_id = bare_id.clone();
++    let stored_path = snapshot_path.clone();
++    let recorded_previous = action.payload["previousOriginal"]
++        .as_str()
++        .map(str::to_owned);
++    // What the draft has before this send: the Graph id of a draft opened from
++    // the mailbox's own Drafts folder (sync may link the row to another id once
++    // the message is out, which must not be mistaken for it), and the original
++    // it had, which the snapshot replaces. Whether an earlier try got as far as
++    // the snapshot is read here too.
++    let (server_draft, previous_original, prepared_before) = ctx
++        .db
++        .write(move |conn| {
++            let (server_draft, previous): (Option<String>, Option<String>) = conn
++                .query_row(
++                    "SELECT graph_id, raw_path FROM messages WHERE id = ?1",
++                    params![draft_id],
++                    |row| Ok((row.get(0)?, row.get(1)?)),
++                )
++                .optional()?
++                .unwrap_or_default();
++            let prepared_before = previous.as_deref() == Some(stored_path.as_str());
++            // A retry finds the snapshot where the first try left it, so the
++            // original it replaced is remembered in the action.
++            let previous_original = previous.filter(|path| *path != stored_path);
++            if let Some(path) = &previous_original {
++                conn.execute(
++                    "UPDATE pending_actions SET payload = json_set(payload, '$.previousOriginal', ?2)
++                     WHERE id = ?1",
++                    params![action_id, path],
++                )?;
++            }
++            conn.execute(
++                "UPDATE messages SET message_id = ?2, raw_path = ?3 WHERE id = ?1",
++                params![draft_id, stable_id, stored_path],
++            )?;
++            Ok((
++                server_draft,
++                previous_original.or(recorded_previous),
++                prepared_before,
++            ))
++        })
++        .await?;
++
++    // Before anything is sent, Sent Items says whether this message went out
++    // already: a try that stopped before it could tell (the app quit, the
++    // answer was lost, the send was put off), or another of the user's devices
++    // that took the message over. A message that has been prepared or tried
++    // before is never sent again unblind, as a second copy can't be taken back.
++    // A lookup that fails stops the send, to be tried again later; a lookup
++    // that finds nothing is the all clear. Microsoft 365 files every message
++    // sent through it in Sent Items.
++    let must_look = action.payload["checkFirst"].as_bool() == Some(true)
++        || prepared_before
++        || action.attempts > 0;
++    let already_sent = if must_look {
++        in_sent_items(api, &bare_id).await?
++    } else {
++        false
++    };
++
++    if !already_sent {
++        // A draft this device filed in the mailbox's Drafts folder gives that
++        // copy up before the message goes out: a send whose local finish is
++        // lost then leaves a draft that lives only here, which sync settles by
++        // the copy in Sent Items. A copy the mailbox kept linked stays, and
++        // `finish_sent` removes it once the send has ended.
++        if let Some(graph_id) = server_draft.as_deref() {
++            match crate::graphmail::drafts::discard(api, graph_id).await {
++                Ok(()) | Err(CoreError::NotFound(_)) => {
++                    let id = graph_id.to_owned();
++                    ctx.db
++                        .write(move |conn| {
++                            conn.execute(
++                                "UPDATE messages
++                                 SET graph_id = NULL, graph_change_key = NULL
++                                 WHERE id = ?1 AND graph_id = ?2",
++                                params![draft_id, id],
++                            )?;
++                            Ok(())
++                        })
++                        .await?;
++                }
++                Err(error) => {
++                    tracing::warn!(
++                        account_id,
++                        draft_id,
++                        error = %error,
++                        "could not remove the draft from the mailbox before sending"
++                    );
++                }
++            }
++        }
++        // From here on Graph may take the message, whatever happens to this
++        // device: a note of that is saved first, to stable storage, so a send
++        // that stops before the answer comes, as when the app stops, is never
++        // sent again by itself (see `repo::actions::recover_inflight`).
++        ctx.db
++            .write_durable(move |tx| repo::actions::note_end_of_data(tx, action_id))
++            .await?;
++        tracing::info!(
++            account_id,
++            recipients = recipients.len(),
++            bytes = raw.len(),
++            "graph send: dispatching",
++        );
++        match api.send_mime(&raw).await {
++            Ok(()) => {}
++            Err(CoreError::SendUncertain(note)) => {
++                // The answer was lost. Sent Items says whether the message
++                // went out, once Exchange has filed its copy there; if it never
++                // shows, the message may still have gone out.
++                if !wait_for_sent_copy(api, &bare_id).await {
++                    return Err(CoreError::SendUncertain(note));
++                }
++                tracing::info!(account_id, draft_id, "graph send: the copy is in Sent Items");
++            }
++            Err(error) => {
++                // Auth, throttling, a refusal or no network: Graph didn't take
++                // the message, and the next try may send it.
++                let _ = ctx
++                    .db
++                    .write(move |conn| repo::actions::forget_end_of_data(conn, action_id))
++                    .await;
++                return Err(error);
++            }
++        }
++    }
++
++    // Best effort: after Graph took the message, failing here must not make
++    // the durable action retry and send the message twice.
++    let sender = from.clone();
++    if let Err(error) = ctx
++        .db
++        .write(move |conn| {
++            repo::sender_identities::record_delivery(
++                conn,
++                account_id,
++                &sender,
++                SenderDeliveryStatus::Confirmed,
++                None,
++            )
++        })
++        .await
++    {
++        tracing::warn!(account_id, error = %error, "could not record sender delivery outcome");
++    }
++    // The message is out. Filing it here is one transaction; if that fails the
++    // draft stays as it is (see `settle_unfiled`), never sent again.
++    let sent = SentMessage {
++        account_id,
++        action_id,
++        draft_id,
++        message_id: bare_id,
++        original_path: snapshot_path,
++        previous_original,
++        server_draft,
++    };
++    if let Err(error) = finish_sent(ctx, api, &sent, raw).await {
++        tracing::warn!(account_id, draft_id, error = %error, "sent, but could not file the draft locally");
++        settle_unfiled(ctx, &sent).await?;
++    }
++    tracing::info!(account_id, draft_id, "graph send: complete");
++    Ok(())
++}
++
++/// The message went out but this device could not turn its draft into the Sent
++/// row. The draft stays as it is, with the Message-ID it went out under (stored
++/// before the send): that is what sync matches the copy in Sent Items by, and
++/// sync then settles the draft as it would the row of a send it never saw
++/// finish. The action ends only if that still holds, so it is never sent again;
++/// otherwise nothing could tell this draft from a message that never went, and
++/// the send ends as one that may have gone out, for the user to check in Sent.
++async fn settle_unfiled(ctx: &SyncCtx, sent: &SentMessage) -> Result<()> {
++    let draft_id = sent.draft_id;
++    let message_id = sent.message_id.clone();
++    let settled = ctx
++        .db
++        .read(move |conn| {
++            // A draft that is gone has nothing left to settle.
++            Ok(conn.query_row(
++                "SELECT NOT EXISTS(SELECT 1 FROM messages WHERE id = ?1)
++                     OR EXISTS(SELECT 1 FROM messages WHERE id = ?1 AND message_id = ?2)",
++                params![draft_id, message_id],
++                |row| row.get::<_, bool>(0),
++            )?)
++        })
++        .await
++        .unwrap_or(false);
++    if settled {
++        Ok(())
++    } else {
++        Err(CoreError::SendUncertain(
++            "the message went out, but this device could not file it; check Sent before sending it again".into(),
++        ))
++    }
++}
++
++/// A message that went out.
++struct SentMessage {
++    account_id: i64,
++    action_id: i64,
++    draft_id: i64,
++    /// Its Message-ID without angle brackets, the form `mail-parser` yields.
++    message_id: String,
++    /// The file holding the message as it was sent.
++    original_path: String,
++    /// The file the draft had before the send, which the row no longer refers to.
++    previous_original: Option<String>,
++    /// The Graph id the draft had before the send (see `send_draft`).
++    server_draft: Option<String>,
++}
++
++/// What a finished send leaves to do outside its transaction.
++struct Finished {
++    thread_id: Option<i64>,
++    /// Originals nothing refers to any more.
++    unused_originals: Vec<String>,
++    staged_paths: Vec<String>,
++    /// The draft the mailbox itself still has, to remove.
++    server_draft: Option<String>,
++}
++
++/// Turn a draft into the row of the message that was sent from it, as the SMTP
++/// path does (`queue::send_action`): sent, read, in the Sent folder, dated
++/// `sent_at`, with no UID, and its composer leftovers gone. Whatever else the
++/// row says (its Message-ID, its original, its Graph id) is as it was.
++///
++/// This is only the local half, in the caller's transaction: it asks Graph
++/// nothing and settles no request. It is the same for a send this device saw
++/// finish and for one sync later finds in Sent Items under the draft's
++/// Message-ID.
++///
++/// - The row is updated, `drafts_meta` goes, the staged draft attachments are
++///   taken off it, the thread is recomputed, the row is indexed and its
++///   recipients are learned as contacts (once, whoever gets there first).
++/// - The draft's `send` actions that are still pending or in flight are done,
++///   and so are those that ended as "may have gone out" (`uncertain`): the
++///   message is known to have gone out now.
++///
++/// Returns the staged attachment paths the caller removes with
++/// `crate::remove_staged_attachment` once the transaction commits. A draft
++/// that isn't here any more gives none.
++pub(crate) fn finish_draft_as_sent(
++    tx: &rusqlite::Connection,
++    draft_id: i64,
++    sent_folder_id: i64,
++    sent_at: i64,
++) -> Result<Vec<String>> {
++    let Some(row) = repo::messages::get_row(tx, draft_id)? else {
++        return Ok(Vec::default());
++    };
++    tx.execute(
++        "UPDATE messages SET is_draft = 0, is_outgoing = 1, is_read = 1,
++                folder_id = ?2, uid = NULL, date = ?3
++         WHERE id = ?1",
++        params![draft_id, sent_folder_id, sent_at],
++    )?;
++    tx.execute(
++        "DELETE FROM drafts_meta WHERE message_id = ?1",
++        params![draft_id],
++    )?;
++    let staged_paths = repo::messages::take_draft_attachment_paths(tx, draft_id)?;
++    if let Some(thread_id) = row.thread_id {
++        repo::threads::recompute(tx, thread_id)?;
++    }
++    repo::search::index_message(tx, draft_id)?;
++    repo::contacts::record_sent_recipients(tx, row.account_id, draft_id, sent_at)?;
++    let mut stmt = tx.prepare(
++        "SELECT id FROM pending_actions
++         WHERE message_id = ?1 AND kind = 'send'
++           AND (state IN ('pending', 'inflight')
++                OR (state = 'failed' AND json_extract(payload, '$.uncertain') = 1))",
++    )?;
++    let sends = stmt
++        .query_map(params![draft_id], |row| row.get::<_, i64>(0))?
++        .collect::<rusqlite::Result<Vec<_>>>()?;
++    drop(stmt);
++    for action_id in sends {
++        repo::actions::set_state(tx, action_id, "done", None)?;
++    }
++    Ok(staged_paths)
++}
++
++/// The message went out: the draft becomes the row of the message sent, and
++/// its action ends, in one commit. A restart then never sends it again.
++///
++/// The row is made as the SMTP path makes it (`queue::send_action`): sent, read,
++/// in Sent, dated now, with the Message-ID and original of what went out. It has
++/// no Graph id, which tells sync that the copy Exchange keeps in Sent Items is
++/// the server side of this row. Where that copy is here already (a sync met it
++/// before the send was seen to finish), the draft goes instead, as a second row
++/// would show the message twice.
++async fn finish_sent(
++    ctx: &SyncCtx,
++    api: &GraphMailApi,
++    sent: &SentMessage,
++    raw: Vec<u8>,
++) -> Result<()> {
++    let SentMessage {
++        account_id,
++        action_id,
++        draft_id,
++        ..
++    } = *sent;
++    let message_id = sent.message_id.clone();
++    let original_path = sent.original_path.clone();
++    let draft_server_id = sent.server_draft.clone();
++    let sent_at = now_ms();
++    let finished = ctx
++        .db
++        .write(move |conn| {
++            let tx = conn.transaction()?;
++            let Some(row) = repo::messages::get_row(&tx, draft_id)? else {
++                // The draft was deleted while the message went out.
++                repo::actions::set_state(&tx, action_id, "done", None)?;
++                tx.commit()?;
++                return Ok(Finished {
++                    thread_id: None,
++                    unused_originals: vec![original_path],
++                    staged_paths: Vec::default(),
++                    server_draft: draft_server_id,
++                });
++            };
++            let current_id: Option<String> = tx.query_row(
++                "SELECT graph_id FROM messages WHERE id = ?1",
++                params![draft_id],
++                |row| row.get(0),
++            )?;
++            // Only an id the draft already had names a draft in the mailbox. One
++            // that sync linked to the row since is the Sent Items copy, which
++            // stays.
++            let server_draft = draft_server_id.filter(|id| current_id.as_ref() == Some(id));
++            let sent_folder = repo::folders::by_role(&tx, account_id, roles::SENT)?.map(|f| f.id);
++            let copy_is_here: bool = tx.query_row(
++                "SELECT EXISTS(
++                   SELECT 1 FROM messages m JOIN folders f ON f.id = m.folder_id
++                   WHERE m.account_id = ?1 AND m.message_id = ?2 AND m.graph_id IS NOT NULL
++                     AND m.id <> ?3 AND f.role = 'sent'
++                 )",
++                params![account_id, message_id, draft_id],
++                |row| row.get(0),
++            )?;
++            let mut unused_originals: Vec<String> = Vec::with_capacity(2);
++            let staged_paths = match sent_folder.filter(|_| !copy_is_here) {
++                Some(sent_folder) => {
++                    // The Message-ID and the original were stored before the
++                    // send; they are set again so the row is right whatever
++                    // happened to it since. A draft that was the mailbox's own
++                    // gives up its id: the row now waits for the id of the copy
++                    // in Sent Items.
++                    tx.execute(
++                        "UPDATE messages SET message_id = ?2, raw_path = ?3,
++                                graph_id = CASE WHEN ?4 THEN NULL ELSE graph_id END,
++                                graph_change_key =
++                                    CASE WHEN ?4 THEN NULL ELSE graph_change_key END
++                         WHERE id = ?1",
++                        params![draft_id, message_id, original_path, server_draft.is_some()],
++                    )?;
++                    // The row keeps the body the composer stored, and a body
++                    // that is there is what stops sync from storing the copy's
++                    // over it. A row without one (a message another device
++                    // scheduled) gets it from what was sent.
++                    let has_body: bool = tx.query_row(
++                        "SELECT EXISTS(
++                           SELECT 1 FROM messages m JOIN message_bodies b ON b.message_id = m.id
++                           WHERE m.id = ?1 AND m.body_state = 'cached'
++                         )",
++                        params![draft_id],
++                        |row| row.get(0),
++                    )?;
++                    if !has_body {
++                        let parsed = crate::sync::ingest::parse_or_text(&raw);
++                        crate::sync::ingest::store_body(&tx, draft_id, &original_path, &parsed)?;
++                    }
++                    finish_draft_as_sent(&tx, draft_id, sent_folder, sent_at)?
++                }
++                None => {
++                    // Sent Items brings the message in by itself.
++                    repo::contacts::record_sent_recipients(&tx, account_id, draft_id, sent_at)?;
++                    let staged_paths = repo::messages::take_draft_attachment_paths(&tx, draft_id)?;
++                    repo::messages::delete(&tx, draft_id)?;
++                    if let Some(thread_id) = row.thread_id {
++                        repo::threads::recompute(&tx, thread_id)?;
++                    }
++                    unused_originals.push(original_path);
++                    staged_paths
++                }
++            };
++            // Delivery and its completion commit together. This narrows the
++            // unavoidable window between the request and SQLite, and keeps a
++            // restart from sending the message again.
++            repo::actions::set_state(&tx, action_id, "done", None)?;
++            tx.commit()?;
++            Ok(Finished {
++                thread_id: row.thread_id,
++                unused_originals,
++                staged_paths,
++                server_draft,
++            })
++        })
++        .await?;
++
++    for path in finished.staged_paths {
++        crate::remove_staged_attachment(&ctx.paths.draft_attachments_dir(), &path).await;
++    }
++    for path in finished.unused_originals {
++        let _ = tokio::fs::remove_file(path).await;
++    }
++    // The original the draft had before the snapshot replaced it (a draft that
++    // came from the mailbox's Drafts folder has one) is nothing's now.
++    if let Some(path) = sent
++        .previous_original
++        .as_ref()
++        .filter(|path| **path != sent.original_path)
++    {
++        let _ = tokio::fs::remove_file(path).await;
++    }
++    if let Some(graph_id) = finished.server_draft {
++        // Best effort: a draft left in the mailbox is a nuisance, not a reason
++        // to send the message again.
++        if let Err(error) = tolerate_missing(api.delete_message(&graph_id).await) {
++            tracing::warn!(account_id, error = %error, "could not remove the sent draft from the mailbox");
++        }
++    }
++    if let Some(thread_id) = finished.thread_id {
++        ctx.bus.emit(CoreEvent::MailUpdated {
++            thread_ids: vec![thread_id],
++        });
++    }
++    Ok(())
++}
++
++/// Whether Sent Items holds the message with this Message-ID: one exact
++/// lookup, which the mailbox answers from its own index, not from what sync
++/// has kept here.
++async fn in_sent_items(api: &GraphMailApi, message_id: &str) -> Result<bool> {
++    Ok(api.find_in_sent(message_id).await?.is_some())
++}
++
++/// Look in Sent Items for a message whose send ended without an answer, a few
++/// times and later each time: Exchange files its copy there some seconds after
++/// it takes the message, so a first look that comes up empty says little. A look
++/// that fails counts as one that finds nothing. False once the budget is spent.
++async fn wait_for_sent_copy(api: &GraphMailApi, message_id: &str) -> bool {
++    let started = Instant::now();
++    for wait in SENT_COPY_WAITS {
++        if started.elapsed() + wait > SENT_COPY_BUDGET {
++            break;
++        }
++        tokio::time::sleep(wait).await;
++        if matches!(in_sent_items(api, message_id).await, Ok(true)) {
++            return true;
++        }
++    }
++    false
++}
++
++/// Send the read receipt `action` agreed to. Graph keeps no mark for an
++/// answered request, so only the receipt goes, from the address the message
++/// reached.
++pub(super) async fn read_receipt(
++    ctx: &SyncCtx,
++    config: &AccountConfig,
++    api: &GraphMailApi,
++    action: &repo::actions::PendingAction,
++) -> Result<()> {
++    let (Some(message_id), true) = (
++        action.message_id,
++        action.payload["send"].as_bool() == Some(true),
++    ) else {
++        return Ok(());
++    };
++    let user_agreed = action.payload["userAgreed"].as_bool().unwrap_or(false);
++    let Some(receipt) =
++        crate::read_receipts::prepare(ctx, config.id, message_id, user_agreed).await?
++    else {
++        return Ok(());
++    };
++    match api.send_mime(&receipt.raw).await {
++        // A second receipt would only annoy the sender; a lost one costs
++        // nothing, so one that may have gone is not sent again.
++        Err(CoreError::SendUncertain(_)) => {
++            tracing::warn!(
++                account_id = config.id,
++                "read receipt outcome unknown; not sending it again"
++            );
++            Ok(())
++        }
++        other => other,
++    }
++}
+diff --git a/crates/flectar-mail-core/src/sync/graph/failures.rs b/crates/flectar-mail-core/src/sync/graph/failures.rs
+new file mode 100644
+index 0000000..6831297
+--- /dev/null
++++ b/crates/flectar-mail-core/src/sync/graph/failures.rs
+@@ -0,0 +1,156 @@
++//! What the sync of a Graph account remembers of messages it couldn't
++//! download. The records live in `sync_failures` (the header stage, which
++//! IMAP uses for the same purpose), keyed by the folder and a number made of
++//! the message's Graph id (see [`plan::failure_key`]) since Graph has no UIDs.
++//!
++//! A record of a failure that will come again (see
++//! [`plan::is_deterministic_failure`]) counts toward giving up. Once the
++//! count is reached, the record is a tombstone: it is kept, so the folder's
++//! delta link may move past the message without the message being forgotten,
++//! and the message is tried again only when its turn comes (see
++//! [`plan::standing`]). Failures that are about the moment never count.
++
++use super::plan;
++use crate::error::Result;
++use rusqlite::{Connection, OptionalExtension, params};
++use std::collections::{HashMap, HashSet};
++
++/// A message's record, as far as a round needs it.
++#[derive(Debug, Clone, Copy)]
++pub(super) struct Record {
++    pub attempts: i64,
++    pub retry_at: Option<i64>,
++    pub tried_at: i64,
++}
++
++/// The records of a folder, by the key of the message.
++pub(super) fn of_folder(conn: &Connection, folder_id: i64) -> Result<HashMap<i64, Record>> {
++    let mut stmt = conn.prepare(
++        "SELECT uid, attempts, next_retry_at, updated_at FROM sync_failures
++         WHERE folder_id = ?1 AND stage = 'header' AND uid IS NOT NULL",
++    )?;
++    let rows = stmt
++        .query_map(params![folder_id], |row| {
++            Ok((
++                row.get::<_, i64>(0)?,
++                Record {
++                    attempts: row.get(1)?,
++                    retry_at: row.get(2)?,
++                    tried_at: row.get(3)?,
++                },
++            ))
++        })?
++        .collect::<rusqlite::Result<HashMap<_, _>>>()?;
++    Ok(rows)
++}
++
++/// Notes that a message failed once more. Returns the count of failures that
++/// count, which is [`plan::GIVE_UP_AFTER`] or more for a message given up on.
++pub(super) fn record(
++    conn: &Connection,
++    folder_id: i64,
++    key: i64,
++    error: &str,
++    deterministic: bool,
++    now_ms: i64,
++) -> Result<i64> {
++    let previous: Option<(i64, Option<i64>)> = conn
++        .query_row(
++            "SELECT attempts, next_retry_at FROM sync_failures
++             WHERE folder_id = ?1 AND stage = 'header' AND uid = ?2",
++            params![folder_id, key],
++            |row| Ok((row.get(0)?, row.get(1)?)),
++        )
++        .optional()?;
++    let (attempts, retry_at) = plan::after_failure(previous, deterministic, now_ms);
++    conn.execute(
++        "INSERT INTO sync_failures (
++             account_id, stage, folder_id, uid, attempts, next_retry_at, last_error,
++             created_at, updated_at
++         )
++         SELECT account_id, 'header', id, ?2, ?3, ?4, ?5, ?6, ?6
++         FROM folders WHERE id = ?1
++         ON CONFLICT(folder_id, uid) WHERE stage = 'header' DO UPDATE SET
++             attempts = excluded.attempts,
++             next_retry_at = excluded.next_retry_at,
++             last_error = excluded.last_error,
++             updated_at = excluded.updated_at",
++        params![folder_id, key, attempts, retry_at, error, now_ms],
++    )?;
++    Ok(attempts)
++}
++
++/// The message is here, or gone from the server: nothing is left to retry.
++pub(super) fn clear_message(conn: &Connection, folder_id: i64, key: i64) -> Result<()> {
++    conn.execute(
++        "DELETE FROM sync_failures
++         WHERE folder_id = ?1 AND stage = 'header' AND uid = ?2",
++        params![folder_id, key],
++    )?;
++    Ok(())
++}
++
++/// A round of the folder ended with everything in place: failures that
++/// haven't been given up on belong to messages that are gone since, or the
++/// round would have stored them. Tombstones stay.
++pub(super) fn clear_open(conn: &Connection, folder_id: i64) -> Result<()> {
++    conn.execute(
++        "DELETE FROM sync_failures
++         WHERE folder_id = ?1 AND stage = 'header' AND attempts < ?2",
++        params![folder_id, plan::GIVE_UP_AFTER],
++    )?;
++    Ok(())
++}
++
++/// A fresh read of the folder named every message it has, and `seen` holds
++/// their keys: a tombstone of a message it didn't name is of a message that
++/// is gone, and goes with it. Returns how many went.
++pub(super) fn prune_tombstones(
++    conn: &Connection,
++    folder_id: i64,
++    seen: &HashSet<i64>,
++) -> Result<usize> {
++    let mut stmt = conn.prepare(
++        "SELECT uid FROM sync_failures
++         WHERE folder_id = ?1 AND stage = 'header' AND attempts >= ?2 AND uid IS NOT NULL",
++    )?;
++    let gone: Vec<i64> = stmt
++        .query_map(params![folder_id, plan::GIVE_UP_AFTER], |row| row.get(0))?
++        .collect::<rusqlite::Result<Vec<_>>>()?
++        .into_iter()
++        .filter(|key| !seen.contains(key))
++        .collect();
++    drop(stmt);
++    for key in &gone {
++        clear_message(conn, folder_id, *key)?;
++    }
++    Ok(gone.len())
++}
++
++/// Whether a message of the folder that was given up on may be tried again
++/// now (its turn came, or someone asked and it wasn't tried just now). The
++/// folder is then read again from its start, since its feed won't name the
++/// message.
++pub(super) fn retry_due(
++    conn: &Connection,
++    folder_id: i64,
++    now_ms: i64,
++    asked: bool,
++) -> Result<bool> {
++    Ok(of_folder(conn, folder_id)?.values().any(|record| {
++        record.attempts >= plan::GIVE_UP_AFTER
++            && plan::standing(record.attempts, record.retry_at, record.tried_at, now_ms, asked)
++                == plan::Standing::Open
++    }))
++}
++
++/// How many of the account's messages couldn't be downloaded and haven't
++/// been since: failures that count, failures that don't, and tombstones.
++pub(super) fn outstanding(conn: &Connection, account_id: i64) -> Result<usize> {
++    let count: i64 = conn.query_row(
++        "SELECT COUNT(*) FROM sync_failures WHERE account_id = ?1 AND stage = 'header'",
++        params![account_id],
++        |row| row.get(0),
++    )?;
++    Ok(usize::try_from(count).unwrap_or_default())
++}
+diff --git a/crates/flectar-mail-core/src/sync/graph/folders.rs b/crates/flectar-mail-core/src/sync/graph/folders.rs
+new file mode 100644
+index 0000000..cab92cb
+--- /dev/null
++++ b/crates/flectar-mail-core/src/sync/graph/folders.rs
+@@ -0,0 +1,258 @@
++//! The folders of a Graph account: the listing the server gives is mirrored
++//! into the `folders` table, which also keeps each folder's delta link.
++
++use super::plan;
++use crate::db::repo;
++use crate::error::Result;
++use crate::graphmail::GraphMailApi;
++use crate::sync::engine::SyncCtx;
++use rusqlite::{OptionalExtension, Transaction, params};
++use std::collections::{HashMap, HashSet};
++
++/// A folder a cycle follows, as the listing and the table describe it.
++#[derive(Debug, Clone)]
++pub(super) struct Listed {
++    pub folder_id: i64,
++    pub graph_id: String,
++    pub path: String,
++    pub role: Option<&'static str>,
++    /// Where the folder's next round continues from; `None` before its
++    /// first round.
++    pub delta_link: Option<String>,
++    /// What the server counted in the folder when it was listed.
++    pub total: i64,
++    pub unread: i64,
++}
++
++/// Mirrors the mailbox's folders into the account and returns those to
++/// follow, the Inbox first. A folder the server no longer lists keeps its row
++/// when mail is still filed there, marked as gone from the server.
++pub(super) async fn sync_folders(
++    ctx: &SyncCtx,
++    account_id: i64,
++    api: &GraphMailApi,
++) -> Result<Vec<Listed>> {
++    let listing = api.list_folders().await?;
++    let (followed, changed) = ctx
++        .db
++        .write(move |conn| {
++            let tx = conn.transaction()?;
++            let outcome = apply_listing(&tx, account_id, &listing)?;
++            tx.commit()?;
++            Ok(outcome)
++        })
++        .await?;
++    if changed {
++        // The sidebar draws the folders from the table.
++        ctx.bus
++            .emit(crate::events::CoreEvent::MailUpdated { thread_ids: vec![] });
++    }
++    Ok(followed)
++}
++
++struct Row {
++    id: i64,
++    graph_id: Option<String>,
++    path: String,
++    role: Option<String>,
++    parent_id: Option<i64>,
++    missing: bool,
++}
++
++/// The table's side of [`sync_folders`]. Returns the folders to follow and
++/// whether the listing changed what the account shows.
++fn apply_listing(
++    tx: &Transaction,
++    account_id: i64,
++    listing: &[crate::graphmail::GraphFolder],
++) -> Result<(Vec<Listed>, bool)> {
++    let paths = plan::folder_paths(listing);
++    let mut rows = {
++        let mut stmt = tx.prepare(
++            "SELECT id, graph_id, path, role, parent_id, missing_on_server FROM folders
++             WHERE account_id = ?1",
++        )?;
++        stmt.query_map(params![account_id], |row| {
++            Ok(Row {
++                id: row.get(0)?,
++                graph_id: row.get(1)?,
++                path: row.get(2)?,
++                role: row.get(3)?,
++                parent_id: row.get(4)?,
++                missing: row.get::<_, i64>(5)? != 0,
++            })
++        })?
++        .collect::<rusqlite::Result<Vec<_>>>()?
++    };
++    let mut changed = false;
++    let mut local_ids: HashMap<&str, i64> = HashMap::new();
++    let mut followed: Vec<Listed> = Vec::with_capacity(listing.len());
++    // Hidden and bookkeeping folders are neither kept nor reported missing.
++    let mut listed_ids: HashSet<&str> = HashSet::new();
++    for folder in listing {
++        listed_ids.insert(folder.id.as_str());
++        let path = &paths[&folder.id];
++        if !plan::syncs(folder, path) {
++            continue;
++        }
++        let role = plan::role_for(folder.well_known.as_deref());
++        // Every listed folder may take children (Exchange allows subfolders
++        // under Inbox); only a folder the account made itself may be renamed
++        // or deleted.
++        let renamable = i64::from(role.is_none());
++        let parent_id = folder
++            .parent_id
++            .as_deref()
++            .and_then(|parent| local_ids.get(parent).copied());
++        let existing = rows
++            .iter()
++            .position(|row| row.graph_id.as_deref() == Some(folder.id.as_str()))
++            // A row of this account that no server folder owns yet takes the
++            // folder with the same path, such as one made before the first
++            // listing.
++            .or_else(|| {
++                rows.iter()
++                    .position(|row| row.graph_id.is_none() && row.path == *path)
++            });
++        let folder_id = match existing {
++            Some(index) => {
++                let row = &mut rows[index];
++                let moved = row.path != *path
++                    || row.role.as_deref() != role
++                    || row.parent_id != parent_id
++                    || row.missing;
++                if row.path != *path {
++                    // The path may belong to a row that is about to take
++                    // another one, or to one the server no longer has.
++                    let id = row.id;
++                    tx.execute(
++                        "UPDATE folders SET path = path || ' [moved ' || id || ']'
++                         WHERE account_id = ?1 AND path = ?2 AND id <> ?3",
++                        params![account_id, path, id],
++                    )?;
++                }
++                tx.execute(
++                    "UPDATE folders
++                     SET graph_id = ?2, path = ?3, delimiter = '/', role = ?4,
++                         detected_role = ?4, parent_id = ?5, selectable = 1,
++                         can_create_children = 1, can_rename = ?6, can_delete = ?6,
++                         missing_on_server = 0
++                     WHERE id = ?1",
++                    params![row.id, folder.id, path, role, parent_id, renamable],
++                )?;
++                row.graph_id = Some(folder.id.clone());
++                row.path = path.clone();
++                row.role = role.map(str::to_owned);
++                row.parent_id = parent_id;
++                row.missing = false;
++                changed |= moved;
++                row.id
++            }
++            None => {
++                // A leftover under another name never blocks a new folder.
++                tx.execute(
++                    "UPDATE folders SET path = path || ' [moved ' || id || ']'
++                     WHERE account_id = ?1 AND path = ?2",
++                    params![account_id, path],
++                )?;
++                tx.execute(
++                    "INSERT INTO folders (account_id, parent_id, path, delimiter, role,
++                                          detected_role, selectable, can_create_children,
++                                          can_rename, can_delete, graph_id)
++                     VALUES (?1, ?2, ?3, '/', ?4, ?4, 1, 1, ?6, ?6, ?5)",
++                    params![account_id, parent_id, path, role, folder.id, renamable],
++                )?;
++                let id = tx.last_insert_rowid();
++                rows.push(Row {
++                    id,
++                    graph_id: Some(folder.id.clone()),
++                    path: path.clone(),
++                    role: role.map(str::to_owned),
++                    parent_id,
++                    missing: false,
++                });
++                changed = true;
++                id
++            }
++        };
++        local_ids.insert(folder.id.as_str(), folder_id);
++        let delta_link: Option<String> = tx
++            .query_row(
++                "SELECT graph_delta_link FROM folders WHERE id = ?1",
++                params![folder_id],
++                |row| row.get(0),
++            )
++            .optional()?
++            .flatten();
++        followed.push(Listed {
++            folder_id,
++            graph_id: folder.id.clone(),
++            path: path.clone(),
++            role,
++            delta_link,
++            total: folder.total_items,
++            unread: folder.unread_items,
++        });
++    }
++
++    // Folders the server no longer has. Their mail stays until the user
++    // decides about it; a folder without mail goes.
++    for row in rows
++        .iter()
++        .filter(|row| !row.missing)
++        .filter(|row| {
++            row.graph_id
++                .as_deref()
++                .is_some_and(|graph_id| !listed_ids.contains(graph_id))
++        })
++    {
++        let holds_mail: bool = tx.query_row(
++            "SELECT EXISTS(SELECT 1 FROM messages WHERE folder_id = ?1)",
++            params![row.id],
++            |r| r.get(0),
++        )?;
++        if holds_mail {
++            tx.execute(
++                "UPDATE folders SET missing_on_server = 1, graph_delta_link = NULL
++                 WHERE id = ?1",
++                params![row.id],
++            )?;
++        } else {
++            tx.execute("DELETE FROM folders WHERE id = ?1", params![row.id])?;
++        }
++        changed = true;
++    }
++    followed.sort_by_key(|folder| plan::sync_rank(folder.role));
++    Ok((followed, changed))
++}
++
++/// Remembers where a folder's next round starts (a link as `plan::encode_link`
++/// makes it), or forgets it so that the next round starts over: the server no
++/// longer has the state a link names, or the mail history grew.
++pub(super) fn set_delta_link(
++    tx: &rusqlite::Connection,
++    folder_id: i64,
++    link: Option<&str>,
++) -> Result<()> {
++    tx.execute(
++        "UPDATE folders SET graph_delta_link = ?2 WHERE id = ?1",
++        params![folder_id, link],
++    )?;
++    Ok(())
++}
++
++/// A round of the folder completed: its mail is all here, and the counts the
++/// server gave for it tell how much unread mail is kept only there. Returns
++/// whether that changed.
++pub(super) fn note_caught_up(conn: &rusqlite::Connection, folder: &Listed) -> Result<bool> {
++    conn.execute(
++        "UPDATE folders SET backfill_done = 1 WHERE id = ?1 AND backfill_done = 0",
++        params![folder.folder_id],
++    )?;
++    repo::folders::set_server_counts(
++        conn,
++        folder.folder_id,
++        Some(folder.total),
++        Some(folder.unread),
++    )
++}
 diff --git a/crates/flectar-mail-core/src/sync/graph/ingest.rs b/crates/flectar-mail-core/src/sync/graph/ingest.rs
 new file mode 100644
+index 0000000..06845bd
 --- /dev/null
 +++ b/crates/flectar-mail-core/src/sync/graph/ingest.rs
 @@ -0,0 +1,943 @@
@@ -4215,647 +5245,9 @@ new file mode 100644
 +        });
 +    }
 +}
-diff --git a/crates/flectar-mail-core/src/sync/graph/plan.rs b/crates/flectar-mail-core/src/sync/graph/plan.rs
-new file mode 100644
---- /dev/null
-+++ b/crates/flectar-mail-core/src/sync/graph/plan.rs
-@@ -0,0 +1,425 @@
-+//! The decisions of a Graph sync that need neither the database nor the
-+//! network: where a folder lives locally, which folders are worth syncing,
-+//! what a change of a message's flags does to the local row, and when a
-+//! round of a folder's change feed may be remembered. Kept apart so they can
-+//! be tested without a mailbox.
-+
-+use crate::error::CoreError;
-+use crate::graphmail::GraphFolder;
-+use crate::models::roles;
-+use std::collections::{HashMap, HashSet};
-+
-+/// Stands in for "/" inside one folder's name, so that a name can't change
-+/// where the folder sits in the tree its path draws. It looks the same.
-+const SLASH_LOOK_ALIKE: char = '\u{2215}';
-+/// A chain of parents longer than this is a loop, or a mailbox nobody reads.
-+const MAX_DEPTH: usize = 16;
-+/// The top-level folder Exchange files its own sync logs under.
-+const SYNC_ISSUES: &str = "sync issues";
-+
-+/// The role a folder of an account gets from Graph's well-known name for it.
-+pub fn role_for(well_known: Option<&str>) -> Option<&'static str> {
-+    match well_known?.to_ascii_lowercase().as_str() {
-+        "inbox" => Some(roles::INBOX),
-+        "sentitems" => Some(roles::SENT),
-+        "drafts" => Some(roles::DRAFTS),
-+        "deleteditems" => Some(roles::TRASH),
-+        "junkemail" => Some(roles::SPAM),
-+        "archive" => Some(roles::ARCHIVE),
-+        _ => None,
-+    }
-+}
-+
-+/// The local path of every folder, by Graph id: the names of its parents and
-+/// its own joined by "/". Paths are unique per account, which this keeps by
-+/// telling apart two folders that would share one (Exchange itself refuses
-+/// equal names among siblings, but a name may hold a "/").
-+///
-+/// A folder whose parent isn't listed (a deeper level than the listing goes,
-+/// or a parent that was left out) stands at the top.
-+pub fn folder_paths(folders: &[GraphFolder]) -> HashMap<String, String> {
-+    let by_id: HashMap<&str, &GraphFolder> = folders
-+        .iter()
-+        .map(|folder| (folder.id.as_str(), folder))
-+        .collect();
-+    let mut paths = HashMap::new();
-+    let mut taken = HashSet::<String>::new();
-+    for folder in folders {
-+        let mut names = vec![segment(&folder.display_name)];
-+        let mut seen = HashSet::from([folder.id.as_str()]);
-+        let mut parent = folder.parent_id.as_deref();
-+        while let Some(id) = parent
-+            && names.len() < MAX_DEPTH
-+            && seen.insert(id)
-+            && let Some(above) = by_id.get(id)
-+        {
-+            names.push(segment(&above.display_name));
-+            parent = above.parent_id.as_deref();
-+        }
-+        names.reverse();
-+        let wanted = names.join("/");
-+        let mut path = wanted.clone();
-+        let mut suffix = 1;
-+        while !taken.insert(path.to_lowercase()) {
-+            let short: String = folder.id.chars().rev().take(8).collect();
-+            path = if suffix == 1 {
-+                format!("{wanted} [{short}]")
-+            } else {
-+                format!("{wanted} [{short}] {suffix}")
-+            };
-+            suffix += 1;
-+        }
-+        paths.insert(folder.id.clone(), path);
-+    }
-+    paths
-+}
-+
-+fn segment(display_name: &str) -> String {
-+    let name = display_name.trim().replace('/', &SLASH_LOOK_ALIKE.to_string());
-+    if name.is_empty() {
-+        "(unnamed)".to_owned()
-+    } else {
-+        name
-+    }
-+}
-+
-+/// Whether the account keeps a folder and follows its changes. Hidden
-+/// folders are Exchange's own bookkeeping, the Outbox holds mail only for the
-+/// moment before Exchange sends it, and Sync Issues (with what it holds) is a
-+/// log. `path` is the folder's local path (see [`folder_paths`]).
-+pub fn syncs(folder: &GraphFolder, path: &str) -> bool {
-+    if folder.hidden {
-+        return false;
-+    }
-+    if folder
-+        .well_known
-+        .as_deref()
-+        .is_some_and(|name| name.eq_ignore_ascii_case("outbox"))
-+    {
-+        return false;
-+    }
-+    let top = path.split('/').next().unwrap_or_default();
-+    !top.eq_ignore_ascii_case(SYNC_ISSUES)
-+}
-+
-+/// Where a folder stands in a cycle's order: the Inbox first, so new mail
-+/// shows soonest, then Sent and Drafts, other folders, and last what the
-+/// user rarely opens.
-+pub fn sync_rank(role: Option<&str>) -> u8 {
-+    match role {
-+        Some(roles::INBOX) => 0,
-+        Some(roles::SENT | roles::DRAFTS) => 1,
-+        None => 2,
-+        Some(roles::ARCHIVE) => 3,
-+        Some(_) => 4,
-+    }
-+}
-+
-+/// The two flags Graph tells about a message and this device keeps.
-+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-+pub struct Flags {
-+    pub is_read: bool,
-+    pub is_starred: bool,
-+}
-+
-+/// Flags the user changed here that the server hasn't been told of yet. The
-+/// local value stands until the queued action has run: the server's value is
-+/// the one from before it.
-+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-+pub struct PendingFlags {
-+    pub read: bool,
-+    pub starred: bool,
-+}
-+
-+/// What the server's `remote` flags change in a row holding `local` ones, or
-+/// `None` when nothing does. A flag the user changed meanwhile keeps its
-+/// local value; the other still follows the server, since the feed won't
-+/// tell of that change again.
-+pub fn reconcile_flags(local: Flags, remote: Flags, pending: PendingFlags) -> Option<Flags> {
-+    let merged = Flags {
-+        is_read: if pending.read {
-+            local.is_read
-+        } else {
-+            remote.is_read
-+        },
-+        is_starred: if pending.starred {
-+            local.is_starred
-+        } else {
-+            remote.is_starred
-+        },
-+    };
-+    (merged != local).then_some(merged)
-+}
-+
-+/// What one round of a folder's change feed did, to tell whether it may be
-+/// remembered.
-+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-+pub struct RoundTally {
-+    pub stored: usize,
-+    pub updated: usize,
-+    pub removed: usize,
-+    /// Messages the feed named that couldn't be downloaded or stored, and
-+    /// that this round hasn't given up on: the round runs again.
-+    pub failed: usize,
-+    /// Messages this round gave up on, whose failure is now kept for good
-+    /// (see [`after_failure`]).
-+    pub given_up: usize,
-+    /// Messages given up on earlier, left alone until their turn to be tried
-+    /// again (see [`standing`]).
-+    pub skipped: usize,
-+}
-+
-+impl RoundTally {
-+    pub fn add(&mut self, other: RoundTally) {
-+        self.stored += other.stored;
-+        self.updated += other.updated;
-+        self.removed += other.removed;
-+        self.failed += other.failed;
-+        self.given_up += other.given_up;
-+        self.skipped += other.skipped;
-+    }
-+}
-+
-+/// The link to keep for the folder's next round, given the link the round
-+/// ended with: only once every message it named is in place, since the next
-+/// round starts after everything this one read. Otherwise the earlier link
-+/// stays, and the round runs again (what it already stored is recognized).
-+pub fn link_to_keep<'a>(ended_with: Option<&'a str>, tally: &RoundTally) -> Option<&'a str> {
-+    ended_with.filter(|_| tally.failed == 0)
-+}
-+
-+/// Whether a failed download means the message is gone from the server, as
-+/// when it was moved or deleted after the feed named it. The feed says so
-+/// itself in a later round, so the message needs no retry.
-+pub fn download_is_moot(error: &CoreError) -> bool {
-+    matches!(error, CoreError::NotFound(_))
-+}
-+
-+/// A number that stands for a Graph message id where a failure record wants
-+/// a UID, which Graph doesn't have, and where a round remembers which
-+/// messages it saw. Stable across runs (FNV-1a), and never negative. Two ids
-+/// sharing a number is as unlikely as it gets (63 bits); the one place it
-+/// could matter, the sweep of a fresh round, errs on the side of keeping.
-+pub fn failure_key(graph_id: &str) -> i64 {
-+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-+    for byte in graph_id.bytes() {
-+        hash ^= u64::from(byte);
-+        hash = hash.wrapping_mul(0x0100_0000_01b3);
-+    }
-+    (hash >> 1) as i64
-+}
-+
-+/// Failures to download a message that are the message's own, and so will
-+/// come again, before the account gives up on it.
-+pub const GIVE_UP_AFTER: i64 = 5;
-+/// How long a message that was given up on is left alone before it is tried
-+/// again (a fresh read of its folder is what brings it back).
-+pub const TOMBSTONE_RETRY_MS: i64 = 6 * 60 * 60 * 1000;
-+/// Someone asking for a check tries the messages given up on early, but not
-+/// ones tried this recently: a button pressed again and again would only
-+/// read the same folders over.
-+pub const TOMBSTONE_ASKED_AFTER_MS: i64 = 10 * 60 * 1000;
-+
-+/// The HTTP status a Graph failure carries, which the client only keeps in
-+/// the words of an `Other` ("Microsoft Graph 400: ...").
-+pub fn http_status(error: &CoreError) -> Option<u16> {
-+    let CoreError::Other(text) = error else {
-+        return None;
-+    };
-+    let digits: String = text
-+        .strip_prefix("Microsoft Graph ")?
-+        .chars()
-+        .take_while(char::is_ascii_digit)
-+        .collect();
-+    (digits.len() == 3).then(|| digits.parse().ok()).flatten()
-+}
-+
-+/// Whether a message failing to download says something about the message,
-+/// so that it will fail again: Graph refuses it for good (a 4xx that isn't
-+/// about who asks or when: not 401, 403, 408 or 429), or it is bigger than
-+/// the size the client reads. Everything else (a 5xx, a timeout, no network,
-+/// a rate limit, a sign-in) is about the moment, and never counts toward
-+/// giving up on a message.
-+pub fn is_deterministic_failure(error: &CoreError) -> bool {
-+    match error {
-+        CoreError::ResponseTooLarge { .. } => true,
-+        _ => http_status(error)
-+            .is_some_and(|status| (400..500).contains(&status) && ![401, 403, 408, 429].contains(&status)),
-+    }
-+}
-+
-+/// What a message's failure record becomes when it fails once more: the
-+/// number of failures that count, and, once those reach [`GIVE_UP_AFTER`],
-+/// when it is tried again. `previous` is the record so far (the count and
-+/// the time it is tried again), if the message failed before. A failure that
-+/// is about the moment leaves both as they were.
-+pub fn after_failure(
-+    previous: Option<(i64, Option<i64>)>,
-+    deterministic: bool,
-+    now_ms: i64,
-+) -> (i64, Option<i64>) {
-+    let (attempts, retry_at) = previous.unwrap_or((0, None));
-+    if !deterministic {
-+        return (attempts, retry_at);
-+    }
-+    let attempts = attempts + 1;
-+    (attempts, (attempts >= GIVE_UP_AFTER).then(|| now_ms + TOMBSTONE_RETRY_MS))
-+}
-+
-+/// Where a message with a failure record stands in a round.
-+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-+pub enum Standing {
-+    /// Tried like any message: it hasn't failed for good, or its turn is
-+    /// here.
-+    Open,
-+    /// Given up on, and not yet due: the round leaves it out, and the delta
-+    /// link may move past it because the record stays.
-+    Tombstoned,
-+}
-+
-+/// `attempts`, `retry_at` and `tried_at` are what the failure record holds;
-+/// `asked` is whether someone asked for this check.
-+pub fn standing(
-+    attempts: i64,
-+    retry_at: Option<i64>,
-+    tried_at: i64,
-+    now_ms: i64,
-+    asked: bool,
-+) -> Standing {
-+    if attempts < GIVE_UP_AFTER {
-+        return Standing::Open;
-+    }
-+    let due = retry_at.is_none_or(|at| at <= now_ms);
-+    let asked_in_time = asked && now_ms - tried_at >= TOMBSTONE_ASKED_AFTER_MS;
-+    if due || asked_in_time {
-+        Standing::Open
-+    } else {
-+        Standing::Tombstoned
-+    }
-+}
-+
-+/// What an account says while messages couldn't be downloaded (its
-+/// `sync_error`, and what a check someone asked for answers), or `None` when
-+/// all went well. `outstanding` counts the messages whose failure is on
-+/// record.
-+pub fn incomplete_message(outstanding: usize) -> Option<String> {
-+    match outstanding {
-+        0 => None,
-+        1 => Some("1 message could not be downloaded".to_owned()),
-+        n => Some(format!("{n} messages could not be downloaded")),
-+    }
-+}
-+
-+/// How far back the mail history reached when a folder's delta link was
-+/// made. The link only ever shows what changed since, so a history that
-+/// grows later needs the folder read again.
-+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-+pub enum Boundary {
-+    /// A link kept before boundaries were noted: left as it is.
-+    Unknown,
-+    /// All the folder's mail.
-+    All,
-+    /// Mail received at or after this time (ms since the epoch).
-+    Since(i64),
-+}
-+
-+impl Boundary {
-+    pub fn of(since_ms: Option<i64>) -> Self {
-+        since_ms.map_or(Self::All, Self::Since)
-+    }
-+}
-+
-+/// A delta link as the folder keeps it: `<boundary>|<link>`, the boundary
-+/// being milliseconds or `all`. Only this code reads and writes it.
-+pub fn encode_link(boundary: Boundary, link: &str) -> String {
-+    match boundary {
-+        Boundary::Unknown => link.to_owned(),
-+        Boundary::All => format!("all|{link}"),
-+        Boundary::Since(ms) => format!("{ms}|{link}"),
-+    }
-+}
-+
-+/// The boundary and the link a folder's stored link holds. A link without a
-+/// prefix (kept before boundaries were noted) has an unknown boundary.
-+pub fn split_link(stored: &str) -> (Boundary, &str) {
-+    if let Some((prefix, link)) = stored.split_once('|') {
-+        if prefix == "all" {
-+            return (Boundary::All, link);
-+        }
-+        if let Ok(ms) = prefix.parse::<i64>() {
-+            return (Boundary::Since(ms), link);
-+        }
-+    }
-+    (Boundary::Unknown, stored)
-+}
-+
-+/// Whether the mail history now reaches further back (`wanted`) than the
-+/// link's feed was made for. One that only moves forward, as a window of
-+/// months does day by day, never does.
-+pub fn history_widened(made_for: Boundary, wanted: Option<i64>) -> bool {
-+    match (made_for, wanted) {
-+        (Boundary::Unknown | Boundary::All, _) => false,
-+        (Boundary::Since(_), None) => true,
-+        (Boundary::Since(was), Some(wanted)) => wanted < was,
-+    }
-+}
-+
-+/// What a complete round that started over may do about mail that was
-+/// removed on the server while no feed told (a gap after an expired link).
-+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-+pub enum Sweep {
-+    Run,
-+    /// The round didn't end with everything in place.
-+    Incomplete,
-+    /// The feed named nothing though the folder has mail: more likely a
-+    /// feed that failed to say than a folder that emptied.
-+    EmptyFeed,
-+    /// The user's actions ran during the round, so mail may have moved into
-+    /// the folder after the feed passed it.
-+    ActionsRan,
-+}
-+
-+pub fn sweep_allowed(tally: &RoundTally, seen: usize, rows_in_window: usize, actions_ran: bool) -> Sweep {
-+    if tally.failed > 0 || tally.given_up > 0 {
-+        Sweep::Incomplete
-+    } else if seen == 0 && rows_in_window > 0 {
-+        Sweep::EmptyFeed
-+    } else if actions_ran {
-+        Sweep::ActionsRan
-+    } else {
-+        Sweep::Run
-+    }
-+}
-+
-+/// What kind of trouble a failed cycle ran into, which decides what the
-+/// account shows and how soon it tries again.
-+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-+pub enum Fault {
-+    /// The application isn't accepted: a refused secret, a permission the
-+    /// tenant hasn't granted, no way to keep the secret. Someone has to put
-+    /// it right; there is no sign-in to redo.
-+    Configuration,
-+    /// Graph asked the account to wait.
-+    Limited,
-+    /// Graph can't be reached.
-+    Network,
-+    Other,
-+}
-+
-+pub fn fault_of(error: &CoreError) -> Fault {
-+    match error {
-+        CoreError::Auth(_)
-+        | CoreError::NeedsReauth
-+        | CoreError::CredentialStoreUnavailable(_)
-+        | CoreError::Keyring(_) => Fault::Configuration,
-+        CoreError::RateLimited { .. } => Fault::Limited,
-+        CoreError::Network(_)
-+        | CoreError::ResponseTooLarge { .. }
-+        | CoreError::Tls(_)
-+        | CoreError::Offline => Fault::Network,
-+        _ => Fault::Other,
-+    }
-+}
-+
-+/// How the file names of downloaded Graph originals end.
-+pub const ORIGINAL_SUFFIX: &str = ".graph.eml";
-diff --git a/crates/flectar-mail-core/src/sync/graph/search_ops.rs b/crates/flectar-mail-core/src/sync/graph/search_ops.rs
-new file mode 100644
---- /dev/null
-+++ b/crates/flectar-mail-core/src/sync/graph/search_ops.rs
-@@ -0,0 +1,204 @@
-+//! A search of the mailbox on the server, for `Core::search_server`: what
-+//! Graph's `$search` finds, kept here as headers so the mail list can show
-+//! it, and the cursor the next page starts from.
-+
-+use super::folders;
-+use super::ingest;
-+use crate::error::Result;
-+use crate::events::CoreEvent;
-+use crate::graphmail::search::{self, SearchHit};
-+use crate::graphmail::GraphMailApi;
-+use crate::models::{roles, AccountConfig, ServerSearchCursor};
-+use crate::search::Expr;
-+use crate::sync::engine::{ServerHits, SyncCtx, SERVER_SEARCH_PAGES};
-+use crate::sync::ingest::Importer;
-+use rusqlite::{params, Connection, OptionalExtension};
-+use std::collections::{HashMap, HashSet};
-+
-+/// A local folder a hit is filed in: its id and the role it takes.
-+type LocalFolder = (i64, Option<&'static str>);
-+
-+/// Searches the account's mailbox for `tree` from `cursor`: the newest
-+/// `limit` messages it finds, kept here as their headers.
-+pub(crate) async fn search_server(
-+    ctx: &SyncCtx,
-+    config: &AccountConfig,
-+    api: &GraphMailApi,
-+    tree: &Expr,
-+    cursor: &ServerSearchCursor,
-+    limit: usize,
-+) -> Result<ServerHits> {
-+    let account_id = config.id;
-+    let query = crate::search::server::graph(tree);
-+    let mut next_link = cursor.page_token.clone().filter(|token| !token.is_empty());
-+    let mut message_ids: Vec<i64> = Vec::new();
-+    let mut seen: HashSet<i64> = HashSet::new();
-+    for _ in 0..SERVER_SEARCH_PAGES {
-+        let page = search::search_page(api, &query, limit, next_link.as_deref()).await?;
-+        next_link = page.next.clone();
-+        if page.hits.is_empty() {
-+            break;
-+        }
-+        let (ids, added, thread_ids) = store_page(ctx, account_id, api, &page.hits).await?;
-+        for id in ids {
-+            if seen.insert(id) {
-+                message_ids.push(id);
-+            }
-+        }
-+        if !thread_ids.is_empty() {
-+            ctx.bus.emit(CoreEvent::MailUpdated { thread_ids });
-+        }
-+        // Nothing new on this page means the rest is mail kept here already;
-+        // ask again only when someone wants a later page.
-+        if next_link.is_none() || added == 0 {
-+            break;
-+        }
-+    }
-+    Ok(ServerHits {
-+        message_ids,
-+        next: next_link.map(|link| ServerSearchCursor {
-+            page_token: Some(link),
-+            ..ServerSearchCursor::default()
-+        }),
-+    })
-+}
-+
-+/// Keeps the hits that aren't here already as header rows, and returns every
-+/// hit's local id in page order, how many were new, and the threads they
-+/// touched.
-+async fn store_page(
-+    ctx: &SyncCtx,
-+    account_id: i64,
-+    api: &GraphMailApi,
-+    hits: &[SearchHit],
-+) -> Result<(Vec<i64>, usize, Vec<i64>)> {
-+    let wanted = hits.iter().map(|hit| hit.id.clone()).collect::<Vec<_>>();
-+    let kept = ctx
-+        .db
-+        .read(move |conn| {
-+            let mut kept = HashMap::new();
-+            for graph_id in wanted {
-+                if let Some(message_id) = kept_id(conn, account_id, &graph_id)? {
-+                    kept.insert(graph_id, message_id);
-+                }
-+            }
-+            Ok(kept)
-+        })
-+        .await?;
-+    let mut folders = local_folders(ctx, account_id, hits).await?;
-+    // A new hit in a folder the table hasn't seen yet needs the listing a
-+    // cycle mirrors; the folder list is the only place a local folder can
-+    // come from.
-+    let unknown = hits.iter().any(|hit| {
-+        !kept.contains_key(&hit.id)
-+            && hit
-+                .folder_id
-+                .as_deref()
-+                .is_some_and(|graph_id| !folders.contains_key(graph_id))
-+    });
-+    if unknown {
-+        folders::sync_folders(ctx, account_id, api).await?;
-+        folders = local_folders(ctx, account_id, hits).await?;
-+    }
-+    let hits = hits.to_vec();
-+    ctx.db
-+        .write(move |conn| {
-+            let tx = conn.transaction()?;
-+            let mut importer = Importer::new(&tx, account_id)?;
-+            let mut ids = Vec::with_capacity(hits.len());
-+            let mut added = 0;
-+            for hit in &hits {
-+                if let Some(message_id) = kept.get(&hit.id) {
-+                    ids.push(*message_id);
-+                    continue;
-+                }
-+                let Some(folder) = hit
-+                    .folder_id
-+                    .as_deref()
-+                    .and_then(|graph_id| folders.get(graph_id))
-+                else {
-+                    tracing::debug!(
-+                        account_id,
-+                        message = %hit.id,
-+                        "a search hit is in a folder this account does not keep"
-+                    );
-+                    continue;
-+                };
-+                let message_id = ingest::store_search_hit(&tx, &mut importer, folder.0, folder.1, hit)?;
-+                ids.push(message_id);
-+                added += 1;
-+            }
-+            let (thread_ids, _) = importer.finish(&tx)?;
-+            tx.commit()?;
-+            Ok((ids, added, thread_ids))
-+        })
-+        .await
-+}
-+
-+/// The local folders the hits name, by Graph id. A hit without a folder, or
-+/// in one the table doesn't have, is left out.
-+async fn local_folders(
-+    ctx: &SyncCtx,
-+    account_id: i64,
-+    hits: &[SearchHit],
-+) -> Result<HashMap<String, LocalFolder>> {
-+    let wanted = hits
-+        .iter()
-+        .filter_map(|hit| hit.folder_id.clone())
-+        .collect::<Vec<_>>();
-+    ctx.db
-+        .read(move |conn| folder_rows(conn, account_id, &wanted))
-+        .await
-+}
-+
-+fn folder_rows(
-+    conn: &Connection,
-+    account_id: i64,
-+    graph_ids: &[String],
-+) -> Result<HashMap<String, LocalFolder>> {
-+    let mut stmt = conn
-+        .prepare_cached("SELECT id, role FROM folders WHERE account_id = ?1 AND graph_id = ?2")?;
-+    let mut folders = HashMap::new();
-+    for graph_id in graph_ids {
-+        if folders.contains_key(graph_id) {
-+            continue;
-+        }
-+        let row = stmt
-+            .query_row(params![account_id, graph_id], |row| {
-+                Ok((
-+                    row.get::<_, i64>(0)?,
-+                    row.get::<_, Option<String>>(1)?,
-+                ))
-+            })
-+            .optional()?;
-+        if let Some((id, role)) = row {
-+            folders.insert(graph_id.clone(), (id, role.as_deref().and_then(role_name)));
-+        }
-+    }
-+    Ok(folders)
-+}
-+
-+/// The role a stored folder holds, as the constants the importer compares.
-+fn role_name(role: &str) -> Option<&'static str> {
-+    [
-+        roles::INBOX,
-+        roles::ARCHIVE,
-+        roles::SENT,
-+        roles::DRAFTS,
-+        roles::TRASH,
-+        roles::SPAM,
-+    ]
-+    .into_iter()
-+    .find(|known| *known == role)
-+}
-+
-+/// The local row a Graph message already has, when it is kept here.
-+fn kept_id(conn: &Connection, account_id: i64, graph_id: &str) -> Result<Option<i64>> {
-+    Ok(conn
-+        .query_row(
-+            "SELECT id FROM messages WHERE account_id = ?1 AND graph_id = ?2 LIMIT 1",
-+            params![account_id, graph_id],
-+            |row| row.get(0),
-+        )
-+        .optional()?)
-+}
 diff --git a/crates/flectar-mail-core/src/sync/graph/mod.rs b/crates/flectar-mail-core/src/sync/graph/mod.rs
 new file mode 100644
+index 0000000..c81c55d
 --- /dev/null
 +++ b/crates/flectar-mail-core/src/sync/graph/mod.rs
 @@ -0,0 +1,597 @@
@@ -5456,271 +5848,440 @@ new file mode 100644
 +        }
 +    }
 +}
-diff --git a/crates/flectar-mail-core/src/sync/graph/folders.rs b/crates/flectar-mail-core/src/sync/graph/folders.rs
+diff --git a/crates/flectar-mail-core/src/sync/graph/plan.rs b/crates/flectar-mail-core/src/sync/graph/plan.rs
 new file mode 100644
+index 0000000..e90dd72
 --- /dev/null
-+++ b/crates/flectar-mail-core/src/sync/graph/folders.rs
-@@ -0,0 +1,258 @@
-+//! The folders of a Graph account: the listing the server gives is mirrored
-+//! into the `folders` table, which also keeps each folder's delta link.
++++ b/crates/flectar-mail-core/src/sync/graph/plan.rs
+@@ -0,0 +1,425 @@
++//! The decisions of a Graph sync that need neither the database nor the
++//! network: where a folder lives locally, which folders are worth syncing,
++//! what a change of a message's flags does to the local row, and when a
++//! round of a folder's change feed may be remembered. Kept apart so they can
++//! be tested without a mailbox.
 +
-+use super::plan;
-+use crate::db::repo;
-+use crate::error::Result;
-+use crate::graphmail::GraphMailApi;
-+use crate::sync::engine::SyncCtx;
-+use rusqlite::{OptionalExtension, Transaction, params};
++use crate::error::CoreError;
++use crate::graphmail::GraphFolder;
++use crate::models::roles;
 +use std::collections::{HashMap, HashSet};
 +
-+/// A folder a cycle follows, as the listing and the table describe it.
-+#[derive(Debug, Clone)]
-+pub(super) struct Listed {
-+    pub folder_id: i64,
-+    pub graph_id: String,
-+    pub path: String,
-+    pub role: Option<&'static str>,
-+    /// Where the folder's next round continues from; `None` before its
-+    /// first round.
-+    pub delta_link: Option<String>,
-+    /// What the server counted in the folder when it was listed.
-+    pub total: i64,
-+    pub unread: i64,
-+}
++/// Stands in for "/" inside one folder's name, so that a name can't change
++/// where the folder sits in the tree its path draws. It looks the same.
++const SLASH_LOOK_ALIKE: char = '\u{2215}';
++/// A chain of parents longer than this is a loop, or a mailbox nobody reads.
++const MAX_DEPTH: usize = 16;
++/// The top-level folder Exchange files its own sync logs under.
++const SYNC_ISSUES: &str = "sync issues";
 +
-+/// Mirrors the mailbox's folders into the account and returns those to
-+/// follow, the Inbox first. A folder the server no longer lists keeps its row
-+/// when mail is still filed there, marked as gone from the server.
-+pub(super) async fn sync_folders(
-+    ctx: &SyncCtx,
-+    account_id: i64,
-+    api: &GraphMailApi,
-+) -> Result<Vec<Listed>> {
-+    let listing = api.list_folders().await?;
-+    let (followed, changed) = ctx
-+        .db
-+        .write(move |conn| {
-+            let tx = conn.transaction()?;
-+            let outcome = apply_listing(&tx, account_id, &listing)?;
-+            tx.commit()?;
-+            Ok(outcome)
-+        })
-+        .await?;
-+    if changed {
-+        // The sidebar draws the folders from the table.
-+        ctx.bus
-+            .emit(crate::events::CoreEvent::MailUpdated { thread_ids: vec![] });
++/// The role a folder of an account gets from Graph's well-known name for it.
++pub fn role_for(well_known: Option<&str>) -> Option<&'static str> {
++    match well_known?.to_ascii_lowercase().as_str() {
++        "inbox" => Some(roles::INBOX),
++        "sentitems" => Some(roles::SENT),
++        "drafts" => Some(roles::DRAFTS),
++        "deleteditems" => Some(roles::TRASH),
++        "junkemail" => Some(roles::SPAM),
++        "archive" => Some(roles::ARCHIVE),
++        _ => None,
 +    }
-+    Ok(followed)
 +}
 +
-+struct Row {
-+    id: i64,
-+    graph_id: Option<String>,
-+    path: String,
-+    role: Option<String>,
-+    parent_id: Option<i64>,
-+    missing: bool,
-+}
-+
-+/// The table's side of [`sync_folders`]. Returns the folders to follow and
-+/// whether the listing changed what the account shows.
-+fn apply_listing(
-+    tx: &Transaction,
-+    account_id: i64,
-+    listing: &[crate::graphmail::GraphFolder],
-+) -> Result<(Vec<Listed>, bool)> {
-+    let paths = plan::folder_paths(listing);
-+    let mut rows = {
-+        let mut stmt = tx.prepare(
-+            "SELECT id, graph_id, path, role, parent_id, missing_on_server FROM folders
-+             WHERE account_id = ?1",
-+        )?;
-+        stmt.query_map(params![account_id], |row| {
-+            Ok(Row {
-+                id: row.get(0)?,
-+                graph_id: row.get(1)?,
-+                path: row.get(2)?,
-+                role: row.get(3)?,
-+                parent_id: row.get(4)?,
-+                missing: row.get::<_, i64>(5)? != 0,
-+            })
-+        })?
-+        .collect::<rusqlite::Result<Vec<_>>>()?
-+    };
-+    let mut changed = false;
-+    let mut local_ids: HashMap<&str, i64> = HashMap::new();
-+    let mut followed: Vec<Listed> = Vec::with_capacity(listing.len());
-+    // Hidden and bookkeeping folders are neither kept nor reported missing.
-+    let mut listed_ids: HashSet<&str> = HashSet::new();
-+    for folder in listing {
-+        listed_ids.insert(folder.id.as_str());
-+        let path = &paths[&folder.id];
-+        if !plan::syncs(folder, path) {
-+            continue;
-+        }
-+        let role = plan::role_for(folder.well_known.as_deref());
-+        // Every listed folder may take children (Exchange allows subfolders
-+        // under Inbox); only a folder the account made itself may be renamed
-+        // or deleted.
-+        let renamable = i64::from(role.is_none());
-+        let parent_id = folder
-+            .parent_id
-+            .as_deref()
-+            .and_then(|parent| local_ids.get(parent).copied());
-+        let existing = rows
-+            .iter()
-+            .position(|row| row.graph_id.as_deref() == Some(folder.id.as_str()))
-+            // A row of this account that no server folder owns yet takes the
-+            // folder with the same path, such as one made before the first
-+            // listing.
-+            .or_else(|| {
-+                rows.iter()
-+                    .position(|row| row.graph_id.is_none() && row.path == *path)
-+            });
-+        let folder_id = match existing {
-+            Some(index) => {
-+                let row = &mut rows[index];
-+                let moved = row.path != *path
-+                    || row.role.as_deref() != role
-+                    || row.parent_id != parent_id
-+                    || row.missing;
-+                if row.path != *path {
-+                    // The path may belong to a row that is about to take
-+                    // another one, or to one the server no longer has.
-+                    let id = row.id;
-+                    tx.execute(
-+                        "UPDATE folders SET path = path || ' [moved ' || id || ']'
-+                         WHERE account_id = ?1 AND path = ?2 AND id <> ?3",
-+                        params![account_id, path, id],
-+                    )?;
-+                }
-+                tx.execute(
-+                    "UPDATE folders
-+                     SET graph_id = ?2, path = ?3, delimiter = '/', role = ?4,
-+                         detected_role = ?4, parent_id = ?5, selectable = 1,
-+                         can_create_children = 1, can_rename = ?6, can_delete = ?6,
-+                         missing_on_server = 0
-+                     WHERE id = ?1",
-+                    params![row.id, folder.id, path, role, parent_id, renamable],
-+                )?;
-+                row.graph_id = Some(folder.id.clone());
-+                row.path = path.clone();
-+                row.role = role.map(str::to_owned);
-+                row.parent_id = parent_id;
-+                row.missing = false;
-+                changed |= moved;
-+                row.id
-+            }
-+            None => {
-+                // A leftover under another name never blocks a new folder.
-+                tx.execute(
-+                    "UPDATE folders SET path = path || ' [moved ' || id || ']'
-+                     WHERE account_id = ?1 AND path = ?2",
-+                    params![account_id, path],
-+                )?;
-+                tx.execute(
-+                    "INSERT INTO folders (account_id, parent_id, path, delimiter, role,
-+                                          detected_role, selectable, can_create_children,
-+                                          can_rename, can_delete, graph_id)
-+                     VALUES (?1, ?2, ?3, '/', ?4, ?4, 1, 1, ?6, ?6, ?5)",
-+                    params![account_id, parent_id, path, role, folder.id, renamable],
-+                )?;
-+                let id = tx.last_insert_rowid();
-+                rows.push(Row {
-+                    id,
-+                    graph_id: Some(folder.id.clone()),
-+                    path: path.clone(),
-+                    role: role.map(str::to_owned),
-+                    parent_id,
-+                    missing: false,
-+                });
-+                changed = true;
-+                id
-+            }
-+        };
-+        local_ids.insert(folder.id.as_str(), folder_id);
-+        let delta_link: Option<String> = tx
-+            .query_row(
-+                "SELECT graph_delta_link FROM folders WHERE id = ?1",
-+                params![folder_id],
-+                |row| row.get(0),
-+            )
-+            .optional()?
-+            .flatten();
-+        followed.push(Listed {
-+            folder_id,
-+            graph_id: folder.id.clone(),
-+            path: path.clone(),
-+            role,
-+            delta_link,
-+            total: folder.total_items,
-+            unread: folder.unread_items,
-+        });
-+    }
-+
-+    // Folders the server no longer has. Their mail stays until the user
-+    // decides about it; a folder without mail goes.
-+    for row in rows
++/// The local path of every folder, by Graph id: the names of its parents and
++/// its own joined by "/". Paths are unique per account, which this keeps by
++/// telling apart two folders that would share one (Exchange itself refuses
++/// equal names among siblings, but a name may hold a "/").
++///
++/// A folder whose parent isn't listed (a deeper level than the listing goes,
++/// or a parent that was left out) stands at the top.
++pub fn folder_paths(folders: &[GraphFolder]) -> HashMap<String, String> {
++    let by_id: HashMap<&str, &GraphFolder> = folders
 +        .iter()
-+        .filter(|row| !row.missing)
-+        .filter(|row| {
-+            row.graph_id
-+                .as_deref()
-+                .is_some_and(|graph_id| !listed_ids.contains(graph_id))
-+        })
-+    {
-+        let holds_mail: bool = tx.query_row(
-+            "SELECT EXISTS(SELECT 1 FROM messages WHERE folder_id = ?1)",
-+            params![row.id],
-+            |r| r.get(0),
-+        )?;
-+        if holds_mail {
-+            tx.execute(
-+                "UPDATE folders SET missing_on_server = 1, graph_delta_link = NULL
-+                 WHERE id = ?1",
-+                params![row.id],
-+            )?;
-+        } else {
-+            tx.execute("DELETE FROM folders WHERE id = ?1", params![row.id])?;
++        .map(|folder| (folder.id.as_str(), folder))
++        .collect();
++    let mut paths = HashMap::new();
++    let mut taken = HashSet::<String>::new();
++    for folder in folders {
++        let mut names = vec![segment(&folder.display_name)];
++        let mut seen = HashSet::from([folder.id.as_str()]);
++        let mut parent = folder.parent_id.as_deref();
++        while let Some(id) = parent
++            && names.len() < MAX_DEPTH
++            && seen.insert(id)
++            && let Some(above) = by_id.get(id)
++        {
++            names.push(segment(&above.display_name));
++            parent = above.parent_id.as_deref();
 +        }
-+        changed = true;
++        names.reverse();
++        let wanted = names.join("/");
++        let mut path = wanted.clone();
++        let mut suffix = 1;
++        while !taken.insert(path.to_lowercase()) {
++            let short: String = folder.id.chars().rev().take(8).collect();
++            path = if suffix == 1 {
++                format!("{wanted} [{short}]")
++            } else {
++                format!("{wanted} [{short}] {suffix}")
++            };
++            suffix += 1;
++        }
++        paths.insert(folder.id.clone(), path);
 +    }
-+    followed.sort_by_key(|folder| plan::sync_rank(folder.role));
-+    Ok((followed, changed))
++    paths
 +}
 +
-+/// Remembers where a folder's next round starts (a link as `plan::encode_link`
-+/// makes it), or forgets it so that the next round starts over: the server no
-+/// longer has the state a link names, or the mail history grew.
-+pub(super) fn set_delta_link(
-+    tx: &rusqlite::Connection,
-+    folder_id: i64,
-+    link: Option<&str>,
-+) -> Result<()> {
-+    tx.execute(
-+        "UPDATE folders SET graph_delta_link = ?2 WHERE id = ?1",
-+        params![folder_id, link],
-+    )?;
-+    Ok(())
++fn segment(display_name: &str) -> String {
++    let name = display_name.trim().replace('/', &SLASH_LOOK_ALIKE.to_string());
++    if name.is_empty() {
++        "(unnamed)".to_owned()
++    } else {
++        name
++    }
 +}
 +
-+/// A round of the folder completed: its mail is all here, and the counts the
-+/// server gave for it tell how much unread mail is kept only there. Returns
-+/// whether that changed.
-+pub(super) fn note_caught_up(conn: &rusqlite::Connection, folder: &Listed) -> Result<bool> {
-+    conn.execute(
-+        "UPDATE folders SET backfill_done = 1 WHERE id = ?1 AND backfill_done = 0",
-+        params![folder.folder_id],
-+    )?;
-+    repo::folders::set_server_counts(
-+        conn,
-+        folder.folder_id,
-+        Some(folder.total),
-+        Some(folder.unread),
-+    )
++/// Whether the account keeps a folder and follows its changes. Hidden
++/// folders are Exchange's own bookkeeping, the Outbox holds mail only for the
++/// moment before Exchange sends it, and Sync Issues (with what it holds) is a
++/// log. `path` is the folder's local path (see [`folder_paths`]).
++pub fn syncs(folder: &GraphFolder, path: &str) -> bool {
++    if folder.hidden {
++        return false;
++    }
++    if folder
++        .well_known
++        .as_deref()
++        .is_some_and(|name| name.eq_ignore_ascii_case("outbox"))
++    {
++        return false;
++    }
++    let top = path.split('/').next().unwrap_or_default();
++    !top.eq_ignore_ascii_case(SYNC_ISSUES)
 +}
++
++/// Where a folder stands in a cycle's order: the Inbox first, so new mail
++/// shows soonest, then Sent and Drafts, other folders, and last what the
++/// user rarely opens.
++pub fn sync_rank(role: Option<&str>) -> u8 {
++    match role {
++        Some(roles::INBOX) => 0,
++        Some(roles::SENT | roles::DRAFTS) => 1,
++        None => 2,
++        Some(roles::ARCHIVE) => 3,
++        Some(_) => 4,
++    }
++}
++
++/// The two flags Graph tells about a message and this device keeps.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub struct Flags {
++    pub is_read: bool,
++    pub is_starred: bool,
++}
++
++/// Flags the user changed here that the server hasn't been told of yet. The
++/// local value stands until the queued action has run: the server's value is
++/// the one from before it.
++#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
++pub struct PendingFlags {
++    pub read: bool,
++    pub starred: bool,
++}
++
++/// What the server's `remote` flags change in a row holding `local` ones, or
++/// `None` when nothing does. A flag the user changed meanwhile keeps its
++/// local value; the other still follows the server, since the feed won't
++/// tell of that change again.
++pub fn reconcile_flags(local: Flags, remote: Flags, pending: PendingFlags) -> Option<Flags> {
++    let merged = Flags {
++        is_read: if pending.read {
++            local.is_read
++        } else {
++            remote.is_read
++        },
++        is_starred: if pending.starred {
++            local.is_starred
++        } else {
++            remote.is_starred
++        },
++    };
++    (merged != local).then_some(merged)
++}
++
++/// What one round of a folder's change feed did, to tell whether it may be
++/// remembered.
++#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
++pub struct RoundTally {
++    pub stored: usize,
++    pub updated: usize,
++    pub removed: usize,
++    /// Messages the feed named that couldn't be downloaded or stored, and
++    /// that this round hasn't given up on: the round runs again.
++    pub failed: usize,
++    /// Messages this round gave up on, whose failure is now kept for good
++    /// (see [`after_failure`]).
++    pub given_up: usize,
++    /// Messages given up on earlier, left alone until their turn to be tried
++    /// again (see [`standing`]).
++    pub skipped: usize,
++}
++
++impl RoundTally {
++    pub fn add(&mut self, other: RoundTally) {
++        self.stored += other.stored;
++        self.updated += other.updated;
++        self.removed += other.removed;
++        self.failed += other.failed;
++        self.given_up += other.given_up;
++        self.skipped += other.skipped;
++    }
++}
++
++/// The link to keep for the folder's next round, given the link the round
++/// ended with: only once every message it named is in place, since the next
++/// round starts after everything this one read. Otherwise the earlier link
++/// stays, and the round runs again (what it already stored is recognized).
++pub fn link_to_keep<'a>(ended_with: Option<&'a str>, tally: &RoundTally) -> Option<&'a str> {
++    ended_with.filter(|_| tally.failed == 0)
++}
++
++/// Whether a failed download means the message is gone from the server, as
++/// when it was moved or deleted after the feed named it. The feed says so
++/// itself in a later round, so the message needs no retry.
++pub fn download_is_moot(error: &CoreError) -> bool {
++    matches!(error, CoreError::NotFound(_))
++}
++
++/// A number that stands for a Graph message id where a failure record wants
++/// a UID, which Graph doesn't have, and where a round remembers which
++/// messages it saw. Stable across runs (FNV-1a), and never negative. Two ids
++/// sharing a number is as unlikely as it gets (63 bits); the one place it
++/// could matter, the sweep of a fresh round, errs on the side of keeping.
++pub fn failure_key(graph_id: &str) -> i64 {
++    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
++    for byte in graph_id.bytes() {
++        hash ^= u64::from(byte);
++        hash = hash.wrapping_mul(0x0100_0000_01b3);
++    }
++    (hash >> 1) as i64
++}
++
++/// Failures to download a message that are the message's own, and so will
++/// come again, before the account gives up on it.
++pub const GIVE_UP_AFTER: i64 = 5;
++/// How long a message that was given up on is left alone before it is tried
++/// again (a fresh read of its folder is what brings it back).
++pub const TOMBSTONE_RETRY_MS: i64 = 6 * 60 * 60 * 1000;
++/// Someone asking for a check tries the messages given up on early, but not
++/// ones tried this recently: a button pressed again and again would only
++/// read the same folders over.
++pub const TOMBSTONE_ASKED_AFTER_MS: i64 = 10 * 60 * 1000;
++
++/// The HTTP status a Graph failure carries, which the client only keeps in
++/// the words of an `Other` ("Microsoft Graph 400: ...").
++pub fn http_status(error: &CoreError) -> Option<u16> {
++    let CoreError::Other(text) = error else {
++        return None;
++    };
++    let digits: String = text
++        .strip_prefix("Microsoft Graph ")?
++        .chars()
++        .take_while(char::is_ascii_digit)
++        .collect();
++    (digits.len() == 3).then(|| digits.parse().ok()).flatten()
++}
++
++/// Whether a message failing to download says something about the message,
++/// so that it will fail again: Graph refuses it for good (a 4xx that isn't
++/// about who asks or when: not 401, 403, 408 or 429), or it is bigger than
++/// the size the client reads. Everything else (a 5xx, a timeout, no network,
++/// a rate limit, a sign-in) is about the moment, and never counts toward
++/// giving up on a message.
++pub fn is_deterministic_failure(error: &CoreError) -> bool {
++    match error {
++        CoreError::ResponseTooLarge { .. } => true,
++        _ => http_status(error)
++            .is_some_and(|status| (400..500).contains(&status) && ![401, 403, 408, 429].contains(&status)),
++    }
++}
++
++/// What a message's failure record becomes when it fails once more: the
++/// number of failures that count, and, once those reach [`GIVE_UP_AFTER`],
++/// when it is tried again. `previous` is the record so far (the count and
++/// the time it is tried again), if the message failed before. A failure that
++/// is about the moment leaves both as they were.
++pub fn after_failure(
++    previous: Option<(i64, Option<i64>)>,
++    deterministic: bool,
++    now_ms: i64,
++) -> (i64, Option<i64>) {
++    let (attempts, retry_at) = previous.unwrap_or((0, None));
++    if !deterministic {
++        return (attempts, retry_at);
++    }
++    let attempts = attempts + 1;
++    (attempts, (attempts >= GIVE_UP_AFTER).then(|| now_ms + TOMBSTONE_RETRY_MS))
++}
++
++/// Where a message with a failure record stands in a round.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum Standing {
++    /// Tried like any message: it hasn't failed for good, or its turn is
++    /// here.
++    Open,
++    /// Given up on, and not yet due: the round leaves it out, and the delta
++    /// link may move past it because the record stays.
++    Tombstoned,
++}
++
++/// `attempts`, `retry_at` and `tried_at` are what the failure record holds;
++/// `asked` is whether someone asked for this check.
++pub fn standing(
++    attempts: i64,
++    retry_at: Option<i64>,
++    tried_at: i64,
++    now_ms: i64,
++    asked: bool,
++) -> Standing {
++    if attempts < GIVE_UP_AFTER {
++        return Standing::Open;
++    }
++    let due = retry_at.is_none_or(|at| at <= now_ms);
++    let asked_in_time = asked && now_ms - tried_at >= TOMBSTONE_ASKED_AFTER_MS;
++    if due || asked_in_time {
++        Standing::Open
++    } else {
++        Standing::Tombstoned
++    }
++}
++
++/// What an account says while messages couldn't be downloaded (its
++/// `sync_error`, and what a check someone asked for answers), or `None` when
++/// all went well. `outstanding` counts the messages whose failure is on
++/// record.
++pub fn incomplete_message(outstanding: usize) -> Option<String> {
++    match outstanding {
++        0 => None,
++        1 => Some("1 message could not be downloaded".to_owned()),
++        n => Some(format!("{n} messages could not be downloaded")),
++    }
++}
++
++/// How far back the mail history reached when a folder's delta link was
++/// made. The link only ever shows what changed since, so a history that
++/// grows later needs the folder read again.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum Boundary {
++    /// A link kept before boundaries were noted: left as it is.
++    Unknown,
++    /// All the folder's mail.
++    All,
++    /// Mail received at or after this time (ms since the epoch).
++    Since(i64),
++}
++
++impl Boundary {
++    pub fn of(since_ms: Option<i64>) -> Self {
++        since_ms.map_or(Self::All, Self::Since)
++    }
++}
++
++/// A delta link as the folder keeps it: `<boundary>|<link>`, the boundary
++/// being milliseconds or `all`. Only this code reads and writes it.
++pub fn encode_link(boundary: Boundary, link: &str) -> String {
++    match boundary {
++        Boundary::Unknown => link.to_owned(),
++        Boundary::All => format!("all|{link}"),
++        Boundary::Since(ms) => format!("{ms}|{link}"),
++    }
++}
++
++/// The boundary and the link a folder's stored link holds. A link without a
++/// prefix (kept before boundaries were noted) has an unknown boundary.
++pub fn split_link(stored: &str) -> (Boundary, &str) {
++    if let Some((prefix, link)) = stored.split_once('|') {
++        if prefix == "all" {
++            return (Boundary::All, link);
++        }
++        if let Ok(ms) = prefix.parse::<i64>() {
++            return (Boundary::Since(ms), link);
++        }
++    }
++    (Boundary::Unknown, stored)
++}
++
++/// Whether the mail history now reaches further back (`wanted`) than the
++/// link's feed was made for. One that only moves forward, as a window of
++/// months does day by day, never does.
++pub fn history_widened(made_for: Boundary, wanted: Option<i64>) -> bool {
++    match (made_for, wanted) {
++        (Boundary::Unknown | Boundary::All, _) => false,
++        (Boundary::Since(_), None) => true,
++        (Boundary::Since(was), Some(wanted)) => wanted < was,
++    }
++}
++
++/// What a complete round that started over may do about mail that was
++/// removed on the server while no feed told (a gap after an expired link).
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum Sweep {
++    Run,
++    /// The round didn't end with everything in place.
++    Incomplete,
++    /// The feed named nothing though the folder has mail: more likely a
++    /// feed that failed to say than a folder that emptied.
++    EmptyFeed,
++    /// The user's actions ran during the round, so mail may have moved into
++    /// the folder after the feed passed it.
++    ActionsRan,
++}
++
++pub fn sweep_allowed(tally: &RoundTally, seen: usize, rows_in_window: usize, actions_ran: bool) -> Sweep {
++    if tally.failed > 0 || tally.given_up > 0 {
++        Sweep::Incomplete
++    } else if seen == 0 && rows_in_window > 0 {
++        Sweep::EmptyFeed
++    } else if actions_ran {
++        Sweep::ActionsRan
++    } else {
++        Sweep::Run
++    }
++}
++
++/// What kind of trouble a failed cycle ran into, which decides what the
++/// account shows and how soon it tries again.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum Fault {
++    /// The application isn't accepted: a refused secret, a permission the
++    /// tenant hasn't granted, no way to keep the secret. Someone has to put
++    /// it right; there is no sign-in to redo.
++    Configuration,
++    /// Graph asked the account to wait.
++    Limited,
++    /// Graph can't be reached.
++    Network,
++    Other,
++}
++
++pub fn fault_of(error: &CoreError) -> Fault {
++    match error {
++        CoreError::Auth(_)
++        | CoreError::NeedsReauth
++        | CoreError::CredentialStoreUnavailable(_)
++        | CoreError::Keyring(_) => Fault::Configuration,
++        CoreError::RateLimited { .. } => Fault::Limited,
++        CoreError::Network(_)
++        | CoreError::ResponseTooLarge { .. }
++        | CoreError::Tls(_)
++        | CoreError::Offline => Fault::Network,
++        _ => Fault::Other,
++    }
++}
++
++/// How the file names of downloaded Graph originals end.
++pub const ORIGINAL_SUFFIX: &str = ".graph.eml";
 diff --git a/crates/flectar-mail-core/src/sync/graph/round.rs b/crates/flectar-mail-core/src/sync/graph/round.rs
 new file mode 100644
+index 0000000..c5dbe49
 --- /dev/null
 +++ b/crates/flectar-mail-core/src/sync/graph/round.rs
 @@ -0,0 +1,276 @@
@@ -6000,758 +6561,213 @@ new file mode 100644
 +        .await?;
 +    Ok(())
 +}
-diff --git a/crates/flectar-mail-core/src/sync/graph/failures.rs b/crates/flectar-mail-core/src/sync/graph/failures.rs
+diff --git a/crates/flectar-mail-core/src/sync/graph/search_ops.rs b/crates/flectar-mail-core/src/sync/graph/search_ops.rs
 new file mode 100644
+index 0000000..5c1e9d4
 --- /dev/null
-+++ b/crates/flectar-mail-core/src/sync/graph/failures.rs
-@@ -0,0 +1,156 @@
-+//! What the sync of a Graph account remembers of messages it couldn't
-+//! download. The records live in `sync_failures` (the header stage, which
-+//! IMAP uses for the same purpose), keyed by the folder and a number made of
-+//! the message's Graph id (see [`plan::failure_key`]) since Graph has no UIDs.
-+//!
-+//! A record of a failure that will come again (see
-+//! [`plan::is_deterministic_failure`]) counts toward giving up. Once the
-+//! count is reached, the record is a tombstone: it is kept, so the folder's
-+//! delta link may move past the message without the message being forgotten,
-+//! and the message is tried again only when its turn comes (see
-+//! [`plan::standing`]). Failures that are about the moment never count.
++++ b/crates/flectar-mail-core/src/sync/graph/search_ops.rs
+@@ -0,0 +1,204 @@
++//! A search of the mailbox on the server, for `Core::search_server`: what
++//! Graph's `$search` finds, kept here as headers so the mail list can show
++//! it, and the cursor the next page starts from.
 +
-+use super::plan;
++use super::folders;
++use super::ingest;
 +use crate::error::Result;
-+use rusqlite::{Connection, OptionalExtension, params};
++use crate::events::CoreEvent;
++use crate::graphmail::search::{self, SearchHit};
++use crate::graphmail::GraphMailApi;
++use crate::models::{roles, AccountConfig, ServerSearchCursor};
++use crate::search::Expr;
++use crate::sync::engine::{ServerHits, SyncCtx, SERVER_SEARCH_PAGES};
++use crate::sync::ingest::Importer;
++use rusqlite::{params, Connection, OptionalExtension};
 +use std::collections::{HashMap, HashSet};
 +
-+/// A message's record, as far as a round needs it.
-+#[derive(Debug, Clone, Copy)]
-+pub(super) struct Record {
-+    pub attempts: i64,
-+    pub retry_at: Option<i64>,
-+    pub tried_at: i64,
-+}
++/// A local folder a hit is filed in: its id and the role it takes.
++type LocalFolder = (i64, Option<&'static str>);
 +
-+/// The records of a folder, by the key of the message.
-+pub(super) fn of_folder(conn: &Connection, folder_id: i64) -> Result<HashMap<i64, Record>> {
-+    let mut stmt = conn.prepare(
-+        "SELECT uid, attempts, next_retry_at, updated_at FROM sync_failures
-+         WHERE folder_id = ?1 AND stage = 'header' AND uid IS NOT NULL",
-+    )?;
-+    let rows = stmt
-+        .query_map(params![folder_id], |row| {
-+            Ok((
-+                row.get::<_, i64>(0)?,
-+                Record {
-+                    attempts: row.get(1)?,
-+                    retry_at: row.get(2)?,
-+                    tried_at: row.get(3)?,
-+                },
-+            ))
-+        })?
-+        .collect::<rusqlite::Result<HashMap<_, _>>>()?;
-+    Ok(rows)
-+}
-+
-+/// Notes that a message failed once more. Returns the count of failures that
-+/// count, which is [`plan::GIVE_UP_AFTER`] or more for a message given up on.
-+pub(super) fn record(
-+    conn: &Connection,
-+    folder_id: i64,
-+    key: i64,
-+    error: &str,
-+    deterministic: bool,
-+    now_ms: i64,
-+) -> Result<i64> {
-+    let previous: Option<(i64, Option<i64>)> = conn
-+        .query_row(
-+            "SELECT attempts, next_retry_at FROM sync_failures
-+             WHERE folder_id = ?1 AND stage = 'header' AND uid = ?2",
-+            params![folder_id, key],
-+            |row| Ok((row.get(0)?, row.get(1)?)),
-+        )
-+        .optional()?;
-+    let (attempts, retry_at) = plan::after_failure(previous, deterministic, now_ms);
-+    conn.execute(
-+        "INSERT INTO sync_failures (
-+             account_id, stage, folder_id, uid, attempts, next_retry_at, last_error,
-+             created_at, updated_at
-+         )
-+         SELECT account_id, 'header', id, ?2, ?3, ?4, ?5, ?6, ?6
-+         FROM folders WHERE id = ?1
-+         ON CONFLICT(folder_id, uid) WHERE stage = 'header' DO UPDATE SET
-+             attempts = excluded.attempts,
-+             next_retry_at = excluded.next_retry_at,
-+             last_error = excluded.last_error,
-+             updated_at = excluded.updated_at",
-+        params![folder_id, key, attempts, retry_at, error, now_ms],
-+    )?;
-+    Ok(attempts)
-+}
-+
-+/// The message is here, or gone from the server: nothing is left to retry.
-+pub(super) fn clear_message(conn: &Connection, folder_id: i64, key: i64) -> Result<()> {
-+    conn.execute(
-+        "DELETE FROM sync_failures
-+         WHERE folder_id = ?1 AND stage = 'header' AND uid = ?2",
-+        params![folder_id, key],
-+    )?;
-+    Ok(())
-+}
-+
-+/// A round of the folder ended with everything in place: failures that
-+/// haven't been given up on belong to messages that are gone since, or the
-+/// round would have stored them. Tombstones stay.
-+pub(super) fn clear_open(conn: &Connection, folder_id: i64) -> Result<()> {
-+    conn.execute(
-+        "DELETE FROM sync_failures
-+         WHERE folder_id = ?1 AND stage = 'header' AND attempts < ?2",
-+        params![folder_id, plan::GIVE_UP_AFTER],
-+    )?;
-+    Ok(())
-+}
-+
-+/// A fresh read of the folder named every message it has, and `seen` holds
-+/// their keys: a tombstone of a message it didn't name is of a message that
-+/// is gone, and goes with it. Returns how many went.
-+pub(super) fn prune_tombstones(
-+    conn: &Connection,
-+    folder_id: i64,
-+    seen: &HashSet<i64>,
-+) -> Result<usize> {
-+    let mut stmt = conn.prepare(
-+        "SELECT uid FROM sync_failures
-+         WHERE folder_id = ?1 AND stage = 'header' AND attempts >= ?2 AND uid IS NOT NULL",
-+    )?;
-+    let gone: Vec<i64> = stmt
-+        .query_map(params![folder_id, plan::GIVE_UP_AFTER], |row| row.get(0))?
-+        .collect::<rusqlite::Result<Vec<_>>>()?
-+        .into_iter()
-+        .filter(|key| !seen.contains(key))
-+        .collect();
-+    drop(stmt);
-+    for key in &gone {
-+        clear_message(conn, folder_id, *key)?;
-+    }
-+    Ok(gone.len())
-+}
-+
-+/// Whether a message of the folder that was given up on may be tried again
-+/// now (its turn came, or someone asked and it wasn't tried just now). The
-+/// folder is then read again from its start, since its feed won't name the
-+/// message.
-+pub(super) fn retry_due(
-+    conn: &Connection,
-+    folder_id: i64,
-+    now_ms: i64,
-+    asked: bool,
-+) -> Result<bool> {
-+    Ok(of_folder(conn, folder_id)?.values().any(|record| {
-+        record.attempts >= plan::GIVE_UP_AFTER
-+            && plan::standing(record.attempts, record.retry_at, record.tried_at, now_ms, asked)
-+                == plan::Standing::Open
-+    }))
-+}
-+
-+/// How many of the account's messages couldn't be downloaded and haven't
-+/// been since: failures that count, failures that don't, and tombstones.
-+pub(super) fn outstanding(conn: &Connection, account_id: i64) -> Result<usize> {
-+    let count: i64 = conn.query_row(
-+        "SELECT COUNT(*) FROM sync_failures WHERE account_id = ?1 AND stage = 'header'",
-+        params![account_id],
-+        |row| row.get(0),
-+    )?;
-+    Ok(usize::try_from(count).unwrap_or_default())
-+}
-diff --git a/crates/flectar-mail-core/src/sync/graph/actions/send.rs b/crates/flectar-mail-core/src/sync/graph/actions/send.rs
-new file mode 100644
---- /dev/null
-+++ b/crates/flectar-mail-core/src/sync/graph/actions/send.rs
-@@ -0,0 +1,589 @@
-+//! Sending from a Graph account: a queued draft, and the read receipts that
-+//! answer a request.
-+//!
-+//! The message goes out as the one RFC 5322 file the SMTP path builds, through
-+//! `sendMail`. Graph answers `202 Accepted` without naming the message, and
-+//! files a copy in the mailbox's Sent Items by itself, which sync brings in. So
-+//! the draft becomes the Sent row exactly as the SMTP path does it (same
-+//! Message-ID, original kept), with no Graph id yet: when sync meets the copy
-+//! in Sent Items it links it to that row (see `ingest::local_copy_of_sent`)
-+//! instead of adding a second one.
-+
-+use super::super::plan::ORIGINAL_SUFFIX;
-+use super::tolerate_missing;
-+use crate::db::repo;
-+use crate::error::{CoreError, Result};
-+use crate::events::CoreEvent;
-+use crate::graphmail::GraphMailApi;
-+use crate::models::{AccountConfig, SenderDeliveryStatus, now_ms, roles};
-+use crate::queue::{Outgoing, build_outgoing, shared_outgoing};
-+use crate::sync::engine::SyncCtx;
-+use rusqlite::{OptionalExtension, params};
-+use tokio::time::{Duration, Instant};
-+
-+/// How long to wait before each look in Sent Items for a message whose send
-+/// ended without an answer. Exchange files the copy some seconds after it takes
-+/// the message, so the looks are spaced out.
-+const SENT_COPY_WAITS: [Duration; 3] = [
-+    Duration::from_secs(3),
-+    Duration::from_secs(8),
-+    Duration::from_secs(20),
-+];
-+/// All the time the looks may take, whatever the requests add to the waits.
-+const SENT_COPY_BUDGET: Duration = Duration::from_secs(45);
-+
-+/// Send the draft the `send` action names.
-+pub(super) async fn send_draft(
++/// Searches the account's mailbox for `tree` from `cursor`: the newest
++/// `limit` messages it finds, kept here as their headers.
++pub(crate) async fn search_server(
 +    ctx: &SyncCtx,
 +    config: &AccountConfig,
 +    api: &GraphMailApi,
-+    action: &repo::actions::PendingAction,
-+) -> Result<()> {
-+    let Some(draft_id) = action.payload["draftId"].as_i64() else {
-+        return Err(CoreError::NotFound("the draft of a queued send".into()));
-+    };
-+    let action_id = action.id;
++    tree: &Expr,
++    cursor: &ServerSearchCursor,
++    limit: usize,
++) -> Result<ServerHits> {
 +    let account_id = config.id;
-+    // A note left by an earlier try belongs to that try: this one starts afresh.
-+    if action.payload["smtpEndOfData"].as_bool() == Some(true) {
-+        ctx.db
-+            .write(move |conn| repo::actions::forget_end_of_data(conn, action_id))
-+            .await?;
-+    }
-+    // A send queued before the account stopped sending fails for good.
-+    if !config.sends_mail() {
-+        return Err(CoreError::NotFound(format!(
-+            "a way to send mail for {}",
-+            config.email
-+        )));
-+    }
-+    tracing::info!(account_id, draft_id, "graph send: starting");
-+
-+    // Another device's message, kept here as a draft: it goes out as that
-+    // device built it, protected there if at all.
-+    let shared = action.payload["asIs"].as_bool() == Some(true);
-+    let outgoing = match action.payload["syncedSend"].as_str().filter(|_| shared) {
-+        Some(sync_id) => shared_outgoing(&ctx.db, account_id, sync_id).await?,
-+        None => build_outgoing(&ctx.db, &ctx.paths, account_id, draft_id).await?,
-+    };
-+    let Outgoing {
-+        message_id: msg_id,
-+        raw,
-+        from,
-+        recipients,
-+        security_recipients,
-+        ..
-+    } = outgoing;
-+    let raw = if shared {
-+        raw
-+    } else {
-+        crate::mail_security::protect_draft(&ctx.db, account_id, draft_id, raw, security_recipients)
-+            .await?
-+    };
-+    if recipients.is_empty() {
-+        return Err(CoreError::NotFound("a recipient for the message".into()));
-+    }
-+
-+    // Persist the exact protected MIME and the Message-ID before the request.
-+    // A retry then sends the same message, so the copy in Sent Items can be
-+    // recognized by its Message-ID. The file is the row's original for good
-+    // (it becomes the Sent row's), named like the originals sync downloads.
-+    let bare_id = msg_id.trim_matches(['<', '>']).to_owned();
-+    let raw_path = ctx
-+        .paths
-+        .mail_dir(account_id)
-+        .join(format!("{draft_id}.outgoing{ORIGINAL_SUFFIX}"));
-+    crate::file_io::write_atomic(&raw_path, &raw, "outgoing MIME snapshot").await?;
-+    let snapshot_path = raw_path.to_string_lossy().into_owned();
-+    let stable_id = bare_id.clone();
-+    let stored_path = snapshot_path.clone();
-+    let recorded_previous = action.payload["previousOriginal"]
-+        .as_str()
-+        .map(str::to_owned);
-+    // What the draft has before this send: the Graph id of a draft opened from
-+    // the mailbox's own Drafts folder (sync may link the row to another id once
-+    // the message is out, which must not be mistaken for it), and the original
-+    // it had, which the snapshot replaces. Whether an earlier try got as far as
-+    // the snapshot is read here too.
-+    let (server_draft, previous_original, prepared_before) = ctx
-+        .db
-+        .write(move |conn| {
-+            let (server_draft, previous): (Option<String>, Option<String>) = conn
-+                .query_row(
-+                    "SELECT graph_id, raw_path FROM messages WHERE id = ?1",
-+                    params![draft_id],
-+                    |row| Ok((row.get(0)?, row.get(1)?)),
-+                )
-+                .optional()?
-+                .unwrap_or_default();
-+            let prepared_before = previous.as_deref() == Some(stored_path.as_str());
-+            // A retry finds the snapshot where the first try left it, so the
-+            // original it replaced is remembered in the action.
-+            let previous_original = previous.filter(|path| *path != stored_path);
-+            if let Some(path) = &previous_original {
-+                conn.execute(
-+                    "UPDATE pending_actions SET payload = json_set(payload, '$.previousOriginal', ?2)
-+                     WHERE id = ?1",
-+                    params![action_id, path],
-+                )?;
-+            }
-+            conn.execute(
-+                "UPDATE messages SET message_id = ?2, raw_path = ?3 WHERE id = ?1",
-+                params![draft_id, stable_id, stored_path],
-+            )?;
-+            Ok((
-+                server_draft,
-+                previous_original.or(recorded_previous),
-+                prepared_before,
-+            ))
-+        })
-+        .await?;
-+
-+    // Before anything is sent, Sent Items says whether this message went out
-+    // already: a try that stopped before it could tell (the app quit, the
-+    // answer was lost, the send was put off), or another of the user's devices
-+    // that took the message over. A message that has been prepared or tried
-+    // before is never sent again unblind, as a second copy can't be taken back.
-+    // A lookup that fails stops the send, to be tried again later; a lookup
-+    // that finds nothing is the all clear. Microsoft 365 files every message
-+    // sent through it in Sent Items.
-+    let must_look = action.payload["checkFirst"].as_bool() == Some(true)
-+        || prepared_before
-+        || action.attempts > 0;
-+    let already_sent = if must_look {
-+        in_sent_items(api, &bare_id).await?
-+    } else {
-+        false
-+    };
-+
-+    if !already_sent {
-+        // A draft this device filed in the mailbox's Drafts folder gives that
-+        // copy up before the message goes out: a send whose local finish is
-+        // lost then leaves a draft that lives only here, which sync settles by
-+        // the copy in Sent Items. A copy the mailbox kept linked stays, and
-+        // `finish_sent` removes it once the send has ended.
-+        if let Some(graph_id) = server_draft.as_deref() {
-+            match crate::graphmail::drafts::discard(api, graph_id).await {
-+                Ok(()) | Err(CoreError::NotFound(_)) => {
-+                    let id = graph_id.to_owned();
-+                    ctx.db
-+                        .write(move |conn| {
-+                            conn.execute(
-+                                "UPDATE messages
-+                                 SET graph_id = NULL, graph_change_key = NULL
-+                                 WHERE id = ?1 AND graph_id = ?2",
-+                                params![draft_id, id],
-+                            )?;
-+                            Ok(())
-+                        })
-+                        .await?;
-+                }
-+                Err(error) => {
-+                    tracing::warn!(
-+                        account_id,
-+                        draft_id,
-+                        error = %error,
-+                        "could not remove the draft from the mailbox before sending"
-+                    );
-+                }
-+            }
-+        }
-+        // From here on Graph may take the message, whatever happens to this
-+        // device: a note of that is saved first, to stable storage, so a send
-+        // that stops before the answer comes, as when the app stops, is never
-+        // sent again by itself (see `repo::actions::recover_inflight`).
-+        ctx.db
-+            .write_durable(move |tx| repo::actions::note_end_of_data(tx, action_id))
-+            .await?;
-+        tracing::info!(
-+            account_id,
-+            recipients = recipients.len(),
-+            bytes = raw.len(),
-+            "graph send: dispatching",
-+        );
-+        match api.send_mime(&raw).await {
-+            Ok(()) => {}
-+            Err(CoreError::SendUncertain(note)) => {
-+                // The answer was lost. Sent Items says whether the message
-+                // went out, once Exchange has filed its copy there; if it never
-+                // shows, the message may still have gone out.
-+                if !wait_for_sent_copy(api, &bare_id).await {
-+                    return Err(CoreError::SendUncertain(note));
-+                }
-+                tracing::info!(account_id, draft_id, "graph send: the copy is in Sent Items");
-+            }
-+            Err(error) => {
-+                // Auth, throttling, a refusal or no network: Graph didn't take
-+                // the message, and the next try may send it.
-+                let _ = ctx
-+                    .db
-+                    .write(move |conn| repo::actions::forget_end_of_data(conn, action_id))
-+                    .await;
-+                return Err(error);
-+            }
-+        }
-+    }
-+
-+    // Best effort: after Graph took the message, failing here must not make
-+    // the durable action retry and send the message twice.
-+    let sender = from.clone();
-+    if let Err(error) = ctx
-+        .db
-+        .write(move |conn| {
-+            repo::sender_identities::record_delivery(
-+                conn,
-+                account_id,
-+                &sender,
-+                SenderDeliveryStatus::Confirmed,
-+                None,
-+            )
-+        })
-+        .await
-+    {
-+        tracing::warn!(account_id, error = %error, "could not record sender delivery outcome");
-+    }
-+    // The message is out. Filing it here is one transaction; if that fails the
-+    // draft stays as it is (see `settle_unfiled`), never sent again.
-+    let sent = SentMessage {
-+        account_id,
-+        action_id,
-+        draft_id,
-+        message_id: bare_id,
-+        original_path: snapshot_path,
-+        previous_original,
-+        server_draft,
-+    };
-+    if let Err(error) = finish_sent(ctx, api, &sent, raw).await {
-+        tracing::warn!(account_id, draft_id, error = %error, "sent, but could not file the draft locally");
-+        settle_unfiled(ctx, &sent).await?;
-+    }
-+    tracing::info!(account_id, draft_id, "graph send: complete");
-+    Ok(())
-+}
-+
-+/// The message went out but this device could not turn its draft into the Sent
-+/// row. The draft stays as it is, with the Message-ID it went out under (stored
-+/// before the send): that is what sync matches the copy in Sent Items by, and
-+/// sync then settles the draft as it would the row of a send it never saw
-+/// finish. The action ends only if that still holds, so it is never sent again;
-+/// otherwise nothing could tell this draft from a message that never went, and
-+/// the send ends as one that may have gone out, for the user to check in Sent.
-+async fn settle_unfiled(ctx: &SyncCtx, sent: &SentMessage) -> Result<()> {
-+    let draft_id = sent.draft_id;
-+    let message_id = sent.message_id.clone();
-+    let settled = ctx
-+        .db
-+        .read(move |conn| {
-+            // A draft that is gone has nothing left to settle.
-+            Ok(conn.query_row(
-+                "SELECT NOT EXISTS(SELECT 1 FROM messages WHERE id = ?1)
-+                     OR EXISTS(SELECT 1 FROM messages WHERE id = ?1 AND message_id = ?2)",
-+                params![draft_id, message_id],
-+                |row| row.get::<_, bool>(0),
-+            )?)
-+        })
-+        .await
-+        .unwrap_or(false);
-+    if settled {
-+        Ok(())
-+    } else {
-+        Err(CoreError::SendUncertain(
-+            "the message went out, but this device could not file it; check Sent before sending it again".into(),
-+        ))
-+    }
-+}
-+
-+/// A message that went out.
-+struct SentMessage {
-+    account_id: i64,
-+    action_id: i64,
-+    draft_id: i64,
-+    /// Its Message-ID without angle brackets, the form `mail-parser` yields.
-+    message_id: String,
-+    /// The file holding the message as it was sent.
-+    original_path: String,
-+    /// The file the draft had before the send, which the row no longer refers to.
-+    previous_original: Option<String>,
-+    /// The Graph id the draft had before the send (see `send_draft`).
-+    server_draft: Option<String>,
-+}
-+
-+/// What a finished send leaves to do outside its transaction.
-+struct Finished {
-+    thread_id: Option<i64>,
-+    /// Originals nothing refers to any more.
-+    unused_originals: Vec<String>,
-+    staged_paths: Vec<String>,
-+    /// The draft the mailbox itself still has, to remove.
-+    server_draft: Option<String>,
-+}
-+
-+/// Turn a draft into the row of the message that was sent from it, as the SMTP
-+/// path does (`queue::send_action`): sent, read, in the Sent folder, dated
-+/// `sent_at`, with no UID, and its composer leftovers gone. Whatever else the
-+/// row says (its Message-ID, its original, its Graph id) is as it was.
-+///
-+/// This is only the local half, in the caller's transaction: it asks Graph
-+/// nothing and settles no request. It is the same for a send this device saw
-+/// finish and for one sync later finds in Sent Items under the draft's
-+/// Message-ID.
-+///
-+/// - The row is updated, `drafts_meta` goes, the staged draft attachments are
-+///   taken off it, the thread is recomputed, the row is indexed and its
-+///   recipients are learned as contacts (once, whoever gets there first).
-+/// - The draft's `send` actions that are still pending or in flight are done,
-+///   and so are those that ended as "may have gone out" (`uncertain`): the
-+///   message is known to have gone out now.
-+///
-+/// Returns the staged attachment paths the caller removes with
-+/// `crate::remove_staged_attachment` once the transaction commits. A draft
-+/// that isn't here any more gives none.
-+pub(crate) fn finish_draft_as_sent(
-+    tx: &rusqlite::Connection,
-+    draft_id: i64,
-+    sent_folder_id: i64,
-+    sent_at: i64,
-+) -> Result<Vec<String>> {
-+    let Some(row) = repo::messages::get_row(tx, draft_id)? else {
-+        return Ok(Vec::default());
-+    };
-+    tx.execute(
-+        "UPDATE messages SET is_draft = 0, is_outgoing = 1, is_read = 1,
-+                folder_id = ?2, uid = NULL, date = ?3
-+         WHERE id = ?1",
-+        params![draft_id, sent_folder_id, sent_at],
-+    )?;
-+    tx.execute(
-+        "DELETE FROM drafts_meta WHERE message_id = ?1",
-+        params![draft_id],
-+    )?;
-+    let staged_paths = repo::messages::take_draft_attachment_paths(tx, draft_id)?;
-+    if let Some(thread_id) = row.thread_id {
-+        repo::threads::recompute(tx, thread_id)?;
-+    }
-+    repo::search::index_message(tx, draft_id)?;
-+    repo::contacts::record_sent_recipients(tx, row.account_id, draft_id, sent_at)?;
-+    let mut stmt = tx.prepare(
-+        "SELECT id FROM pending_actions
-+         WHERE message_id = ?1 AND kind = 'send'
-+           AND (state IN ('pending', 'inflight')
-+                OR (state = 'failed' AND json_extract(payload, '$.uncertain') = 1))",
-+    )?;
-+    let sends = stmt
-+        .query_map(params![draft_id], |row| row.get::<_, i64>(0))?
-+        .collect::<rusqlite::Result<Vec<_>>>()?;
-+    drop(stmt);
-+    for action_id in sends {
-+        repo::actions::set_state(tx, action_id, "done", None)?;
-+    }
-+    Ok(staged_paths)
-+}
-+
-+/// The message went out: the draft becomes the row of the message sent, and
-+/// its action ends, in one commit. A restart then never sends it again.
-+///
-+/// The row is made as the SMTP path makes it (`queue::send_action`): sent, read,
-+/// in Sent, dated now, with the Message-ID and original of what went out. It has
-+/// no Graph id, which tells sync that the copy Exchange keeps in Sent Items is
-+/// the server side of this row. Where that copy is here already (a sync met it
-+/// before the send was seen to finish), the draft goes instead, as a second row
-+/// would show the message twice.
-+async fn finish_sent(
-+    ctx: &SyncCtx,
-+    api: &GraphMailApi,
-+    sent: &SentMessage,
-+    raw: Vec<u8>,
-+) -> Result<()> {
-+    let SentMessage {
-+        account_id,
-+        action_id,
-+        draft_id,
-+        ..
-+    } = *sent;
-+    let message_id = sent.message_id.clone();
-+    let original_path = sent.original_path.clone();
-+    let draft_server_id = sent.server_draft.clone();
-+    let sent_at = now_ms();
-+    let finished = ctx
-+        .db
-+        .write(move |conn| {
-+            let tx = conn.transaction()?;
-+            let Some(row) = repo::messages::get_row(&tx, draft_id)? else {
-+                // The draft was deleted while the message went out.
-+                repo::actions::set_state(&tx, action_id, "done", None)?;
-+                tx.commit()?;
-+                return Ok(Finished {
-+                    thread_id: None,
-+                    unused_originals: vec![original_path],
-+                    staged_paths: Vec::default(),
-+                    server_draft: draft_server_id,
-+                });
-+            };
-+            let current_id: Option<String> = tx.query_row(
-+                "SELECT graph_id FROM messages WHERE id = ?1",
-+                params![draft_id],
-+                |row| row.get(0),
-+            )?;
-+            // Only an id the draft already had names a draft in the mailbox. One
-+            // that sync linked to the row since is the Sent Items copy, which
-+            // stays.
-+            let server_draft = draft_server_id.filter(|id| current_id.as_ref() == Some(id));
-+            let sent_folder = repo::folders::by_role(&tx, account_id, roles::SENT)?.map(|f| f.id);
-+            let copy_is_here: bool = tx.query_row(
-+                "SELECT EXISTS(
-+                   SELECT 1 FROM messages m JOIN folders f ON f.id = m.folder_id
-+                   WHERE m.account_id = ?1 AND m.message_id = ?2 AND m.graph_id IS NOT NULL
-+                     AND m.id <> ?3 AND f.role = 'sent'
-+                 )",
-+                params![account_id, message_id, draft_id],
-+                |row| row.get(0),
-+            )?;
-+            let mut unused_originals: Vec<String> = Vec::with_capacity(2);
-+            let staged_paths = match sent_folder.filter(|_| !copy_is_here) {
-+                Some(sent_folder) => {
-+                    // The Message-ID and the original were stored before the
-+                    // send; they are set again so the row is right whatever
-+                    // happened to it since. A draft that was the mailbox's own
-+                    // gives up its id: the row now waits for the id of the copy
-+                    // in Sent Items.
-+                    tx.execute(
-+                        "UPDATE messages SET message_id = ?2, raw_path = ?3,
-+                                graph_id = CASE WHEN ?4 THEN NULL ELSE graph_id END,
-+                                graph_change_key =
-+                                    CASE WHEN ?4 THEN NULL ELSE graph_change_key END
-+                         WHERE id = ?1",
-+                        params![draft_id, message_id, original_path, server_draft.is_some()],
-+                    )?;
-+                    // The row keeps the body the composer stored, and a body
-+                    // that is there is what stops sync from storing the copy's
-+                    // over it. A row without one (a message another device
-+                    // scheduled) gets it from what was sent.
-+                    let has_body: bool = tx.query_row(
-+                        "SELECT EXISTS(
-+                           SELECT 1 FROM messages m JOIN message_bodies b ON b.message_id = m.id
-+                           WHERE m.id = ?1 AND m.body_state = 'cached'
-+                         )",
-+                        params![draft_id],
-+                        |row| row.get(0),
-+                    )?;
-+                    if !has_body {
-+                        let parsed = crate::sync::ingest::parse_or_text(&raw);
-+                        crate::sync::ingest::store_body(&tx, draft_id, &original_path, &parsed)?;
-+                    }
-+                    finish_draft_as_sent(&tx, draft_id, sent_folder, sent_at)?
-+                }
-+                None => {
-+                    // Sent Items brings the message in by itself.
-+                    repo::contacts::record_sent_recipients(&tx, account_id, draft_id, sent_at)?;
-+                    let staged_paths = repo::messages::take_draft_attachment_paths(&tx, draft_id)?;
-+                    repo::messages::delete(&tx, draft_id)?;
-+                    if let Some(thread_id) = row.thread_id {
-+                        repo::threads::recompute(&tx, thread_id)?;
-+                    }
-+                    unused_originals.push(original_path);
-+                    staged_paths
-+                }
-+            };
-+            // Delivery and its completion commit together. This narrows the
-+            // unavoidable window between the request and SQLite, and keeps a
-+            // restart from sending the message again.
-+            repo::actions::set_state(&tx, action_id, "done", None)?;
-+            tx.commit()?;
-+            Ok(Finished {
-+                thread_id: row.thread_id,
-+                unused_originals,
-+                staged_paths,
-+                server_draft,
-+            })
-+        })
-+        .await?;
-+
-+    for path in finished.staged_paths {
-+        crate::remove_staged_attachment(&ctx.paths.draft_attachments_dir(), &path).await;
-+    }
-+    for path in finished.unused_originals {
-+        let _ = tokio::fs::remove_file(path).await;
-+    }
-+    // The original the draft had before the snapshot replaced it (a draft that
-+    // came from the mailbox's Drafts folder has one) is nothing's now.
-+    if let Some(path) = sent
-+        .previous_original
-+        .as_ref()
-+        .filter(|path| **path != sent.original_path)
-+    {
-+        let _ = tokio::fs::remove_file(path).await;
-+    }
-+    if let Some(graph_id) = finished.server_draft {
-+        // Best effort: a draft left in the mailbox is a nuisance, not a reason
-+        // to send the message again.
-+        if let Err(error) = tolerate_missing(api.delete_message(&graph_id).await) {
-+            tracing::warn!(account_id, error = %error, "could not remove the sent draft from the mailbox");
-+        }
-+    }
-+    if let Some(thread_id) = finished.thread_id {
-+        ctx.bus.emit(CoreEvent::MailUpdated {
-+            thread_ids: vec![thread_id],
-+        });
-+    }
-+    Ok(())
-+}
-+
-+/// Whether Sent Items holds the message with this Message-ID: one exact
-+/// lookup, which the mailbox answers from its own index, not from what sync
-+/// has kept here.
-+async fn in_sent_items(api: &GraphMailApi, message_id: &str) -> Result<bool> {
-+    Ok(api.find_in_sent(message_id).await?.is_some())
-+}
-+
-+/// Look in Sent Items for a message whose send ended without an answer, a few
-+/// times and later each time: Exchange files its copy there some seconds after
-+/// it takes the message, so a first look that comes up empty says little. A look
-+/// that fails counts as one that finds nothing. False once the budget is spent.
-+async fn wait_for_sent_copy(api: &GraphMailApi, message_id: &str) -> bool {
-+    let started = Instant::now();
-+    for wait in SENT_COPY_WAITS {
-+        if started.elapsed() + wait > SENT_COPY_BUDGET {
++    let query = crate::search::server::graph(tree);
++    let mut next_link = cursor.page_token.clone().filter(|token| !token.is_empty());
++    let mut message_ids: Vec<i64> = Vec::new();
++    let mut seen: HashSet<i64> = HashSet::new();
++    for _ in 0..SERVER_SEARCH_PAGES {
++        let page = search::search_page(api, &query, limit, next_link.as_deref()).await?;
++        next_link = page.next.clone();
++        if page.hits.is_empty() {
 +            break;
 +        }
-+        tokio::time::sleep(wait).await;
-+        if matches!(in_sent_items(api, message_id).await, Ok(true)) {
-+            return true;
++        let (ids, added, thread_ids) = store_page(ctx, account_id, api, &page.hits).await?;
++        for id in ids {
++            if seen.insert(id) {
++                message_ids.push(id);
++            }
++        }
++        if !thread_ids.is_empty() {
++            ctx.bus.emit(CoreEvent::MailUpdated { thread_ids });
++        }
++        // Nothing new on this page means the rest is mail kept here already;
++        // ask again only when someone wants a later page.
++        if next_link.is_none() || added == 0 {
++            break;
 +        }
 +    }
-+    false
++    Ok(ServerHits {
++        message_ids,
++        next: next_link.map(|link| ServerSearchCursor {
++            page_token: Some(link),
++            ..ServerSearchCursor::default()
++        }),
++    })
 +}
 +
-+/// Send the read receipt `action` agreed to. Graph keeps no mark for an
-+/// answered request, so only the receipt goes, from the address the message
-+/// reached.
-+pub(super) async fn read_receipt(
++/// Keeps the hits that aren't here already as header rows, and returns every
++/// hit's local id in page order, how many were new, and the threads they
++/// touched.
++async fn store_page(
 +    ctx: &SyncCtx,
-+    config: &AccountConfig,
++    account_id: i64,
 +    api: &GraphMailApi,
-+    action: &repo::actions::PendingAction,
-+) -> Result<()> {
-+    let (Some(message_id), true) = (
-+        action.message_id,
-+        action.payload["send"].as_bool() == Some(true),
-+    ) else {
-+        return Ok(());
-+    };
-+    let user_agreed = action.payload["userAgreed"].as_bool().unwrap_or(false);
-+    let Some(receipt) =
-+        crate::read_receipts::prepare(ctx, config.id, message_id, user_agreed).await?
-+    else {
-+        return Ok(());
-+    };
-+    match api.send_mime(&receipt.raw).await {
-+        // A second receipt would only annoy the sender; a lost one costs
-+        // nothing, so one that may have gone is not sent again.
-+        Err(CoreError::SendUncertain(_)) => {
-+            tracing::warn!(
-+                account_id = config.id,
-+                "read receipt outcome unknown; not sending it again"
-+            );
-+            Ok(())
-+        }
-+        other => other,
++    hits: &[SearchHit],
++) -> Result<(Vec<i64>, usize, Vec<i64>)> {
++    let wanted = hits.iter().map(|hit| hit.id.clone()).collect::<Vec<_>>();
++    let kept = ctx
++        .db
++        .read(move |conn| {
++            let mut kept = HashMap::new();
++            for graph_id in wanted {
++                if let Some(message_id) = kept_id(conn, account_id, &graph_id)? {
++                    kept.insert(graph_id, message_id);
++                }
++            }
++            Ok(kept)
++        })
++        .await?;
++    let mut folders = local_folders(ctx, account_id, hits).await?;
++    // A new hit in a folder the table hasn't seen yet needs the listing a
++    // cycle mirrors; the folder list is the only place a local folder can
++    // come from.
++    let unknown = hits.iter().any(|hit| {
++        !kept.contains_key(&hit.id)
++            && hit
++                .folder_id
++                .as_deref()
++                .is_some_and(|graph_id| !folders.contains_key(graph_id))
++    });
++    if unknown {
++        folders::sync_folders(ctx, account_id, api).await?;
++        folders = local_folders(ctx, account_id, hits).await?;
 +    }
++    let hits = hits.to_vec();
++    ctx.db
++        .write(move |conn| {
++            let tx = conn.transaction()?;
++            let mut importer = Importer::new(&tx, account_id)?;
++            let mut ids = Vec::with_capacity(hits.len());
++            let mut added = 0;
++            for hit in &hits {
++                if let Some(message_id) = kept.get(&hit.id) {
++                    ids.push(*message_id);
++                    continue;
++                }
++                let Some(folder) = hit
++                    .folder_id
++                    .as_deref()
++                    .and_then(|graph_id| folders.get(graph_id))
++                else {
++                    tracing::debug!(
++                        account_id,
++                        message = %hit.id,
++                        "a search hit is in a folder this account does not keep"
++                    );
++                    continue;
++                };
++                let message_id = ingest::store_search_hit(&tx, &mut importer, folder.0, folder.1, hit)?;
++                ids.push(message_id);
++                added += 1;
++            }
++            let (thread_ids, _) = importer.finish(&tx)?;
++            tx.commit()?;
++            Ok((ids, added, thread_ids))
++        })
++        .await
++}
++
++/// The local folders the hits name, by Graph id. A hit without a folder, or
++/// in one the table doesn't have, is left out.
++async fn local_folders(
++    ctx: &SyncCtx,
++    account_id: i64,
++    hits: &[SearchHit],
++) -> Result<HashMap<String, LocalFolder>> {
++    let wanted = hits
++        .iter()
++        .filter_map(|hit| hit.folder_id.clone())
++        .collect::<Vec<_>>();
++    ctx.db
++        .read(move |conn| folder_rows(conn, account_id, &wanted))
++        .await
++}
++
++fn folder_rows(
++    conn: &Connection,
++    account_id: i64,
++    graph_ids: &[String],
++) -> Result<HashMap<String, LocalFolder>> {
++    let mut stmt = conn
++        .prepare_cached("SELECT id, role FROM folders WHERE account_id = ?1 AND graph_id = ?2")?;
++    let mut folders = HashMap::new();
++    for graph_id in graph_ids {
++        if folders.contains_key(graph_id) {
++            continue;
++        }
++        let row = stmt
++            .query_row(params![account_id, graph_id], |row| {
++                Ok((
++                    row.get::<_, i64>(0)?,
++                    row.get::<_, Option<String>>(1)?,
++                ))
++            })
++            .optional()?;
++        if let Some((id, role)) = row {
++            folders.insert(graph_id.clone(), (id, role.as_deref().and_then(role_name)));
++        }
++    }
++    Ok(folders)
++}
++
++/// The role a stored folder holds, as the constants the importer compares.
++fn role_name(role: &str) -> Option<&'static str> {
++    [
++        roles::INBOX,
++        roles::ARCHIVE,
++        roles::SENT,
++        roles::DRAFTS,
++        roles::TRASH,
++        roles::SPAM,
++    ]
++    .into_iter()
++    .find(|known| *known == role)
++}
++
++/// The local row a Graph message already has, when it is kept here.
++fn kept_id(conn: &Connection, account_id: i64, graph_id: &str) -> Result<Option<i64>> {
++    Ok(conn
++        .query_row(
++            "SELECT id FROM messages WHERE account_id = ?1 AND graph_id = ?2 LIMIT 1",
++            params![account_id, graph_id],
++            |row| row.get(0),
++        )
++        .optional()?)
 +}

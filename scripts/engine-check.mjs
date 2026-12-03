@@ -505,26 +505,26 @@ try {
   // ---- B10：AI / 翻译 ----
   {
     const statusAi = await call('ai/status')
-    check('ai/status 未配置形状', statusAi?.configured === false && statusAi?.available === true && statusAi?.privacy === false && statusAi?.keySaved === false)
-    const settingsAi = await call('ai/settings')
-    check('ai/settings 空形状', settingsAi?.settings?.url === '' && Array.isArray(settingsAi?.settings?.prompts))
-    await expectError('AI 未配置时 summarize 拒绝', call('ai/summarize', { threadId: 1 }), -32000, 'AI_NOT_CONFIGURED')
-    await expectError('AI 隐私关时改写拒绝', call('ai/rewrite', { text: 'x' }), -32000, 'AI_NOT_CONFIGURED')
-    await expectError('ai/models 空地址拒绝', call('ai/models', {}), -32602)
-    const savedAi = await call('ai/settingsSet', { settings: { url: 'http://localhost:11434/v1', model: 'llama3' } })
-    check('ai/settingsSet 落盘', savedAi?.settings?.url === 'http://localhost:11434/v1')
-    await expectError('配置后隐私关仍拒绝生成', call('ai/summarize', { threadId: 1 }), -32000, 'AI_PRIVACY_DISABLED')
-    check('ai/key 写入', (await call('ai/key', { key: 'sk-engine-check' })).saved === true)
-    check('ai/key 清除', (await call('ai/key', { key: '' })).saved === false)
-    check('ai/privacySet', (await call('ai/privacySet', { allow: false })).privacy === false)
+    check('ai/status 形状', statusAi?.available === true && statusAi?.privacy === false && statusAi?.configured === undefined)
+    await expectError('隐私关时 prepare 拒绝', call('ai/prepare', { kind: 'rewrite', text: 'x' }), -32000, 'AI_PRIVACY_DISABLED')
+    check('ai/privacySet', (await call('ai/privacySet', { allow: true })).privacy === true)
+    const preparedAi = await call('ai/prepare', { kind: 'rewrite', text: 'make this shorter', mode: 'shorten' })
+    check(
+      'ai/prepare 返回 prompt/state',
+      typeof preparedAi?.prompt === 'string' && preparedAi.prompt.includes('make this shorter') && preparedAi?.state?.kind === 'rewrite',
+    )
+    const completedAi = await call('ai/complete', { raw: 'Shorter.', state: preparedAi.state })
+    check('ai/complete 解析形状', completedAi?.text === 'Shorter.')
+    await expectError('ai/prepare 未知 kind', call('ai/prepare', { kind: 'nope' }), -32602)
+    await expectError('ai/complete 缺 state', call('ai/complete', { raw: 'x' }), -32602)
     const translation = await call('translation/settings')
     check('translation/settings 默认形状', translation?.settings?.service === '' && translation?.settings?.offer === true && Array.isArray(translation?.settings?.always))
+    await expectError('translation 服务 model 已停用', call('translation/settingsSet', { settings: { ...translation.settings, service: 'model' } }), -32602, 'model')
     await expectError('translation/key 非法服务', call('translation/key', { service: 'google', key: 'x' }), -32602)
     check('translation/key deepl', (await call('translation/key', { service: 'deepl', key: 'k' })).saved === true)
     await expectError('translate 未配置服务拒绝', call('translation/translate', { messageId: 1 }), -32000, 'AI_NOT_CONFIGURED')
-    await call('ai/key', { key: '' })
     await call('translation/key', { service: 'deepl', key: '' })
-    await call('ai/settingsSet', { settings: { url: '', model: '', prompts: [] } })
+    await call('ai/privacySet', { allow: false })
   }
 
   // ---- B11：文件 / 链接 ----

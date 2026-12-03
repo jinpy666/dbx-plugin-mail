@@ -10,7 +10,8 @@ IMAP/SMTP, Microsoft 365 (Graph), JMAP, POP3 and local-mail accounts; threaded c
 inbox (Important/Other), importance badges, bulk select and mark-all-read; snooze, reply reminders and
 scheduled send with undo; mail rules and server-side Sieve; sender identities, signatures and OpenPGP
 (GnuPG bridge); calendar (CalDAV/Google/Microsoft) with invitations; contacts (CardDAV/Google);
-AI summary/translate behind a privacy gate; a files view with link services; and 20 MCP tools with a
+AI summary/translate behind a privacy gate (generation runs through DBX's built-in AI, so the plugin
+stores no model endpoint or key); a files view with link services; and 20 MCP tools with a
 per-tool permission model for AI automation.
 
 > **License & origin**: this project is released under **AGPL-3.0-only**. The mail engine

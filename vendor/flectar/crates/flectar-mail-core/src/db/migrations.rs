@@ -11,6 +11,10 @@ enum Migration {
     /// cascades into nor is blocked by the referencing rows; the step only
     /// commits when it introduced no foreign-key violation.
     TableRebuild(&'static str),
+    /// Rebuilds `accounts` to admit Graph mail unless this profile already does.
+    /// The step stays at the end of this list as upstream adds migrations, so a
+    /// profile that ran it under an older number must not rebuild again.
+    GraphAppOnly(&'static str),
 }
 
 // File metadata search is additive and preserves existing mail profiles.
@@ -94,7 +98,13 @@ const MIGRATIONS: &[Migration] = &[
     Migration::Plain(include_str!("migrations/075_gmail_text_decoded_twice.sql")),
     Migration::Plain(include_str!("migrations/076_gmail_body_downloads.sql")),
     Migration::Plain(include_str!("migrations/077_google_contacts.sql")),
-    Migration::TableRebuild(include_str!("migrations/078_graph_app_only.sql")),
+    Migration::Plain(include_str!(
+        "migrations/078_flowed_bodies_to_read_again.sql"
+    )),
+    Migration::Plain(include_str!(
+        "migrations/079_gmail_label_list_visibility.sql"
+    )),
+    Migration::GraphAppOnly(include_str!("migrations/080_graph_app_only.sql")),
 ];
 pub const LATEST_VERSION: i64 = MIGRATIONS.len() as i64;
 
@@ -254,7 +264,30 @@ fn apply(conn: &mut Connection, migration: &Migration, target: i64) -> Result<()
             Ok(())
         }
         Migration::TableRebuild(sql) => rebuild(conn, sql, target),
+        Migration::GraphAppOnly(sql) => {
+            if graph_mail_supported(conn)? {
+                let tx = conn.transaction()?;
+                tx.pragma_update(None, "user_version", target)?;
+                tx.commit()?;
+                Ok(())
+            } else {
+                rebuild(conn, sql, target)
+            }
+        }
     }
+}
+
+/// Whether `accounts` already admits Graph mail, which tells the Graph-only
+/// migration that a profile ran it under an older number.
+fn graph_mail_supported(conn: &Connection) -> Result<bool> {
+    let found: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master
+         WHERE type = 'table' AND name = 'accounts'
+           AND instr(sql, '''graph''') > 0",
+        [],
+        |row| row.get(0),
+    )?;
+    Ok(found > 0)
 }
 
 fn rebuild(conn: &mut Connection, sql: &str, target: i64) -> Result<()> {
@@ -1890,6 +1923,52 @@ mod tests {
     }
 
     #[test]
+    fn upgrade_reads_again_bodies_that_could_be_flowed() {
+        let mut conn = staged(77);
+        conn.execute_batch(
+            "INSERT INTO accounts (
+               id, email, provider, auth_kind, mail_protocol, username, incoming_host,
+               incoming_port, smtp_host, smtp_port, created_at, settings_json
+             ) VALUES (1, 'me@imap.example', 'generic', 'password', 'imap', 'me', 'h', 993,
+                       'h', 587, 0, '{}');
+             INSERT INTO folders (id, account_id, path, role) VALUES (1, 1, 'INBOX', 'inbox');
+             INSERT INTO threads (id, account_id, subject_norm) VALUES (1, 1, 's');
+             INSERT INTO messages (
+               id, account_id, thread_id, folder_id, uid, subject, from_addr, date,
+               body_state, is_draft
+             ) VALUES
+               (1, 1, 1, 1, 1, 'crlf', 'a@mail.example', 1, 'cached', 0),
+               (2, 1, 1, 1, 2, 'lf', 'a@mail.example', 2, 'cached', 0),
+               (3, 1, 1, 1, 3, 'fixed', 'a@mail.example', 3, 'cached', 0),
+               (4, 1, 1, 1, 4, 'draft', 'a@mail.example', 4, 'cached', 1),
+               (5, 1, 1, 1, 5, 'html only', 'a@mail.example', 5, 'cached', 0),
+               (6, 1, 1, 1, 6, 'not here yet', 'a@mail.example', 6, 'none', 0),
+               (7, 1, 1, 1, 7, 'queued already', 'a@mail.example', 7, 'cached', 0);
+             INSERT INTO message_bodies (message_id, text_body, html_body) VALUES
+               (1, 'A paragraph that goes ' || char(13, 10) || 'on', NULL),
+               (2, 'A paragraph that goes ' || char(10) || 'on', NULL),
+               (3, 'Two' || char(13, 10) || 'lines', NULL),
+               (4, 'A paragraph that goes ' || char(13, 10) || 'on', NULL),
+               (5, NULL, '<p>Hi</p>'),
+               (6, 'A paragraph that goes ' || char(13, 10) || 'on', NULL),
+               (7, 'A paragraph that goes ' || char(13, 10) || 'on', NULL);
+             INSERT INTO bodies_to_read_again (message_id) VALUES (7);",
+        )
+        .unwrap();
+
+        upgrade_to(&mut conn, 78).unwrap();
+
+        let again: Vec<i64> = conn
+            .prepare("SELECT message_id FROM bodies_to_read_again ORDER BY message_id")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(again, [1, 2, 7]);
+    }
+
+    #[test]
     fn a_rebuild_that_orphans_rows_changes_nothing() {
         let mut conn = fresh();
         seed_mail_graph(&conn);
@@ -2158,5 +2237,43 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn a_profile_that_ran_graph_under_an_older_number_is_not_rebuilt() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        // A profile written by the build that numbered Graph 078: upstream
+        // 001..077, then the Graph rebuild, with neither 078 nor 079 yet.
+        upgrade_to(&mut conn, 77).unwrap();
+        rebuild(
+            &mut conn,
+            include_str!("migrations/080_graph_app_only.sql"),
+            78,
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO accounts (id, email, provider, auth_kind, mail_protocol,
+               username, incoming_host, incoming_port, smtp_host, smtp_port,
+               created_at, settings_json) VALUES (1, 'graph@example.com',
+               'microsoft', 'oauth2', 'graph', 'graph@example.com',
+               'https://graph.microsoft.com', 0, 'https://graph.microsoft.com', 0,
+               0, '{}')",
+            [],
+        )
+        .unwrap();
+        assert!(graph_mail_supported(&conn).unwrap());
+        run(&mut conn).unwrap();
+        let version: i64 = conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, LATEST_VERSION);
+        assert!(graph_mail_supported(&conn).unwrap());
+        let accounts: i64 = conn
+            .query_row("SELECT COUNT(*) FROM accounts WHERE id = 1", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(accounts, 1);
     }
 }

@@ -28,6 +28,12 @@ export const zhReader = {
   'reader.w4.prevMessage': '上一封',
   'reader.w4.nextMessage': '下一封',
   'reader.w4.collapseMessage': '收起这封邮件',
+  'reader.view.label': '显示方式',
+  'reader.view.auto': '跟随设置',
+  'reader.view.original': '原始格式',
+  'reader.view.reader': '阅读模式',
+  'reader.view.plainText': '纯文本',
+  'reader.view.fixedWidth': '等宽显示',
 } as const
 
 export type ReaderKey = keyof typeof zhReader
@@ -54,6 +60,12 @@ export const enReader: ReaderDict = {
   'reader.w4.prevMessage': 'Previous message',
   'reader.w4.nextMessage': 'Next message',
   'reader.w4.collapseMessage': 'Collapse this message',
+  'reader.view.label': 'Display mode',
+  'reader.view.auto': 'Follow settings',
+  'reader.view.original': 'Original',
+  'reader.view.reader': 'Reader',
+  'reader.view.plainText': 'Plain text',
+  'reader.view.fixedWidth': 'Fixed width',
 }
 
 export const zhTWReader: ReaderDict = {
@@ -77,6 +89,12 @@ export const zhTWReader: ReaderDict = {
   'reader.w4.prevMessage': '上一封',
   'reader.w4.nextMessage': '下一封',
   'reader.w4.collapseMessage': '收起這封郵件',
+  'reader.view.label': '顯示方式',
+  'reader.view.auto': '跟隨設定',
+  'reader.view.original': '原始格式',
+  'reader.view.reader': '閱讀模式',
+  'reader.view.plainText': '純文字',
+  'reader.view.fixedWidth': '等寬顯示',
 }
 
 export const esReader: ReaderDict = {
@@ -100,6 +118,12 @@ export const esReader: ReaderDict = {
   'reader.w4.prevMessage': 'Mensaje anterior',
   'reader.w4.nextMessage': 'Mensaje siguiente',
   'reader.w4.collapseMessage': 'Contraer este mensaje',
+  'reader.view.label': 'Modo de visualización',
+  'reader.view.auto': 'Según ajustes',
+  'reader.view.original': 'Original',
+  'reader.view.reader': 'Modo lectura',
+  'reader.view.plainText': 'Texto sin formato',
+  'reader.view.fixedWidth': 'Ancho fijo',
 }
 
 export const itReader: ReaderDict = {
@@ -123,6 +147,12 @@ export const itReader: ReaderDict = {
   'reader.w4.prevMessage': 'Messaggio precedente',
   'reader.w4.nextMessage': 'Messaggio successivo',
   'reader.w4.collapseMessage': 'Comprimi questo messaggio',
+  'reader.view.label': 'Modalità di visualizzazione',
+  'reader.view.auto': 'Come da impostazioni',
+  'reader.view.original': 'Originale',
+  'reader.view.reader': 'Modalità lettura',
+  'reader.view.plainText': 'Testo semplice',
+  'reader.view.fixedWidth': 'Larghezza fissa',
 }
 
 export const jaReader: ReaderDict = {
@@ -146,6 +176,12 @@ export const jaReader: ReaderDict = {
   'reader.w4.prevMessage': '前のメッセージ',
   'reader.w4.nextMessage': '次のメッセージ',
   'reader.w4.collapseMessage': 'このメッセージを折りたたむ',
+  'reader.view.label': '表示モード',
+  'reader.view.auto': '設定に従う',
+  'reader.view.original': '元の形式',
+  'reader.view.reader': 'リーダーモード',
+  'reader.view.plainText': 'プレーンテキスト',
+  'reader.view.fixedWidth': '等幅表示',
 }
 
 export const ptReader: ReaderDict = {
@@ -169,6 +205,12 @@ export const ptReader: ReaderDict = {
   'reader.w4.prevMessage': 'Mensagem anterior',
   'reader.w4.nextMessage': 'Próxima mensagem',
   'reader.w4.collapseMessage': 'Recolher esta mensagem',
+  'reader.view.label': 'Modo de exibição',
+  'reader.view.auto': 'Seguir configurações',
+  'reader.view.original': 'Original',
+  'reader.view.reader': 'Modo leitura',
+  'reader.view.plainText': 'Texto sem formatação',
+  'reader.view.fixedWidth': 'Largura fixa',
 }
 
 const DICTIONARIES: Record<string, ReaderDict> = {

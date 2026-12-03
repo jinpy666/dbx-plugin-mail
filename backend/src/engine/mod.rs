@@ -52,6 +52,7 @@ pub mod contacts;
 // 纯新增行，不影响其他域的路由）。
 pub mod agent;
 pub mod ai;
+pub mod host_ai;
 pub mod cloud;
 
 // B1/B2/B3/B4/B7 批次域（B0 预埋空桩，按所有权填充）
@@ -80,7 +81,7 @@ use crate::secrets::SecretStore;
 use crate::RpcError;
 
 /// vendor 的上游基线（与 `vendor/flectar/UPSTREAM.md`、P0 报告一致）。
-pub const UPSTREAM_COMMIT: &str = "f825d45cd422284e9ed9dad3e20662157f57f107";
+pub const UPSTREAM_COMMIT: &str = "9d738e3910f7531994179f05dc54e84c53260548";
 /// `flectar-mail-core` 的 crate 版本（vendor 子树里的 Cargo.toml）。
 pub const CORE_VERSION: &str = "0.2.29";
 /// 协议 v2 版本号（`capabilities/get` 的 `protocol` 字段）。

@@ -5,10 +5,10 @@ Subject: flectar-mail-core: expose Core::resume_account
 调用完全一致。
 
 diff --git a/crates/flectar-mail-core/src/lib.rs b/crates/flectar-mail-core/src/lib.rs
-index ceee5d1..ea1112c 100644
+index ec1c839..eb466aa 100644
 --- a/crates/flectar-mail-core/src/lib.rs
 +++ b/crates/flectar-mail-core/src/lib.rs
-@@ -3271,7 +3271,7 @@ impl Core {
+@@ -3303,7 +3303,7 @@ impl Core {
      /// its sync. The reauth pause loop retries its connect on the next
      /// SyncNow; if no actor is live (e.g. right after launch), one starts so
      /// the credentials take effect.

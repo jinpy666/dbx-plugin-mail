@@ -64,6 +64,7 @@ import { FindBar } from './reader/FindBar'
 import { SourceModal } from './reader/SourceModal'
 import { PreviewLayer, classifyPreviewKind } from './reader/PreviewLayer'
 import './reader/reader-w4.css'
+import '../styles/reader-view.css'
 import '../styles/appearance.css'
 
 export function Reader() {
@@ -96,12 +97,15 @@ export function Reader() {
   const remoteImagesPref = useReaderPrefs((state) => state.remoteImages)
   const darkHtmlPref = useReaderPrefs((state) => state.darkHtml)
   const fontSizePref = useReaderPrefs((state) => state.fontSize)
-  const plainTextPref = useReaderPrefs((state) => state.plainText)
+  // #544：消息显示方式（auto 跟随全局 settings.messageView）
+  const messageViewPref = useReaderPrefs((state) => state.messageView)
   const setDefaultExpand = useReaderPrefs((state) => state.setDefaultExpand)
   const setRemoteImagesPref = useReaderPrefs((state) => state.setRemoteImages)
   const setDarkHtmlPref = useReaderPrefs((state) => state.setDarkHtml)
   const setFontSizePref = useReaderPrefs((state) => state.setFontSize)
-  const setPlainTextPref = useReaderPrefs((state) => state.setPlainText)
+  const setMessageView = useReaderPrefs((state) => state.setMessageView)
+  // 纯文本等宽显示是全局设置（上游 plain_text_fixed_width）；旧引擎读不到时保持原等宽行为
+  const plainTextFixedWidth = mail.settings.plainTextFixedWidth ?? true
   const thread = mail.thread
   // W4 V05：阅读字号挂 .reader-pane（medium 为默认，无类）
   const fontSizeClass = fontSizePref === 'small' ? ' w4-font-small' : fontSizePref === 'large' ? ' w4-font-large' : ''
@@ -567,9 +571,41 @@ export function Reader() {
                       </button>
                     ))}
                   </div>
-                  <button className="reader-w4-row" onClick={() => setPlainTextPref(!plainTextPref)}>
-                    <span className="grow">{readerT(locale, 'reader.w4.plainText')}</span>
-                    {plainTextPref && <Check size={14} />}
+                  <div className="reader-w4-menu-title">{readerT(locale, 'reader.view.label')}</div>
+                  <div className="reader-w4-seg reader-view-seg">
+                    {(['auto', 'original', 'reader', 'plainText'] as const).map((mode) => (
+                      <button
+                        key={mode}
+                        className={messageViewPref === mode ? 'on' : ''}
+                        onClick={() => setMessageView(mode)}
+                      >
+                        {readerT(
+                          locale,
+                          mode === 'auto'
+                            ? 'reader.view.auto'
+                            : mode === 'original'
+                              ? 'reader.view.original'
+                              : mode === 'reader'
+                                ? 'reader.view.reader'
+                                : 'reader.view.plainText',
+                        )}
+                      </button>
+                    ))}
+                  </div>
+                  <button
+                    className="reader-w4-row"
+                    onClick={() => {
+                      void mail.saveSettings({ plainTextFixedWidth: !plainTextFixedWidth }).catch((error) => {
+                        toast.error(
+                          t(locale, 'settings.saveFailed', {
+                            message: error instanceof Error ? error.message : String(error),
+                          }),
+                        )
+                      })
+                    }}
+                  >
+                    <span className="grow">{readerT(locale, 'reader.view.fixedWidth')}</span>
+                    {plainTextFixedWidth && <Check size={14} />}
                   </button>
                   <div className="reader-w4-menu-title">{readerT(locale, 'reader.w4.defaultExpand')}</div>
                   <div className="reader-w4-seg">
@@ -1095,13 +1131,42 @@ function extractPgpBlock(text: string | null | undefined): string | null {
   return end >= 0 ? text.slice(start, end + PGP_END.length) : text.slice(start)
 }
 
+/** 纯文本按空行分段渲染：保留段内换行与引用符，不走 innerHTML（#544 非等宽纯文本 / 阅读模式） */
+function TextBody({ text }: { text: string }) {
+  const blocks = useMemo(() => {
+    const normalized = text.replace(/\r\n?/g, '\n').trim()
+    return normalized ? normalized.split(/\n{2,}/) : []
+  }, [text])
+  return (
+    <div className="mail-text-prose">
+      {blocks.map((block, blockIndex) => {
+        const lines = block.split('\n')
+        return (
+          <p key={blockIndex}>
+            {lines.map((line, lineIndex) => (
+              <span key={lineIndex} className={line.startsWith('>') ? 'mail-text-quote' : undefined}>
+                {line}
+                {lineIndex < lines.length - 1 ? <br /> : null}
+              </span>
+            ))}
+          </p>
+        )
+      })}
+    </div>
+  )
+}
+
 function MessageBody({ detail }: { detail: MessageDetail }) {
   const locale = useUI((state) => state.locale)
   const appearance = useUI((state) => state.appearance)
   const allowImages = useMail((state) => state.allowImages)
   const toggleImages = useMail((state) => state.toggleImages)
   const darkHtmlPref = useReaderPrefs((state) => state.darkHtml)
-  const plainTextPref = useReaderPrefs((state) => state.plainText)
+  const messageViewPref = useReaderPrefs((state) => state.messageView)
+  // #544：显示方式——per-reader 覆盖优先，auto 跟随全局设置（默认 original）
+  const settingsView = useMail((state) => state.settings.messageView)
+  const plainTextFixedWidth = useMail((state) => state.settings.plainTextFixedWidth ?? true)
+  const view = messageViewPref === 'auto' ? (settingsView ?? 'original') : messageViewPref
   const bodyRef = useRef<HTMLDivElement | null>(null)
   const isDark = appearance === 'dark'
   // W4 V03：深色 HTML 适配——auto 检测正文内联浅背景再套反色滤镜；force 总是套；
@@ -1116,8 +1181,8 @@ function MessageBody({ detail }: { detail: MessageDetail }) {
     () => (isDark && !darkSafe ? adaptForDark(body.html) : body.html),
     [body, isDark, darkSafe],
   )
-  // W4 V05：纯文本优先——有文本正文时跳过 HTML 渲染
-  const showHtml = Boolean(html) && !(plainTextPref && detail.textBody)
+  // #544：纯文本模式下有文本正文时跳过 HTML 渲染；没有文本正文则回退 HTML
+  const showHtml = Boolean(html) && !(view === 'plainText' && detail.textBody)
   const remote = useMemo(() => hasRemoteImages(detail.htmlBody), [detail.htmlBody])
   const [blocked, setBlocked] = useState(0)
 
@@ -1367,11 +1432,13 @@ function MessageBody({ detail }: { detail: MessageDetail }) {
         </pre>
       ) : showHtml ? (
         <div
-          className={`mail-html${darkSafe ? ' mail-html-dark-safe' : ''}`}
+          className={`mail-html${view === 'reader' ? ' mail-reader-mode' : ''}${darkSafe ? ' mail-html-dark-safe' : ''}`}
           ref={bodyRef}
           onClick={onClickBody}
           dangerouslySetInnerHTML={{ __html: html }}
         />
+      ) : detail.textBody && (view === 'reader' || (view === 'plainText' && !plainTextFixedWidth)) ? (
+        <TextBody text={detail.textBody} />
       ) : (
         <pre className="mail-text">{detail.textBody}</pre>
       )}

@@ -488,6 +488,13 @@ export function AccountCard({ account }: { account: Account }) {
               />
 
               <Toggle
+                label={t(locale, 'settings.replyBelowQuote')}
+                hint={t(locale, 'settings.replyBelowQuoteHint')}
+                value={syncSettings.replyBelowQuote}
+                onChange={(value) => void saveSync({ replyBelowQuote: value })}
+              />
+
+              <Toggle
                 label={t(locale, 'settings.readReceipts')}
                 value={syncSettings.requestReadReceipts}
                 onChange={(value) => void saveSync({ requestReadReceipts: value })}

@@ -31,7 +31,7 @@ IMAP + XOAUTH2（委派令牌），Exchange 的 IMAP/SMTP 不接受应用令牌�
 
 - `0003`：对**上游已有文件**的改动（19 个文件，含 `search/server.rs` 的 Graph KQL 翻译、
   `db/repo/folders.rs` 的 `graph_id`/`upsert_graph`）。
-- `0004`：**纯新增文件**（`graphmail/`、`sync/graph/`、迁移 `078_graph_app_only.sql`）。
+- `0004`：**纯新增文件**（`graphmail/`、`sync/graph/`、迁移 `080_graph_app_only.sql`）。
 
 `0004` 覆盖的能力：文件夹发现与增量同步、读正文/附件、旗标、移动/归档/垃圾/删除/永久删除、
 发信（Sent Items 副本按 Message-ID 认领）、服务端搜索（`$search` 分页）、文件夹增删改、
@@ -39,11 +39,14 @@ IMAP + XOAUTH2（委派令牌），Exchange 的 IMAP/SMTP 不接受应用令牌�
 
 重新 vendoring 时最可能冲突、需要人工复核的位置（按风险排序）：
 
-1. **迁移号 078**（`db/migrations.rs` 注册 + `078_graph_app_only.sql`）：迁移按数组顺序、
-   序号即 `user_version`。上游一旦自己有 ≥078 的迁移，两条线会在同一个版本号上分叉；
-   `scripts/vendor-flectar.sh` 在叠补丁**之前**检查并直接报错，需要重新编号。
-   078 重建了 `accounts` 表（放开 `mail_protocol`/`provider` 约束）：上游以后若再改
-   `accounts` 的列或约束，要把新列补进 078 的重建语句。
+1. **迁移号 080**（`db/migrations.rs` 注册 + `080_graph_app_only.sql`）：迁移按数组顺序、
+   序号即 `user_version`。Graph 迁移始终排在本地列表末尾；上游一旦自己有 ≥080 的迁移，
+   两条线会在同一个版本号上分叉，`scripts/vendor-flectar.sh` 在叠补丁**之前**检查并直接
+   报错，需要把 Graph 后移并更新守卫。迁移用 `GraphAppOnly` 应用：`accounts` 已含
+   `graph` 协议时只推进 `user_version`、不重建。这让按旧号 078 跑过 Graph 的
+   `user_version=78` 旧库，在补跑上游 078/079 后能安全跳过重复重建。
+   080 重建了 `accounts` 表（放开 `mail_protocol`/`provider` 约束）：上游以后若再改
+   `accounts` 的列或约束，要把新列补进 080 的重建语句。
 2. **`MailProtocol` 的穷尽 `match`**（`lib.rs` 约 20 处，另有 `agents`、`db/repo/*`、
    `mail_import`、`network`、`queue`、`sender_identities`、`sync/*`、`transfer`、
    `mark_all_read`）：上游新增任何按协议分支的代码，编译器会在这些位置报

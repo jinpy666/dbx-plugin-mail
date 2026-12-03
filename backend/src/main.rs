@@ -694,6 +694,8 @@ pub(crate) fn bootstrap(app: &Arc<App>, params: &Value) -> RpcResult {
             "starred": starred,
             "drafts": drafts,
             "outbox": outbox,
+            // legacy 标签域不参与 v2（label/* 返回 -32004），保持形状完整。
+            "labels": {},
         }
     }))
 }

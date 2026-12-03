@@ -334,6 +334,8 @@ export const zhSettings = {
   // 对齐上游：账户设置（纯文本回复/POP3 服务器副本保留）
   'settings.plainTextReplies': '纯文本回复',
   'settings.plainTextRepliesHint': '纯文本来信的回复/转发使用纯文本格式。',
+  'settings.replyBelowQuote': '回复置于引文之后',
+  'settings.replyBelowQuoteHint': '回复内容写在被引用的原邮件下方，而不是上方。',
   'settings.keepOnServer': '服务器副本保留',
   'settings.keep.always': '始终保留',
   'settings.keep.untilDeleted': '本地删除即删',
@@ -704,6 +706,8 @@ export const enSettings: Record<SettingsKey, string> = {
   // Upstream alignment: account settings (plain-text replies / POP3 keep-on-server)
   'settings.plainTextReplies': 'Plain-text replies',
   'settings.plainTextRepliesHint': 'Reply to plain-text mail in plain text.',
+  'settings.replyBelowQuote': 'Reply below the quote',
+  'settings.replyBelowQuoteHint': 'Start the reply below the quoted message instead of above it.',
   'settings.keepOnServer': 'Keep messages on server',
   'settings.keep.always': 'Always',
   'settings.keep.untilDeleted': 'Until deleted locally',
@@ -1073,6 +1077,8 @@ export const zhTWSettings: Record<SettingsKey, string> = {
   // 對齊上游：帳戶設定（純文字回覆 / POP3 伺服器副本保留）
   'settings.plainTextReplies': '純文字回覆',
   'settings.plainTextRepliesHint': '純文字來信的回覆/轉寄使用純文字格式。',
+  'settings.replyBelowQuote': '回覆置於引文之後',
+  'settings.replyBelowQuoteHint': '回覆內容寫在被引用的原郵件下方，而不是上方。',
   'settings.keepOnServer': '伺服器副本保留',
   'settings.keep.always': '一律保留',
   'settings.keep.untilDeleted': '本機刪除即刪',
@@ -1442,6 +1448,8 @@ export const esSettings: Record<SettingsKey, string> = {
   // Alineación con upstream: ajustes de cuenta (respuestas en texto plano / copias POP3)
   'settings.plainTextReplies': 'Respuestas en texto plano',
   'settings.plainTextRepliesHint': 'Responde a los correos de texto plano en texto plano.',
+  'settings.replyBelowQuote': 'Responder debajo de la cita',
+  'settings.replyBelowQuoteHint': 'Empieza la respuesta debajo del mensaje citado, no encima de él.',
   'settings.keepOnServer': 'Copias en el servidor',
   'settings.keep.always': 'Siempre',
   'settings.keep.untilDeleted': 'Hasta borrarla localmente',
@@ -1812,6 +1820,8 @@ export const itSettings: Record<SettingsKey, string> = {
   // Allineamento upstream: impostazioni account (risposte in testo semplice / copie POP3)
   'settings.plainTextReplies': 'Risposte in testo semplice',
   'settings.plainTextRepliesHint': 'Rispondi alla posta in testo semplice usando testo semplice.',
+  'settings.replyBelowQuote': 'Risposta sotto la citazione',
+  'settings.replyBelowQuoteHint': 'Inizia la risposta sotto il messaggio citato, non sopra.',
   'settings.keepOnServer': 'Copia sul server',
   'settings.keep.always': 'Sempre',
   'settings.keep.untilDeleted': 'Finché non eliminata in locale',
@@ -2181,6 +2191,8 @@ export const jaSettings: Record<SettingsKey, string> = {
   // 上流との整合：アカウント設定（平文返信 / POP3 のサーバー保管）
   'settings.plainTextReplies': '平文で返信',
   'settings.plainTextRepliesHint': '平文のメールへの返信・転送は平文で行います。',
+  'settings.replyBelowQuote': '引用の後に返信',
+  'settings.replyBelowQuoteHint': '返信本文を引用したメールの下に置きます（上ではなく）。',
   'settings.keepOnServer': 'サーバーにコピーを残す',
   'settings.keep.always': '常に残す',
   'settings.keep.untilDeleted': 'ローカル削除時に削除',
@@ -2551,6 +2563,8 @@ export const ptSettings: Record<SettingsKey, string> = {
   // Alinhamento com upstream: configurações da conta (respostas em texto simples / cópias POP3)
   'settings.plainTextReplies': 'Respostas em texto simples',
   'settings.plainTextRepliesHint': 'Responder a e-mails em texto simples usando texto simples.',
+  'settings.replyBelowQuote': 'Responder abaixo da citação',
+  'settings.replyBelowQuoteHint': 'Comece a resposta abaixo da mensagem citada, não acima dela.',
   'settings.keepOnServer': 'Cópias no servidor',
   'settings.keep.always': 'Sempre',
   'settings.keep.untilDeleted': 'Até excluir localmente',

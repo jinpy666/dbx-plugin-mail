@@ -1,7 +1,8 @@
 /**
  * 会话 AI 摘要卡（B10）
  *
- * 自治卡片：给 threadId，自己拉 `ai/summarize` 渲染时间线/要点/下一步/
+ * 自治卡片：给 threadId，走 `ai/prepare` → DBX 内置 AI → `ai/complete`
+ * 渲染时间线/要点/下一步/
  * 建议回复/日历建议；未配置或隐私关时给出引导而不是裸错误。
  * Reader 的「AI 摘要」入口（readerActions.tsx）在面板里挂它；集成者也可在
  * 阅读器正文下方直接挂 <SummaryCard threadId={...} locale={...} />。

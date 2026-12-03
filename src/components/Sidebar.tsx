@@ -2,6 +2,7 @@ import { Fragment, useEffect, useRef, useState } from 'react'
 import type { CSSProperties } from 'react'
 import {
   Archive,
+  Check,
   Clock3,
   FileText,
   Folder,
@@ -35,6 +36,7 @@ import { openNewMessage } from '../stores/composer'
 import { activeProfile, DEFAULT_PROFILE_ID, profileAccountIds, useUI } from '../stores/ui'
 import { extraNavSections } from './nav/extraSections'
 import { toast } from 'sonner'
+import '../styles/label-visibility.css'
 
 const ROLE_ICONS: Record<string, LucideIcon> = {
   inbox: Inbox,
@@ -105,6 +107,8 @@ export function Sidebar() {
     matches(t(locale, 'nav.favorites')) ||
     [t(locale, 'nav.allInbox'), t(locale, 'nav.starred'), t(locale, 'nav.outbox'), t(locale, 'nav.drafts')].some(matches)
   const [labelDraft, setLabelDraft] = useState<{ id?: number; name: string; color: string } | null>(null)
+  // 标签「更多」分组：默认折叠；命中隐藏标签的当前选中时自动展开，保证选中态可见
+  const [labelsMoreOpen, setLabelsMoreOpen] = useState(false)
   const [folderDraft, setFolderDraft] = useState<{
     mode: 'create' | 'rename'
     mailboxId?: number
@@ -151,6 +155,24 @@ export function Sidebar() {
       toast.success(t(locale, 'toast.labelSaved'))
       setLabelDraft(null)
     } catch (error) {
+      toast.error(error instanceof Error ? error.message : String(error))
+    }
+  }
+
+  /** 设置 Gmail 标签的列表可见性；保留当前名称/颜色（上游 #253） */
+  const saveLabelVisibility = async (id: number, listVisibility: 'show' | 'showIfUnread' | 'hide') => {
+    const label = labels.find((item) => item.id === id)
+    if (!label) return
+    try {
+      await useMail.getState().saveLabel({
+        id: label.id,
+        name: label.name,
+        color: label.color,
+        listVisibility,
+      })
+      toast.success(t(locale, 'toast.labelSaved'))
+    } catch (error) {
+      // 非 Gmail 标签后端可能拒绝：沿用统一 toast 错误，菜单保持可用
       toast.error(error instanceof Error ? error.message : String(error))
     }
   }
@@ -218,6 +240,61 @@ export function Sidebar() {
   const profileName = profile?.name || t(locale, 'profile.default')
   const newFolderAccountId = accountForNewFolder()
   const newFolderBlocked = newFolderAccountId > 0 && !canCreateFolderIn(newFolderAccountId)
+
+  /** 标签列表可见性：缺省 show（非 Gmail 标签后端恒为 show） */
+  const labelVisibility = (label: (typeof labels)[number]): 'show' | 'showIfUnread' | 'hide' =>
+    label.listVisibility ?? 'show'
+  /** 每标签未读数：bootstrap counts.labels；旧后端缺失时按 undefined 处理 */
+  const labelUnread = (labelId: number): number | undefined => counts.labels?.[String(labelId)]
+  /** 是否直接显示在标签列表：show 恒显示；showIfUnread 仅在确有未读计数时显示 */
+  const labelListed = (label: (typeof labels)[number]): boolean => {
+    const visibility = labelVisibility(label)
+    if (visibility === 'show') return true
+    if (visibility !== 'showIfUnread') return false
+    const unread = labelUnread(label.id)
+    return unread !== undefined && unread > 0
+  }
+
+  const userLabels = labels.filter((label) => !label.isAuto)
+  const listedLabels = userLabels.filter(labelListed)
+  const moreLabels = userLabels.filter((label) => !labelListed(label))
+  const moreOpen = labelsMoreOpen
+
+  // 当前选中的标签若被隐藏，自动展开一次「更多」，保证选中态可见；之后仍可手动折叠
+  useEffect(() => {
+    if (moreLabels.some((label) => sameScope(scope, { kind: 'label', labelId: label.id }))) {
+      setLabelsMoreOpen(true)
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [scope, labels])
+
+  /** 标签行（可见标签与「更多」分组共用；选择/过滤行为保持不变） */
+  const renderLabelRow = (label: (typeof labels)[number]) => (
+    <button
+      key={label.id}
+      className={`nav-row ${sameScope(scope, { kind: 'label', labelId: label.id }) ? 'active' : ''}`}
+      data-role="folder"
+      onClick={() => setScope({ kind: 'label', labelId: label.id })}
+      onContextMenu={(event) => {
+        event.preventDefault()
+        setContextMenu({
+          kind: 'label',
+          id: label.id,
+          name: label.name,
+          x: event.clientX,
+          y: event.clientY,
+          canRename: !label.isAuto,
+          canDelete: !label.isAuto,
+        })
+      }}
+    >
+      <span className="nav-icon" style={{ color: label.color }}>
+        <Tag size={15} />
+      </span>
+      <span className="nav-text">{label.name}</span>
+      {label.isAuto && <span className="nav-auto">A</span>}
+    </button>
+  )
 
   return (
     <aside className="sidebar">
@@ -354,7 +431,7 @@ export function Sidebar() {
               <Fragment key={section.id}>{section.render()}</Fragment>
             ))}
 
-        {labels.some((label) => !label.isAuto) && (
+        {userLabels.length > 0 && (
           <>
             <div className="side-label">
               <span>{t(locale, 'nav.labels')}</span>
@@ -366,32 +443,25 @@ export function Sidebar() {
                 <Plus size={12} />
               </button>
             </div>
-            {labels.filter((label) => !label.isAuto).map((label) => (
-              <button
-                key={label.id}
-                className={`nav-row ${sameScope(scope, { kind: 'label', labelId: label.id }) ? 'active' : ''}`}
-                data-role="folder"
-                onClick={() => setScope({ kind: 'label', labelId: label.id })}
-                onContextMenu={(event) => {
-                  event.preventDefault()
-                  setContextMenu({
-                    kind: 'label',
-                    id: label.id,
-                    name: label.name,
-                    x: event.clientX,
-                    y: event.clientY,
-                    canRename: !label.isAuto,
-                    canDelete: !label.isAuto,
-                  })
-                }}
-              >
-                <span className="nav-icon" style={{ color: label.color }}>
-                  <Tag size={15} />
-                </span>
-                <span className="nav-text">{label.name}</span>
-                {label.isAuto && <span className="nav-auto">A</span>}
-              </button>
-            ))}
+            {listedLabels.map(renderLabelRow)}
+            {moreLabels.length > 0 && (
+              <>
+                <button
+                  className="nav-row label-more-row"
+                  data-role="more"
+                  aria-expanded={moreOpen}
+                  title={t(locale, 'label.more')}
+                  onClick={() => setLabelsMoreOpen((open) => !open)}
+                >
+                  <span className="nav-icon">
+                    {moreOpen ? <ChevronUp size={15} /> : <ChevronDown size={15} />}
+                  </span>
+                  <span className="nav-text">{t(locale, 'label.more')}</span>
+                  <span className="nav-count">{moreLabels.length}</span>
+                </button>
+                {moreOpen && moreLabels.map(renderLabelRow)}
+              </>
+            )}
           </>
         )}
 
@@ -668,7 +738,7 @@ export function Sidebar() {
             className="menu context-menu"
             style={{
               left: Math.min(contextMenu.x, window.innerWidth - 200),
-              top: Math.min(contextMenu.y, window.innerHeight - 120),
+              top: Math.min(contextMenu.y, window.innerHeight - 240),
             }}
           >
             {contextMenu.canRename && (
@@ -749,6 +819,40 @@ export function Sidebar() {
                 )}
               </button>
             )}
+            {contextMenu.kind === 'label' &&
+              (() => {
+                const label = labels.find((item) => item.id === contextMenu.id)
+                // 仅账户/提供商标签（Gmail）支持列表可见性；非账户标签不展示
+                if (!label || label.ownerAccountId == null) return null
+                const current = label.listVisibility ?? 'show'
+                const choices: Array<{
+                  value: 'show' | 'showIfUnread' | 'hide'
+                  key: 'label.visibility.show' | 'label.visibility.showIfUnread' | 'label.visibility.hide'
+                }> = [
+                  { value: 'show', key: 'label.visibility.show' },
+                  { value: 'showIfUnread', key: 'label.visibility.showIfUnread' },
+                  { value: 'hide', key: 'label.visibility.hide' },
+                ]
+                return (
+                  <>
+                    <div className="sep" />
+                    <div className="context-menu-label">{t(locale, 'label.visibility')}</div>
+                    {choices.map((choice) => (
+                      <button
+                        key={choice.value}
+                        className={choice.value === current ? 'active' : undefined}
+                        onClick={() => {
+                          setContextMenu(null)
+                          void saveLabelVisibility(label.id, choice.value)
+                        }}
+                      >
+                        <span className="context-menu-check">{choice.value === current && <Check size={14} />}</span>
+                        {t(locale, choice.key)}
+                      </button>
+                    ))}
+                  </>
+                )
+              })()}
           </div>
         </>
       )}

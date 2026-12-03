@@ -1,17 +1,12 @@
 /**
- * 设置 → AI（B10）
+ * 设置 → AI
  *
- * 一个 tab 体自治区块，包含：
- * - AI 服务（OpenAI 兼容）：地址、模型（可拉取服务端列表）、密钥（只写，
- *   宿主凭据库保管）、隐私开关（允许把邮件内容发送给 AI 服务，默认关）；
- * - 自定义指令（core AiSettings.prompts，改写菜单里可选）；
- * - 翻译服务：DeepL / LibreTranslate / 复用 AI 模型，密钥同样只写；
- * - 用量统计（按日 tokens/请求数）。
+ * AI 生成由 DBX 内置 AI 提供（`host.ai.*`）：
+ * - 模型列表来自 DBX，本插件只保存“用哪个模型”的偏好；
+ * - 不再有地址/密钥/自定义指令/用量统计；
+ * - 保留插件侧隐私开关（允许把邮件内容发送给 AI 服务，默认关）。
  *
- * 集成方式（二选一，见批次报告）：
- * 1) stores/ui 的 SettingsTab 联合加 'ai' + settings/registry.tsx 加一行；
- * 2) 现有 tab（如 GeneralTab）里 <AiSection /> 一行。
- * 组件不依赖外部 props，也不写任何 store。
+ * 翻译服务独立：DeepL / LibreTranslate 的密钥仍由宿主凭据库保管。
  */
 import { useCallback, useEffect, useState } from 'react'
 import { Loader2, Sparkles } from 'lucide-react'
@@ -20,34 +15,26 @@ import '../../styles/ai.css'
 import { t } from '../../lib/i18n'
 import { useUI } from '../../stores/ui'
 import {
-  aiGetSettings,
-  aiListModels,
-  aiSetKey,
   aiSetPrivacy,
-  aiSetSettings,
   aiStatus,
-  aiUsage,
-  isAiUnavailable,
   translationGetSettings,
   translationSetKey,
   translationSetSettings,
   translationTargets,
-  type AiSettings,
   type AiStatus,
-  type AiUsage,
   type TranslationSettings,
   type TranslationTarget,
 } from '../../lib/rpc/ai'
+import { hostAiState, setHostAiSelection, type HostAiModel } from '../../lib/hostAi'
 
-const TRANSLATION_SERVICES = ['', 'deepl', 'libretranslate', 'model'] as const
+const TRANSLATION_SERVICES = ['', 'deepl', 'libretranslate'] as const
 
 export function AiSection() {
   const locale = useUI((state) => state.locale)
   const [status, setStatus] = useState<AiStatus | null>(null)
-  const [settings, setSettings] = useState<AiSettings>({ url: '', model: '', prompts: [] })
-  const [models, setModels] = useState<string[]>([])
-  const [keyInput, setKeyInput] = useState('')
-  const [usage, setUsage] = useState<AiUsage | null>(null)
+  const [models, setModels] = useState<HostAiModel[]>([])
+  const [selected, setSelected] = useState<string>('')
+  const [hostAvailable, setHostAvailable] = useState(false)
   const [translation, setTranslation] = useState<TranslationSettings | null>(null)
   const [targets, setTargets] = useState<TranslationTarget[]>([])
   const [transKeyInput, setTransKeyInput] = useState('')
@@ -55,24 +42,24 @@ export function AiSection() {
 
   const load = useCallback(async () => {
     try {
-      const [statusResult, settingsResult] = await Promise.all([aiStatus(), aiGetSettings()])
+      const [statusResult, host] = await Promise.all([aiStatus(), hostAiState()])
       setStatus(statusResult)
-      setSettings(settingsResult.settings)
-      if (statusResult.privacy) {
-        // 用量/翻译设置并行加载；隐私关或未配置时允许进页面，但生成入口禁用。
-        void aiUsage().then(setUsage).catch(() => setUsage(null))
-      }
+      setHostAvailable(host.available)
+      setModels(host.models)
+      setSelected(host.model ? `${host.model.configId}::${host.model.model}` : '')
       try {
         const translationResult = await translationGetSettings()
         setTranslation(translationResult.settings)
         if (translationResult.settings.service) {
-          void translationTargets().then((result) => setTargets(result.items)).catch(() => setTargets([]))
+          void translationTargets()
+            .then((result) => setTargets(result.items))
+            .catch(() => setTargets([]))
         }
       } catch {
         setTranslation(null)
       }
     } catch (error) {
-      // legacy 引擎（-32004）：整块不可用，保持空态由上方状态行提示。
+      // legacy 引擎（-32004）：整块不可用，保持空态由状态行提示。
       setStatus(null)
       toast.error(error instanceof Error ? error.message : String(error))
     }
@@ -90,25 +77,21 @@ export function AiSection() {
     try {
       await action()
     } catch (error) {
-      const unavailable = isAiUnavailable(error)
-      toast.error(
-        unavailable === 'notConfigured'
-          ? t(locale, 'ai.notConfigured')
-          : unavailable === 'privacyOff'
-            ? t(locale, 'ai.privacyOff')
-            : errorMessage(error),
-      )
+      toast.error(errorMessage(error))
     } finally {
       setBusy(false)
     }
   }
 
-  const saveSettings = () =>
+  const chooseModel = (value: string) =>
     withBusy(async () => {
-      const result = await aiSetSettings(settings)
-      setSettings(result.settings)
-      const refreshed = await aiStatus()
-      setStatus(refreshed)
+      const model = models.find((item) => `${item.configId}::${item.model}` === value)
+      if (!model) return
+      setHostAiSelection({ configId: model.configId, model: model.model })
+      setSelected(value)
+      setStatus((previous) =>
+        previous ? { ...previous, configured: true, provider: 'dbx', model: model.model } : previous,
+      )
       toast.success(t(locale, 'ai.saved'))
     })
 
@@ -116,29 +99,13 @@ export function AiSection() {
     withBusy(async () => {
       const result = await aiSetPrivacy(allow)
       setStatus((previous) => (previous ? { ...previous, privacy: result.privacy } : previous))
-      if (!allow) setUsage(null)
     })
 
-  const saveKey = (key: string) =>
+  const saveTranslationKey = (service: string) =>
     withBusy(async () => {
-      const result = await aiSetKey(key)
-      setKeyInput('')
-      setStatus((previous) => (previous ? { ...previous, keySaved: result.saved } : previous))
-      toast.success(t(locale, result.saved ? 'ai.key.saved' : 'ai.key.cleared'))
-    })
-
-  const refreshModels = () =>
-    withBusy(async () => {
-      const url = settings.url.trim()
-      if (!url) {
-        toast.error(t(locale, 'ai.model.refreshFailed', { message: t(locale, 'ai.url.placeholder') }))
-        return
-      }
-      const result = await aiListModels(url)
-      setModels(result.items)
-      if (result.items.length && !result.items.includes(settings.model.trim())) {
-        setSettings((previous) => ({ ...previous, model: result.items[0] }))
-      }
+      const result = await translationSetKey(service, transKeyInput.trim())
+      setTransKeyInput('')
+      toast.success(t(locale, result.saved ? 'translation.key.save' : 'translation.key.clear'))
     })
 
   const patchTranslation = (patch: Partial<TranslationSettings>) =>
@@ -147,121 +114,63 @@ export function AiSection() {
       const result = await translationSetSettings(merged)
       setTranslation(result.settings)
       if (result.settings.service) {
-        void translationTargets().then((targetsResult) => setTargets(targetsResult.items)).catch(() => setTargets([]))
+        void translationTargets()
+          .then((targetsResult) => setTargets(targetsResult.items))
+          .catch(() => setTargets([]))
+      } else {
+        setTargets([])
       }
     })
 
-  const saveTranslationKey = (service: string) =>
-    withBusy(async () => {
-      const result = await translationSetKey(service, transKeyInput)
-      setTransKeyInput('')
-      toast.success(t(locale, result.saved ? 'ai.key.saved' : 'ai.key.cleared'))
-    })
-
   const configured = status?.configured ?? false
-  const generationEnabled = configured && (status?.privacy ?? false)
-
-  if (!status) {
-    return (
-      <div className="setting-row" data-test="ai-section">
-        <div className="setting-main">
-          <div className="setting-name">
-            <Sparkles size={14} /> {t(locale, 'ai.title')}
-          </div>
-          <div className="setting-desc">{t(locale, 'ai.status.unconfigured')}</div>
-        </div>
-      </div>
-    )
-  }
+  const generationEnabled = configured && Boolean(status?.privacy)
 
   return (
-    <div className="ai-section" data-test="ai-section">
+    <div className="setting-block" data-test="ai-section">
       <div className="setting-row">
         <div className="setting-main">
           <div className="setting-name">
             <Sparkles size={14} /> {t(locale, 'ai.title')} ·{' '}
             {configured ? t(locale, 'ai.status.configured') : t(locale, 'ai.status.unconfigured')}
-            {status.provider ? (
-              <span className="ai-provider-tag">
-                {t(locale, status.provider === 'local' ? 'ai.provider.local' : 'ai.provider.hosted')}
-              </span>
-            ) : null}
+            {configured ? <span className="ai-provider-tag">{t(locale, 'ai.provider.dbx')}</span> : null}
           </div>
           <div className="setting-desc">{t(locale, 'ai.desc')}</div>
         </div>
       </div>
 
-      {/* 服务地址 / 模型 */}
-      <label className="setting-row">
-        <div className="setting-main">
-          <div className="setting-name">{t(locale, 'ai.url')}</div>
-        </div>
-        <div className="setting-control">
-          <input
-            className="input"
-            style={{ maxWidth: 280 }}
-            data-test="ai-url"
-            placeholder={t(locale, 'ai.url.placeholder')}
-            value={settings.url}
-            onChange={(event) => setSettings((previous) => ({ ...previous, url: event.target.value }))}
-          />
-        </div>
-      </label>
+      {/* DBX 模型 */}
       <div className="setting-row">
         <div className="setting-main">
           <div className="setting-name">{t(locale, 'ai.model')}</div>
+          <div className="setting-desc">{t(locale, 'ai.model.hint')}</div>
         </div>
         <div className="setting-control ai-model-control">
-          <input
-            className="input"
-            style={{ maxWidth: 200 }}
-            data-test="ai-model"
-            list="ai-model-options"
-            placeholder={t(locale, 'ai.model.placeholder')}
-            value={settings.model}
-            onChange={(event) => setSettings((previous) => ({ ...previous, model: event.target.value }))}
-          />
-          <datalist id="ai-model-options">
-            {models.map((model) => (
-              <option key={model} value={model} />
-            ))}
-          </datalist>
-          <button className="btn" data-test="ai-model-refresh" onClick={() => void refreshModels()}>
-            {t(locale, 'ai.model.refresh')}
-          </button>
-        </div>
-      </div>
-
-      {/* 密钥（只写不读） */}
-      <div className="setting-row">
-        <div className="setting-main">
-          <div className="setting-name">{t(locale, 'ai.key')}</div>
-          <div className="setting-desc">{status.keySaved ? t(locale, 'ai.key.saved') : ''}</div>
-        </div>
-        <div className="setting-control ai-model-control">
-          <input
-            className="input"
-            style={{ maxWidth: 200 }}
-            type="password"
-            data-test="ai-key"
-            placeholder={t(locale, 'ai.key.placeholder')}
-            value={keyInput}
-            onChange={(event) => setKeyInput(event.target.value)}
-            autoComplete="off"
-          />
-          <button
-            className="btn btn-primary"
-            data-test="ai-key-save"
-            disabled={!keyInput.trim()}
-            onClick={() => void saveKey(keyInput.trim())}
-          >
-            {t(locale, 'ai.key.save')}
-          </button>
-          {status.keySaved ? (
-            <button className="btn" data-test="ai-key-clear" onClick={() => void saveKey('')}>
-              {t(locale, 'ai.key.clear')}
-            </button>
-          ) : null}
+          {!hostAvailable ? (
+            <div className="setting-desc" data-test="ai-host-unavailable">
+              {t(locale, 'ai.hostUnavailable')}
+            </div>
+          ) : models.length === 0 ? (
+            <div className="setting-desc" data-test="ai-model-none">
+              {t(locale, 'ai.model.none')}
+            </div>
+          ) : (
+            <select
+              className="input"
+              style={{ maxWidth: 280 }}
+              data-test="ai-model"
+              value={selected}
+              onChange={(event) => void chooseModel(event.target.value)}
+            >
+              {models.map((model) => {
+                const value = `${model.configId}::${model.model}`
+                return (
+                  <option key={value} value={value}>
+                    {model.name} · {model.model}
+                  </option>
+                )
+              })}
+            </select>
+          )}
         </div>
       </div>
 
@@ -273,83 +182,13 @@ export function AiSection() {
         </div>
         <div className="setting-control">
           <button
-            className={`switch ${status.privacy ? 'on' : ''}`}
+            className={`switch ${status?.privacy ? 'on' : ''}`}
             data-test="ai-privacy"
-            aria-pressed={status.privacy}
-            onClick={() => void savePrivacy(!status.privacy)}
+            aria-pressed={Boolean(status?.privacy)}
+            disabled={busy}
+            onClick={() => void savePrivacy(!status?.privacy)}
           />
         </div>
-      </div>
-
-      {/* 自定义指令 */}
-      <div className="setting-row ai-prompts-block">
-        <div className="setting-main">
-          <div className="setting-name">{t(locale, 'ai.prompts')}</div>
-        </div>
-        <div className="setting-control ai-prompts">
-          {settings.prompts.map((prompt, index) => (
-            <div className="ai-prompt-row" key={`${prompt.name}-${index}`}>
-              <input
-                className="input"
-                style={{ width: 110 }}
-                aria-label={t(locale, 'ai.prompts.name')}
-                value={prompt.name}
-                onChange={(event) =>
-                  setSettings((previous) => {
-                    const prompts = [...previous.prompts]
-                    prompts[index] = { ...prompts[index], name: event.target.value }
-                    return { ...previous, prompts }
-                  })
-                }
-              />
-              <input
-                className="input"
-                style={{ flex: 1 }}
-                aria-label={t(locale, 'ai.prompts.instruction')}
-                placeholder={t(locale, 'ai.prompts.instruction')}
-                value={prompt.instruction}
-                onChange={(event) =>
-                  setSettings((previous) => {
-                    const prompts = [...previous.prompts]
-                    prompts[index] = { ...prompts[index], instruction: event.target.value }
-                    return { ...previous, prompts }
-                  })
-                }
-              />
-              <button
-                className="icon-btn"
-                aria-label={t(locale, 'ai.prompts.remove')}
-                onClick={() =>
-                  setSettings((previous) => ({
-                    ...previous,
-                    prompts: previous.prompts.filter((_, at) => at !== index),
-                  }))
-                }
-              >
-                ×
-              </button>
-            </div>
-          ))}
-          <button
-            className="btn"
-            data-test="ai-prompt-add"
-            onClick={() =>
-              setSettings((previous) => ({
-                ...previous,
-                prompts: [...previous.prompts, { name: '', instruction: '' }],
-              }))
-            }
-          >
-            {t(locale, 'ai.prompts.add')}
-          </button>
-        </div>
-      </div>
-
-      <div className="ai-actions-row">
-        <button className="btn btn-primary" data-test="ai-save" disabled={busy} onClick={() => void saveSettings()}>
-          {busy ? <Loader2 size={13} className="ai-spin" /> : null}
-          {t(locale, 'ai.save')}
-        </button>
       </div>
 
       {/* 翻译服务 */}
@@ -367,7 +206,7 @@ export function AiSection() {
             {TRANSLATION_SERVICES.map((service) => (
               <option key={service || 'none'} value={service}>
                 {service === ''
-                  ? t(locale, 'translation.notConfigured')
+                  ? t(locale, 'translation.service.none')
                   : t(locale, `translation.service.${service}`)}
               </option>
             ))}
@@ -434,30 +273,17 @@ export function AiSection() {
         </div>
       </div>
 
-      {/* 用量统计 */}
-      <div className="setting-row" data-test="ai-usage">
-        <div className="setting-main">
-          <div className="setting-name">{t(locale, 'ai.usage')}</div>
-          {usage ? (
-            <div className="setting-desc">
-              {t(locale, 'ai.usage.totalTokens')} {usage.totalTokens} ·{' '}
-              {t(locale, 'ai.usage.totalRequests')} {usage.totalRequests} · {t(locale, 'ai.usage.last7')}{' '}
-              {usage.last7DaysTokens} · {t(locale, 'ai.usage.last30')} {usage.last30DaysTokens}
-            </div>
-          ) : (
-            <div className="setting-desc">{t(locale, 'ai.usage.empty')}</div>
-          )}
+      {busy ? (
+        <div className="ai-actions-row">
+          <Loader2 size={13} className="ai-spin" />
         </div>
-        <div className="setting-control ai-usage-table">
-          {generationEnabled && usage?.items.length
-            ? usage.items.slice(-14).map((day) => (
-                <div className="ai-usage-row" key={day.date}>
-                  <span>{t(locale, 'ai.usage.day', { date: day.date, tokens: day.totalTokens, count: day.requests })}</span>
-                </div>
-              ))
-            : null}
+      ) : null}
+      {/* generationEnabled 保留给无模型/隐私关时的状态提示 */}
+      {!generationEnabled && configured ? (
+        <div className="setting-desc" data-test="ai-privacy-off-hint">
+          {t(locale, 'ai.privacyOff')}
         </div>
-      </div>
+      ) : null}
     </div>
   )
 }

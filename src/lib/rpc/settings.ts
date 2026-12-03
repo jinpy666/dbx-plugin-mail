@@ -12,6 +12,12 @@ export type ThemePreset = 'default' | 'teal' | 'green' | 'purple' | 'custom'
 /** 界面字号（根字号缩放）；core 五档收敛为三档 */
 export type InterfaceTextSize = 'small' | 'medium' | 'large'
 
+/** 打开邮件时的默认显示方式（上游 #544） */
+export type MessageView = 'original' | 'reader' | 'plainText'
+
+/** 界面圆角五档（上游 #570） */
+export type Corners = 'square' | 'small' | 'default' | 'large' | 'larger'
+
 /** 一组色板（浅色或深色）：主色 / 页面底色 / 内容面 / 正文 / 边框 */
 export interface CustomThemeColors {
   primary: string
@@ -66,6 +72,12 @@ export interface Settings {
   customTheme?: CustomThemeSetting
   /** 界面字号：小/中/大 */
   interfaceTextSize?: InterfaceTextSize
+  /** 打开邮件时的默认显示方式（original / reader / plainText） */
+  messageView?: MessageView
+  /** 纯文本是否等宽显示（上游 plain_text_fixed_width） */
+  plainTextFixedWidth?: boolean
+  /** 界面圆角（square / small / default / large / larger） */
+  corners?: Corners
   /** 全局代理（flectar 引擎 v1 新增；legacy 引擎不认识，读不到就按跟随系统理解） */
   networkProxy?: NetworkProxySetting
   /** 只读：代理密码是否已在后端保存（true 时密码框提示「已保存」） */

@@ -72,6 +72,8 @@ export interface AccountSettings {
   messageFormat: 'formatted' | 'plainText'
   /** 纯文本来信的回复/转发使用纯文本（v1 新增；legacy 引擎无该接口） */
   plainTextReplies: boolean
+  /** 回复写在引文之后（对齐上游 reply_below_quote；legacy 引擎无该接口） */
+  replyBelowQuote: boolean
   requestReadReceipts: boolean
 }
 

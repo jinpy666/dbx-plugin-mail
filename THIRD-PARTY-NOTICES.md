@@ -63,6 +63,7 @@
 | `flectar-mail-core` 0.2.29 | IMAP/SMTP/POP3/JMAP 客户端、同步引擎、SQLite 缓存、MIME、规则、Sieve、PGP 调用 | **AGPL-3.0-only** |
 | `jmap-client` 0.4.2（本地补丁版） | JMAP 协议客户端；补丁增加代理与 TLS 配置注入 | **Apache-2.0 或 MIT**（双许可，本项目按 Apache-2.0 使用；版权 © Stalwart Labs LLC；crate 级两份许可文本随 `vendor/flectar/` 保留） |
 | `flectar-mail-sync-client` / `-proto` / `-crypto` | 设备同步协议与加密（钉 rev `f09489d`） | Apache-2.0 |
+| `unicode-width` 0.2 | 字符显示宽度（format=flowed 折行） | MIT 或 Apache-2.0 |
 
 > 「Flectar」「Flectar Mail」「Flectar Mail Sync」是 Flectar 的商标。
 > 本项目仅按 AGPL-3.0 使用其源代码，不使用其名称或标识作为产品名，

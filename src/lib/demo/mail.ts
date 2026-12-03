@@ -26,9 +26,10 @@ const demoSavedSearches: SavedSearch[] = [
 let demoSavedSearchSeq = 3
 
 const demoLabels: MailLabel[] = [
-  { id: 1, name: '工作', color: '#3584e4', keyword: 'Work', position: 0, ownerAccountId: null, isAuto: false },
+  // 演示 Gmail 账户标签：ownerAccountId 用于展示「在标签列表中显示」菜单
+  { id: 1, name: '工作', color: '#3584e4', keyword: 'Work', position: 0, ownerAccountId: 1, isAuto: false },
   { id: 2, name: '账单', color: '#f5b301', keyword: 'Receipts', position: 1, ownerAccountId: null, isAuto: false },
-  { id: 3, name: '旅行', color: '#22a06b', keyword: 'Travel', position: 2, ownerAccountId: null, isAuto: false },
+  { id: 3, name: '旅行', color: '#22a06b', keyword: 'Travel', position: 2, ownerAccountId: 1, isAuto: false },
   { id: 4, name: '通知', color: '#64748b', keyword: '', position: 3, ownerAccountId: null, isAuto: true },
 ]
 let demoLabelSeq = 5
@@ -218,6 +219,9 @@ export function demoLabelSave(params: Record<string, unknown>): Promise<unknown>
   if (existing) {
     existing.name = String(params.name ?? existing.name)
     existing.color = String(params.color ?? existing.color)
+    if (params.listVisibility !== undefined) {
+      existing.listVisibility = params.listVisibility as MailLabel['listVisibility']
+    }
     return Promise.resolve({ label: existing })
   }
   const label: MailLabel = {
@@ -228,6 +232,7 @@ export function demoLabelSave(params: Record<string, unknown>): Promise<unknown>
     position: demoLabels.length,
     ownerAccountId: null,
     isAuto: false,
+    listVisibility: (params.listVisibility as MailLabel['listVisibility']) ?? 'show',
   }
   demoLabels.push(label)
   return Promise.resolve({ label })

@@ -1,7 +1,7 @@
 # 上游来源与版本锁定
 
-commit: f825d45cd422284e9ed9dad3e20662157f57f107
-date: 2026-12-01T03:13:03Z
+commit: 9d738e3910f7531994179f05dc54e84c53260548
+date: 2026-12-03T01:14:04Z
 upstream: https://github.com/flectar/mail
 crates: flectar-mail-core (0.2.29), jmap-client (0.4.2, patched)
 

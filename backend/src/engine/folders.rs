@@ -81,7 +81,8 @@ pub fn hidden(app: &Arc<App>, handle: &EngineHandle, params: &Value) -> RpcResul
     Ok(json!({ "ok": true }))
 }
 
-/// `mailbox/synced`：`{ mailboxId, synced }`（仅 IMAP）。
+/// `mailbox/synced`：`{ mailboxId, synced }`（IMAP / JMAP；IMAP 与 JMAP 均按
+/// 文件夹选择是否后台同步，上游 #253 已扩到 JMAP）。
 pub fn synced(app: &Arc<App>, handle: &EngineHandle, params: &Value) -> RpcResult {
     let mailbox_id = param_int(params, "mailboxId", 0);
     if mailbox_id <= 0 {

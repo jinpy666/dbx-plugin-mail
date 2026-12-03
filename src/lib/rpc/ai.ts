@@ -1,19 +1,23 @@
 /**
- * AI 域 API（B10，对应 core 的 ai_* 与 translate/*）
+ * AI 域 API（B10）：生成走 DBX 内置 AI，sidecar 只负责 prompt 与解析。
  *
- * 类型与后端 `ai/*`、`translation/*` 的 camelCase 返回一一对应；仅 flectar
- * 引擎支持，legacy 返回 -32004（调用方自行降级）。
+ * 调用链（非 demo）：
+ *   1. `ai/prepare {kind, ...}` —— sidecar 做隐私闸门、读会话上下文，用 core 的
+ *      prompt builders 拼出完整 prompt，返回 `{prompt, state}`；
+ *   2. `host.ai.generateText` —— 宿主按次询问用户确认后调用 DBX 里配置的模型；
+ *   3. `ai/complete {kind, raw, state}` —— sidecar 按 core 同一套规则解析并落库。
  *
- * 错误约定（与 engine/ai.rs 一致，message 前缀匹配）：
- * - `AI_NOT_CONFIGURED`：还没有配置 AI 服务（地址/模型为空）；
+ * 错误约定（message 前缀匹配，[`isAiUnavailable`] 识别）：
+ * - `AI_NOT_CONFIGURED`：DBX 里没有可用模型（或当前宿主不支持插件 AI）；
  * - `AI_PRIVACY_DISABLED`：隐私开关「允许把邮件内容发送给 AI 服务」关闭。
- * 两者都可用 [`isAiUnavailable`] 识别，UI 引导去 设置 → AI 而不是弹裸错误。
  *
- * 密钥只写不读：`ai/key`/`translation/key` 传 key 为写、空/缺省为清除，
- * 返回 `{saved}` 布尔；真实密钥走宿主 secret binding，协议永不回显。
+ * 旧版本的 `ai/settings` / `ai/key` / `ai/models` / `ai/usage` 已移除：
+ * 模型由 DBX 统一管理，插件不再保存地址/密钥，也不统计 token。
  */
 
 import { call, DEFAULT_TIMEOUT, NETWORK_TIMEOUT } from './common'
+import { demoEnabled } from '../demo'
+import { generateHostAiText, hostAiState } from '../hostAi'
 
 /* ---------------- 错误识别 ---------------- */
 
@@ -25,49 +29,37 @@ export function isAiUnavailable(error: unknown): 'notConfigured' | 'privacyOff' 
   return null
 }
 
-/* ---------------- 状态 / 设置 / 密钥 / 模型 ---------------- */
-
-export interface AiPrompt {
-  name: string
-  instruction: string
-}
-
-/** core AiSettings：OpenAI 兼容服务地址 + 模型 + 用户保存的指令。 */
-export interface AiSettings {
-  url: string
-  model: string
-  prompts: AiPrompt[]
-}
+/* ---------------- 状态 / 隐私 ---------------- */
 
 export interface AiStatus {
   /** 引擎在跑（flectar 模式恒为 true，仅作防御） */
   available: boolean
-  /** 地址与模型都已设置 */
+  /** DBX 里已配置模型（或 demo fixture） */
   configured: boolean
-  /** "" | local | hosted（本机 Ollama/LM Studio 或托管服务） */
+  /** 固定 `dbx`；未配置时为空 */
   provider: string
   /** 隐私开关：允许把邮件内容发送给 AI 服务（默认 false） */
   privacy: boolean
+  /** 兼容旧 UI 形状；不再有自定义地址 */
   url: string
+  /** 当前选中的 DBX 模型 id */
   model: string
   keySaved: boolean
 }
 
-export function aiStatus(): Promise<AiStatus> {
-  return call('ai/status', {}, DEFAULT_TIMEOUT)
-}
-
-export function aiGetSettings(): Promise<{ settings: AiSettings }> {
-  return call('ai/settings', {}, DEFAULT_TIMEOUT)
-}
-
-export function aiSetSettings(settings: Partial<AiSettings>): Promise<{ settings: AiSettings }> {
-  return call('ai/settingsSet', { settings }, DEFAULT_TIMEOUT)
-}
-
-/** 写入（key 非空）或清除（key 空/缺省）AI 服务密钥；返回是否已保存。 */
-export function aiSetKey(key: string): Promise<{ saved: boolean }> {
-  return call('ai/key', { key }, DEFAULT_TIMEOUT)
+export async function aiStatus(): Promise<AiStatus> {
+  if (demoEnabled) return call<AiStatus>('ai/status', {}, DEFAULT_TIMEOUT)
+  const base = await call<{ available: boolean; privacy: boolean }>('ai/status', {}, DEFAULT_TIMEOUT)
+  const state = await hostAiState()
+  return {
+    available: base.available,
+    configured: state.configured,
+    provider: state.configured ? 'dbx' : '',
+    privacy: base.privacy,
+    url: '',
+    model: state.model?.model ?? '',
+    keySaved: false,
+  }
 }
 
 /** 隐私开关：允许把邮件内容发送给 AI 服务。 */
@@ -75,12 +67,31 @@ export function aiSetPrivacy(allow: boolean): Promise<{ privacy: boolean }> {
   return call('ai/privacySet', { allow }, DEFAULT_TIMEOUT)
 }
 
-/** 列出服务端可用模型；url 缺省取当前设置。 */
-export function aiListModels(url?: string): Promise<{ items: string[] }> {
-  return call('ai/models', url ? { url } : {}, DEFAULT_TIMEOUT)
+/* ---------------- 生成编排 ---------------- */
+
+/**
+ * prepare → DBX AI → complete。
+ *
+ * demo 模式直接走 `demo/ai.ts` 的固定 fixture（没有宿主桥可用）；宿主模式下
+ * prompt 为空表示 sidecar 已判定无需调用模型（如空计划），直接把空 raw 交给
+ * complete。
+ */
+async function runAi<T>(
+  kind: string,
+  params: Record<string, unknown>,
+  demoMethod: string,
+): Promise<T> {
+  if (demoEnabled) return call<T>(demoMethod, params, NETWORK_TIMEOUT)
+  const prepared = await call<{ prompt: string; state: unknown }>(
+    'ai/prepare',
+    { kind, ...params },
+    NETWORK_TIMEOUT,
+  )
+  const raw = prepared.prompt ? await generateHostAiText(prepared.prompt) : ''
+  return call<T>('ai/complete', { kind, raw, state: prepared.state }, NETWORK_TIMEOUT)
 }
 
-/* ---------------- 生成类（需要配置 + 隐私允许） ---------------- */
+/* ---------------- 摘要 ---------------- */
 
 export interface TimelineEntry {
   actor: string
@@ -114,9 +125,13 @@ export interface AiSummary {
 /** 会话/消息 id：v1 前端 threadId 是数字字符串，引擎侧两者都收。 */
 export type DomainId = number | string
 
-export function aiSummarize(threadId: DomainId): Promise<{ summary: AiSummary; model: string }> {
-  return call('ai/summarize', { threadId }, NETWORK_TIMEOUT)
+export async function aiSummarize(threadId: DomainId): Promise<{ summary: AiSummary; model: string }> {
+  const result = await runAi<{ summary: AiSummary }>('summarize', { threadId }, 'ai/summarize')
+  const model = demoEnabled ? '' : ((await hostAiState()).model?.model ?? '')
+  return { summary: result.summary, model }
 }
+
+/* ---------------- 撰写辅助 ---------------- */
 
 export interface QuickReply {
   label: string
@@ -124,7 +139,7 @@ export interface QuickReply {
 }
 
 export function aiQuickReplies(threadId: DomainId): Promise<{ items: QuickReply[] }> {
-  return call('ai/quickReplies', { threadId }, NETWORK_TIMEOUT)
+  return runAi('quickReplies', { threadId }, 'ai/quickReplies')
 }
 
 export function aiDraft(input: {
@@ -135,7 +150,7 @@ export function aiDraft(input: {
   voice?: boolean
   hasSignature?: boolean
 }): Promise<{ text: string }> {
-  return call('ai/draft', input, NETWORK_TIMEOUT)
+  return runAi('draft', { ...input }, 'ai/draft')
 }
 
 /** 改写预设：mode 优先；或直接给 instruction。 */
@@ -148,21 +163,23 @@ export function aiRewrite(input: {
   mode?: RewriteMode
   instruction?: string
 }): Promise<{ text: string }> {
-  return call('ai/rewrite', input, NETWORK_TIMEOUT)
+  return runAi('rewrite', { ...input }, 'ai/rewrite')
 }
 
 export function aiAnswer(text: string, instruction?: string): Promise<{ text: string; unverified: string[] }> {
-  return call('ai/answer', { text, instruction }, NETWORK_TIMEOUT)
+  return runAi('answer', { text, instruction }, 'ai/answer')
 }
 
 export function aiSignature(name: string, email: string): Promise<{ text: string }> {
-  return call('ai/signature', { name, email }, NETWORK_TIMEOUT)
+  return runAi('signature', { name, email }, 'ai/signature')
 }
 
-/** 从已发邮件提炼写作语气，返回 profile 文本（core 持久化）。 */
+/** 从已发邮件提炼写作语气，返回 profile 文本（sidecar 持久化）。 */
 export function aiLearnVoice(): Promise<{ voice: string }> {
-  return call('ai/learnVoice', {}, NETWORK_TIMEOUT)
+  return runAi('learnVoice', {}, 'ai/learnVoice')
 }
+
+/* ---------------- 指令 / 问答 / 自动化 ---------------- */
 
 export interface AiIntent {
   /** create_event | compose | search | go_to | none */
@@ -181,7 +198,7 @@ export interface AiIntent {
 
 /** 自然语言指令 → 结构化意图（预览，不执行）。 */
 export function aiCommand(query: string): Promise<{ intent: AiIntent }> {
-  return call('ai/command', { query }, NETWORK_TIMEOUT)
+  return runAi('command', { query }, 'ai/command')
 }
 
 export interface AiCitation {
@@ -193,8 +210,9 @@ export interface AiCitation {
   snippet: string
 }
 
+/** 单轮 RAG：sidecar 先用混合检索取种子邮件，再由 DBX AI 作答。 */
 export function aiAsk(question: string, requestId?: string): Promise<{ answer: string; citations: AiCitation[] }> {
-  return call('ai/ask', requestId ? { question, requestId } : { question }, NETWORK_TIMEOUT)
+  return runAi('ask', requestId ? { question, requestId } : { question }, 'ai/ask')
 }
 
 export interface AiAutomationAction {
@@ -212,34 +230,13 @@ export interface AiAutomationPlan {
 }
 
 export function aiPlanAutomation(prompt: string): Promise<{ plan: AiAutomationPlan }> {
-  return call('ai/planAutomation', { prompt }, NETWORK_TIMEOUT)
+  return runAi('planAutomation', { prompt }, 'ai/planAutomation')
 }
 
-export interface AiUsageDay {
-  date: string
-  totalTokens: number
-  requests: number
-}
-
-/** 按日统计（core 无按场景聚合，scenario 只进库不出）。 */
-export interface AiUsage {
-  items: AiUsageDay[]
-  totalTokens: number
-  totalRequests: number
-  todayTokens: number
-  yesterdayTokens: number
-  last7DaysTokens: number
-  last30DaysTokens: number
-}
-
-export function aiUsage(): Promise<AiUsage> {
-  return call('ai/usage', {}, DEFAULT_TIMEOUT)
-}
-
-/* ---------------- 翻译域（独立服务：DeepL / LibreTranslate / 模型） ---------------- */
+/* ---------------- 翻译域（独立服务：DeepL / LibreTranslate） ---------------- */
 
 export interface TranslationSettings {
-  /** deepl | libretranslate | model | ""（未设置） */
+  /** deepl | libretranslate | ""（未设置） */
   service: string
   /** 翻译目标语言；"" 跟随界面语言 */
   target: string
@@ -263,7 +260,7 @@ export function translationSetSettings(
   return call('translation/settingsSet', { settings }, DEFAULT_TIMEOUT)
 }
 
-/** 写入/清除某服务的密钥（deepl | libretranslate）；model 用 AI 的 key。 */
+/** 写入/清除某服务的密钥（deepl | libretranslate）。 */
 export function translationSetKey(service: string, key: string): Promise<{ saved: boolean }> {
   return call('translation/key', { service, key }, DEFAULT_TIMEOUT)
 }

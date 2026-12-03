@@ -1,68 +1,34 @@
-//! B10：AI 能力域（core `ai_*` 与 `translate/*`，上游对标 ui/ai.slint、
-//! ai-summary.slint、translation.slint 与 features.md 的 Translation/AI/AI agents）。
+//! B10：AI 能力域（宿主机 AI 的隐私闸门 + 翻译域）。
 //!
-//! 协议（v2，camelCase）：
+//! DBX 只把 AI 生成能力开放给插件前端（`host.ai.listModels` /
+//! `host.ai.generateText`，清单权限 `host.ai`）。sidecar 不再直连任何
+//! OpenAI 兼容服务，也不再保存地址/密钥：
 //!
-//! | 方法 | core 映射 | 返回 |
+//! | 方法 | 作用 | 返回 |
 //! | --- | --- | --- |
-//! | `ai/status {}` | `ai_status()` | `{available, configured, provider, privacy, url, model, keySaved}` |
-//! | `ai/settings {}` | `ai_settings()` | `{settings:{url, model, prompts}}` |
-//! | `ai/settingsSet {settings}` | `set_ai_settings()` | `{settings}` |
-//! | `ai/key {provider?, key?}` | `set_ai_key()`（key 空=清除） | `{saved}` |
-//! | `ai/privacySet {allow}` | 插件侧隐私开关（见下） | `{privacy}` |
-//! | `ai/models {url?}` | `ai_list_models(url)` | `{items:[string]}` |
-//! | `ai/summarize {threadId}` | `ai_summarize(thread_id)` | `{summary, model}` |
-//! | `ai/quickReplies {threadId}` | `ai_quick_replies()` | `{items:[{label,text}]}` |
-//! | `ai/draft {prompt, threadId?, replyToMessageId?, senderName?, voice?, hasSignature?}` | `ai_draft()` | `{text}` |
-//! | `ai/rewrite {text, mode?, instruction?}` | `ai_rewrite()` | `{text}` |
-//! | `ai/answer {text, instruction?}` | `ai_answer()` | `{text, unverified}` |
-//! | `ai/signature {name, email}` | `ai_signature()` | `{text}` |
-//! | `ai/learnVoice {}` | `ai_learn_voice()` | `{voice}` |
-//! | `ai/command {query}` | `ai_command()` | `{intent}` |
-//! | `ai/ask {question, requestId?}` | `ai_ask()` | `{answer, citations}` |
-//! | `ai/planAutomation {prompt}` | `ai_plan_automation()` | `{plan}` |
-//! | `ai/usage {}` | `ai_usage_stats()` | `{items:[日], totalTokens, …}` |
-//! | `translation/settings {}` / `settingsSet` | `translation_settings()` / `set_translation_settings()` | `{settings}` |
-//! | `translation/key {service, key?}` | `set_translation_key()`（key 空=清除） | `{saved}` |
-//! | `translation/targets {}` | `translation_targets()` | `{items:[{code,name}]}` |
-//! | `translation/offer {messageId, locales?}` | `translation_offer()` | `{language, offer, automatic}` |
-//! | `translation/translate {messageId, target?, locales?}` | `translate_message()` | `{html, text, source, target, rightToLeft}` |
+//! | `ai/status {}` | 引擎可用 + 插件侧隐私开关 | `{available, privacy}` |
+//! | `ai/privacySet {allow}` | 隐私开关（默认关） | `{privacy}` |
+//! | `ai/prepare {kind, ...}` | 组装 prompt（会话/邮件上下文 + core prompt builders） | `{prompt, state}` |
+//! | `ai/complete {kind, raw, state}` | 解析宿主模型输出、落库 | 与旧 `ai/*` 同形 |
 //!
-//! 语义约定：
-//! - **AI_NOT_CONFIGURED**：core 在「服务器地址或模型为空」时返回
-//!   `CoreError::AiNotConfigured`，本域统一映射为 `-32000` 且 message 以
-//!   `AI_NOT_CONFIGURED` 开头，前端据此引导去设置页而不是弹裸错误。
-//! - **AI_PRIVACY_DISABLED**：插件侧隐私开关「允许把邮件内容发送给 AI 服务」
-//!   默认关（决策项：配置了服务 ≠ 同意外发正文）。关闭时所有生成类方法
-//!   （summarize/quickReplies/draft/rewrite/answer/signature/learnVoice/
-//!   command/ask/planAutomation/translate）直接拒绝。开关持久化在
-//!   `<data>/engine/ai-privacy.json`（非敏感布尔，不进凭据库）。
-//! - **密钥**：AI key 走 core 的 `Slot::AiApiKey`，DeepL/LibreTranslate 走
-//!   `Slot::DeeplKey`/`Slot::LibreTranslateKey`，全部经宿主 secret binding，
-//!   不落盘明文；协议只写不读（读只能拿到「是否已保存」）。
-//! - `ai/key` 的 `provider` 参数接受但不使用：core 目前只有一个 AI key 槽位，
-//!   保留参数为多 provider 演进留位。
-//! - `ai/summarize` 只接受 `threadId`（core 按 thread 生成摘要）；传
-//!   `messageId` 时返回 -32602 并提示改传 threadId。
+//! kind 列表与参数见 `engine/host_ai.rs`；模型选择与 `host.ai.generateText`
+//! 调用在前端 `src/lib/hostAi.ts`。
+//!
 //! - `ai/rewrite` 的 `mode` 预设（shorten/expand/formal/casual/proofread/
 //!   bullets）在本地映射为指令串；直接给 `instruction` 也行，两者都没有时报错。
-//! - `ai/usage` 返回 core 的按日统计（token/请求数）；core 没有按场景的
-//!   聚合输出，`scenario` 只进库不出（降级记录）。
-//!
-//! 编译桥：`engine/mod.rs` 归集成分支（波次末统一加 `pub mod ai;`）。本文件
-//! 通过 `dispatch/ai.rs` 里的 `#[path]` 临时挂进编译图，模块内一律用
-//! `crate::engine::` 全路径，不用 `super::`，两种挂法都能编译。
+//! - 翻译域独立：DeepL / LibreTranslate 仍由 sidecar 直连；原先复用 AI 配置的
+//!   `model` 服务随直连 AI 一并移除。
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use flectar_mail_core::error::CoreError;
-use flectar_mail_core::models::{AiSettings, AiUsageStats, TranslationSettings};
+use flectar_mail_core::models::TranslationSettings;
 use flectar_mail_core::translate::{ReaderLanguages, TranslationOffer};
 use serde_json::{json, Value};
 
 use crate::engine::EngineHandle;
-use crate::{param_str, App, RpcError, RpcResult};
+use crate::{App, RpcError, RpcResult};
 
 // ---------------- 错误约定 ----------------
 
@@ -75,12 +41,12 @@ fn not_configured() -> RpcError {
     RpcError::new(
         -32000,
         format!(
-            "{AI_NOT_CONFIGURED}：还没有配置 AI 服务，请到 设置 → AI 填写服务器地址与模型"
+            "{AI_NOT_CONFIGURED}：还没有选择 AI 模型或翻译服务，请到 设置 → AI 配置"
         ),
     )
 }
 
-fn privacy_disabled() -> RpcError {
+pub(crate) fn privacy_disabled() -> RpcError {
     RpcError::new(
         -32000,
         format!(
@@ -130,49 +96,8 @@ pub(crate) fn privacy_save(plugin_data_dir: &Path, allow: bool) {
     let _ = std::fs::write(&path, serde_json::to_vec(&payload).unwrap_or_default());
 }
 
-/// 生成类方法的统一闸门：未配置 → AI_NOT_CONFIGURED；隐私关 → AI_PRIVACY_DISABLED。
-fn guard_generation(app: &Arc<App>, handle: &EngineHandle) -> Result<(), RpcError> {
-    let settings = app
-        .rt
-        .block_on(handle.core().get_settings())
-        .map_err(|error| core_error("读取设置失败", error))?;
-    if !settings.ai.ready() {
-        return Err(not_configured());
-    }
-    if !privacy_load(&app.data_dir) {
-        return Err(privacy_disabled());
-    }
-    Ok(())
-}
-
 // ---------------- 纯函数助手 ----------------
 
-/// provider 归类：本机地址 → local，其余 → hosted，未填 → 空。
-pub(crate) fn provider_kind(url: &str) -> &'static str {
-    let trimmed = url.trim();
-    if trimmed.is_empty() {
-        return "";
-    }
-    let Ok(parsed) = reqwest::Url::parse(trimmed) else {
-        // 地址不是合法 URL：交给 core 在真正调用时报错，这里按 hosted 归类。
-        return "hosted";
-    };
-    let Some(host) = parsed.host_str() else {
-        return "hosted";
-    };
-    if host.eq_ignore_ascii_case("localhost") {
-        return "local";
-    }
-    // host_str 对 IPv6 返回 "[::1]"，去括号后用标准库判回环。
-    let bare = host.trim_start_matches('[').trim_end_matches(']');
-    match bare.parse::<std::net::IpAddr>() {
-        Ok(ip) if ip.is_loopback() => "local",
-        _ => "hosted",
-    }
-}
-
-/// `ai/rewrite` 的 mode 预设 → 指令串（与上游改写动作对齐的中性英文指令，
-/// 模型端统一英文、结果跟随界面语言由 core 的 apply_language 处理）。
 pub(crate) fn rewrite_instruction(mode: &str) -> Option<&'static str> {
     match mode {
         "shorten" => Some("Make this text significantly shorter while keeping every key fact."),
@@ -207,7 +132,7 @@ pub(crate) fn quick_reply_label(text: &str) -> String {
 
 /// 翻译服务是否认识（与 core `key_slot` 的白名单一致）。
 pub(crate) fn is_translation_service(service: &str) -> bool {
-    matches!(service, "deepl" | "libretranslate" | "model")
+    matches!(service, "deepl" | "libretranslate")
 }
 
 /// 可选 id 参数（数字或数字字符串；缺省/空 → None）。
@@ -277,74 +202,20 @@ fn offer_view(offer: &TranslationOffer) -> Value {
 
 // ---------------- 设置形状（serde 解析复用） ----------------
 
-/// `ai/settingsSet` 的入参：接受 `{settings:{...}}` 或平铺 `{url, model, ...}`。
-pub(crate) fn ai_settings_from(params: &Value) -> Result<AiSettings, RpcError> {
-    let value = params.get("settings").cloned().unwrap_or_else(|| params.clone());
-    serde_json::from_value(value).map_err(|error| invalid(format!("settings 形状不合法：{error}")))
-}
-
-/// `translation/settingsSet` 的入参：同上。
 pub(crate) fn translation_settings_from(params: &Value) -> Result<TranslationSettings, RpcError> {
     let value = params.get("settings").cloned().unwrap_or_else(|| params.clone());
     serde_json::from_value(value)
         .map_err(|error| invalid(format!("settings 形状不合法：{error}")))
 }
 
-/// `ai/settings` 的出参。
-fn ai_settings_view(settings: &AiSettings) -> Value {
-    serde_json::to_value(settings).unwrap_or_else(|_| json!({}))
-}
-
 // ---------------- ai/* 方法 ----------------
 
-/// `ai/status {}`。
-pub fn status(app: &Arc<App>, handle: &EngineHandle) -> RpcResult {
-    let core_status = app
-        .rt
-        .block_on(handle.core().ai_status())
-        .map_err(|error| core_error("读取 AI 状态失败", error))?;
-    let provider = provider_kind(&core_status.url);
+/// `ai/status {}`：引擎跑起来即可用；模型是否可选由前端查宿主能力决定。
+pub fn status(app: &Arc<App>, _handle: &EngineHandle) -> RpcResult {
     Ok(json!({
         "available": true,
-        "configured": core_status.configured,
-        "provider": provider,
         "privacy": privacy_load(&app.data_dir),
-        "url": core_status.url,
-        "model": core_status.model,
-        "keySaved": core_status.key_saved,
     }))
-}
-
-/// `ai/settings {}`。
-pub fn settings_get(app: &Arc<App>, handle: &EngineHandle) -> RpcResult {
-    let settings = app
-        .rt
-        .block_on(handle.core().ai_settings())
-        .map_err(|error| core_error("读取 AI 设置失败", error))?;
-    Ok(json!({ "settings": ai_settings_view(&settings) }))
-}
-
-/// `ai/settingsSet {settings}`。
-pub fn settings_set(app: &Arc<App>, handle: &EngineHandle, params: &Value) -> RpcResult {
-    let ai = ai_settings_from(params)?;
-    app.rt
-        .block_on(handle.core().set_ai_settings(ai))
-        .map_err(|error| core_error("保存 AI 设置失败", error))?;
-    settings_get(app, handle)
-}
-
-/// `ai/key {provider?, key?}`：key 非空写入、空清除；不回显密钥。
-pub fn key_set(app: &Arc<App>, handle: &EngineHandle, params: &Value) -> RpcResult {
-    let _provider = param_str(params, "provider"); // 兼容保留：core 只有一个槽位
-    let key = params.get("key").and_then(Value::as_str).unwrap_or("");
-    app.rt
-        .block_on(handle.core().set_ai_key(key.to_owned()))
-        .map_err(|error| core_error("保存 AI 密钥失败", error))?;
-    let status = app
-        .rt
-        .block_on(handle.core().ai_status())
-        .map_err(|error| core_error("读取 AI 状态失败", error))?;
-    Ok(json!({ "saved": status.key_saved }))
 }
 
 /// `ai/privacySet {allow}`。
@@ -355,252 +226,6 @@ pub fn privacy_set(app: &Arc<App>, params: &Value) -> RpcResult {
         .ok_or_else(|| invalid("缺少 allow 布尔值"))?;
     privacy_save(&app.data_dir, allow);
     Ok(json!({ "privacy": allow }))
-}
-
-/// `ai/models {url?}`：url 缺省取当前设置。
-pub fn models(app: &Arc<App>, handle: &EngineHandle, params: &Value) -> RpcResult {
-    let url = match params.get("url").and_then(Value::as_str) {
-        Some(given) if !given.trim().is_empty() => given.trim().to_owned(),
-        _ => {
-            let settings = app
-                .rt
-                .block_on(handle.core().ai_settings())
-                .map_err(|error| core_error("读取 AI 设置失败", error))?;
-            if settings.url.trim().is_empty() {
-                return Err(invalid("先填写服务器地址，再获取模型列表"));
-            }
-            settings.url
-        }
-    };
-    let items = app
-        .rt
-        .block_on(handle.core().ai_list_models(url))
-        .map_err(|error| core_error("获取模型列表失败", error))?;
-    Ok(json!({ "items": items }))
-}
-
-/// `ai/summarize {threadId}`。
-pub fn summarize(app: &Arc<App>, handle: &EngineHandle, params: &Value) -> RpcResult {
-    guard_generation(app, handle)?;
-    if params.get("messageId").is_some() && params.get("threadId").is_none() {
-        return Err(invalid("ai/summarize 按 thread 生成：请传 threadId（列表项自带）"));
-    }
-    // v1 的 threadId 一律数字字符串：与 snooze 域同一解析（数字/数字字符串都收）。
-    let thread_id = crate::engine::snooze::parse_id(params, "threadId")?;
-    let core = handle.core();
-    let summary = app
-        .rt
-        .block_on(core.ai_summarize(thread_id))
-        .map_err(|error| core_error("生成摘要失败", error))?;
-    let model = app
-        .rt
-        .block_on(core.ai_settings())
-        .map(|settings| settings.model)
-        .unwrap_or_default();
-    let summary = serde_json::to_value(&summary)
-        .map_err(|error| RpcError::internal(format!("摘要序列化失败：{error}")))?;
-    Ok(json!({ "summary": summary, "model": model.trim() }))
-}
-
-/// `ai/quickReplies {threadId}`。
-pub fn quick_replies(app: &Arc<App>, handle: &EngineHandle, params: &Value) -> RpcResult {
-    guard_generation(app, handle)?;
-    let thread_id = crate::engine::snooze::parse_id(params, "threadId")?;
-    let items = app
-        .rt
-        .block_on(handle.core().ai_quick_replies(thread_id))
-        .map_err(|error| core_error("生成快速回复失败", error))?;
-    let items: Vec<Value> = items
-        .iter()
-        .map(|text| json!({ "label": quick_reply_label(text), "text": text }))
-        .collect();
-    Ok(json!({ "items": items }))
-}
-
-/// `ai/draft {prompt, threadId?, replyToMessageId?, senderName?, voice?, hasSignature?}`。
-///
-/// 协议里的 `accountId` 接受但不用：core 的起草上下文来自 `threadId`（回复
-/// 场景）或纯指令（新邮件），账户身份由 core 的语言/声音设置覆盖。
-pub fn draft(app: &Arc<App>, handle: &EngineHandle, params: &Value) -> RpcResult {
-    guard_generation(app, handle)?;
-    let prompt = params.get("prompt").and_then(Value::as_str).unwrap_or("").trim();
-    if prompt.is_empty() {
-        return Err(invalid("缺少 prompt（想写点什么）"));
-    }
-    let thread_id = optional_id(params, "threadId")?;
-    let reply_to = optional_id(params, "replyToMessageId")?;
-    let sender_name = params
-        .get("senderName")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_owned();
-    let voice = params.get("voice").and_then(Value::as_bool);
-    let has_signature = params
-        .get("hasSignature")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let text = app
-        .rt
-        .block_on(handle.core().ai_draft(
-            thread_id,
-            reply_to,
-            prompt.to_owned(),
-            sender_name,
-            voice,
-            has_signature,
-        ))
-        .map_err(|error| core_error("起草失败", error))?;
-    Ok(json!({ "text": text }))
-}
-
-/// `ai/rewrite {text, mode?, instruction?}`。
-pub fn rewrite(app: &Arc<App>, handle: &EngineHandle, params: &Value) -> RpcResult {
-    guard_generation(app, handle)?;
-    let text = params.get("text").and_then(Value::as_str).unwrap_or("").trim();
-    if text.is_empty() {
-        return Err(invalid("缺少 text（要改写的内容）"));
-    }
-    let instruction = match params.get("mode").and_then(Value::as_str) {
-        Some(mode) if !mode.trim().is_empty() => {
-            rewrite_instruction(mode.trim())
-                .ok_or_else(|| invalid("mode 只支持 shorten/expand/formal/casual/proofread/bullets"))?
-                .to_owned()
-        }
-        _ => {
-            let given = params
-                .get("instruction")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim();
-            if given.is_empty() {
-                return Err(invalid("缺少 mode 或 instruction"));
-            }
-            given.to_owned()
-        }
-    };
-    let result = app
-        .rt
-        .block_on(handle.core().ai_rewrite(text.to_owned(), instruction))
-        .map_err(|error| core_error("改写失败", error))?;
-    Ok(json!({ "text": result }))
-}
-
-/// `ai/answer {text, instruction?}`。
-pub fn answer(app: &Arc<App>, handle: &EngineHandle, params: &Value) -> RpcResult {
-    guard_generation(app, handle)?;
-    let text = params.get("text").and_then(Value::as_str).unwrap_or("").trim();
-    if text.is_empty() {
-        return Err(invalid("缺少 text（选中的内容）"));
-    }
-    let instruction = params
-        .get("instruction")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_owned();
-    let result = app
-        .rt
-        .block_on(handle.core().ai_answer(text.to_owned(), instruction))
-        .map_err(|error| core_error("AI 回答失败", error))?;
-    Ok(json!({ "text": result.text, "unverified": result.unverified }))
-}
-
-/// `ai/signature {name, email}`。
-pub fn signature(app: &Arc<App>, handle: &EngineHandle, params: &Value) -> RpcResult {
-    guard_generation(app, handle)?;
-    let name = params.get("name").and_then(Value::as_str).unwrap_or("").trim();
-    let email = params.get("email").and_then(Value::as_str).unwrap_or("").trim();
-    if name.is_empty() || email.is_empty() {
-        return Err(invalid("缺少 name 或 email"));
-    }
-    let text = app
-        .rt
-        .block_on(handle.core().ai_signature(name.to_owned(), email.to_owned()))
-        .map_err(|error| core_error("生成签名失败", error))?;
-    Ok(json!({ "text": text }))
-}
-
-/// `ai/learnVoice {}`。
-pub fn learn_voice(app: &Arc<App>, handle: &EngineHandle) -> RpcResult {
-    guard_generation(app, handle)?;
-    let voice = app
-        .rt
-        .block_on(handle.core().ai_learn_voice())
-        .map_err(|error| core_error("学习写作语气失败", error))?;
-    Ok(json!({ "voice": voice }))
-}
-
-/// `ai/command {query}`。
-pub fn command(app: &Arc<App>, handle: &EngineHandle, params: &Value) -> RpcResult {
-    guard_generation(app, handle)?;
-    let query = params.get("query").and_then(Value::as_str).unwrap_or("").trim();
-    if query.is_empty() {
-        return Err(invalid("缺少 query"));
-    }
-    let intent = app
-        .rt
-        .block_on(handle.core().ai_command(query.to_owned()))
-        .map_err(|error| core_error("解析指令失败", error))?;
-    let intent = serde_json::to_value(&intent)
-        .map_err(|error| RpcError::internal(format!("意图序列化失败：{error}")))?;
-    Ok(json!({ "intent": intent }))
-}
-
-/// `ai/ask {question, requestId?}`。
-pub fn ask(app: &Arc<App>, handle: &EngineHandle, params: &Value) -> RpcResult {
-    guard_generation(app, handle)?;
-    let question = params
-        .get("question")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim();
-    if question.is_empty() {
-        return Err(invalid("缺少 question"));
-    }
-    let request_id = params
-        .get("requestId")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_owned();
-    let result = app
-        .rt
-        .block_on(handle.core().ai_ask(question.to_owned(), request_id))
-        .map_err(|error| core_error("检索邮箱失败", error))?;
-    let citations = serde_json::to_value(&result.citations)
-        .map_err(|error| RpcError::internal(format!("引用序列化失败：{error}")))?;
-    Ok(json!({ "answer": result.answer, "citations": citations }))
-}
-
-/// `ai/planAutomation {prompt}`。
-pub fn plan_automation(app: &Arc<App>, handle: &EngineHandle, params: &Value) -> RpcResult {
-    guard_generation(app, handle)?;
-    let prompt = params.get("prompt").and_then(Value::as_str).unwrap_or("").trim();
-    if prompt.is_empty() {
-        return Err(invalid("缺少 prompt"));
-    }
-    let plan = app
-        .rt
-        .block_on(handle.core().ai_plan_automation(prompt.to_owned()))
-        .map_err(|error| core_error("解析自动化计划失败", error))?;
-    let plan = serde_json::to_value(&plan)
-        .map_err(|error| RpcError::internal(format!("计划序列化失败：{error}")))?;
-    Ok(json!({ "plan": plan }))
-}
-
-/// `ai/usage {}`：按日统计铺平（core 无按场景聚合，见文件头降级说明）。
-pub fn usage(app: &Arc<App>, handle: &EngineHandle) -> RpcResult {
-    let stats: AiUsageStats = app
-        .rt
-        .block_on(handle.core().ai_usage_stats())
-        .map_err(|error| core_error("读取用量失败", error))?;
-    Ok(json!({
-        "items": stats.days,
-        "totalTokens": stats.total_tokens,
-        "totalRequests": stats.total_requests,
-        "todayTokens": stats.today_tokens,
-        "yesterdayTokens": stats.yesterday_tokens,
-        "last7DaysTokens": stats.last_7_days_tokens,
-        "last30DaysTokens": stats.last_30_days_tokens,
-    }))
 }
 
 // ---------------- translation/* 方法 ----------------
@@ -619,6 +244,11 @@ pub fn translation_settings_get(app: &Arc<App>, handle: &EngineHandle) -> RpcRes
 /// `translation/settingsSet {settings}`。
 pub fn translation_settings_set(app: &Arc<App>, handle: &EngineHandle, params: &Value) -> RpcResult {
     let translation = translation_settings_from(params)?;
+    if translation.service == "model" {
+        return Err(invalid(
+            "翻译服务「model」已停用，请改用 DeepL 或 LibreTranslate",
+        ));
+    }
     app.rt
         .block_on(handle.core().set_translation_settings(translation))
         .map_err(|error| core_error("保存翻译设置失败", error))?;
@@ -633,7 +263,7 @@ pub fn translation_key(app: &Arc<App>, handle: &EngineHandle, params: &Value) ->
         .unwrap_or("")
         .trim();
     if !is_translation_service(service) {
-        return Err(invalid("service 只支持 deepl/libretranslate/model"));
+        return Err(invalid("service 只支持 deepl/libretranslate"));
     }
     let key = params.get("key").and_then(Value::as_str).unwrap_or("");
     app.rt
@@ -681,11 +311,15 @@ pub fn translation_translate(app: &Arc<App>, handle: &EngineHandle, params: &Val
         .rt
         .block_on(handle.core().translation_settings())
         .map_err(|error| core_error("读取翻译设置失败", error))?;
-    // 翻译服务是「model」时复用 AI 的隐私闸门；其他服务按翻译设置走。
-    if settings.service == "model" {
-        guard_generation(app, handle)?;
-    } else if settings.service.is_empty() {
+    if settings.service.is_empty() {
         return Err(not_configured());
+    }
+    // 复用 AI 配置的 model 服务随 sidecar 直连 AI 一起移除：AI 生成改走
+    // 宿主 host.ai，翻译侧不再持有模型地址/密钥。
+    if settings.service == "model" {
+        return Err(invalid(
+            "翻译服务「model」已停用，请到 设置 → AI 改用 DeepL 或 LibreTranslate",
+        ));
     }
     let fallback = wanted_target(params, &settings);
     let languages = reader_languages(params, fallback.clone());
@@ -707,7 +341,6 @@ pub fn translation_translate(app: &Arc<App>, handle: &EngineHandle, params: &Val
 #[cfg(test)]
 mod tests {
     use super::*;
-    use flectar_mail_core::models::{AiPrompt, AiUsageDay};
 
     fn temp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -761,15 +394,6 @@ mod tests {
     }
 
     #[test]
-    fn provider_kind_classifies_local_and_hosted() {
-        assert_eq!(provider_kind(""), "");
-        assert_eq!(provider_kind("http://localhost:11434/v1"), "local");
-        assert_eq!(provider_kind("http://127.0.0.1:1234/v1"), "local");
-        assert_eq!(provider_kind("http://[::1]:1234/v1"), "local");
-        assert_eq!(provider_kind("https://api.openai.com/v1"), "hosted");
-    }
-
-    #[test]
     fn rewrite_modes_map_and_reject_unknown() {
         for mode in ["shorten", "expand", "formal", "casual", "proofread", "bullets"] {
             assert!(rewrite_instruction(mode).is_some(), "{mode} 应有指令");
@@ -792,42 +416,9 @@ mod tests {
     fn translation_service_whitelist() {
         assert!(is_translation_service("deepl"));
         assert!(is_translation_service("libretranslate"));
-        assert!(is_translation_service("model"));
+        assert!(!is_translation_service("model"));
         assert!(!is_translation_service("google"));
         assert!(!is_translation_service(""));
-    }
-
-    #[test]
-    fn ai_settings_accepts_nested_and_flat_shapes() {
-        let nested = ai_settings_from(&serde_json::json!({
-            "settings": {
-                "url": " http://localhost:11434/v1 ",
-                "model": "llama3",
-                "prompts": [{ "name": "更简短", "instruction": "Make it shorter" }],
-            }
-        }))
-        .unwrap();
-        assert_eq!(nested.url, " http://localhost:11434/v1 ");
-        assert_eq!(nested.model, "llama3");
-        assert_eq!(nested.prompts.len(), 1);
-        assert_eq!(nested.prompts[0].name, "更简短");
-
-        let flat = ai_settings_from(&serde_json::json!({ "url": "", "model": "" })).unwrap();
-        assert!(!flat.ready(), "空设置不应视为已配置");
-    }
-
-    #[test]
-    fn ai_settings_ready_requires_url_and_model() {
-        let partial = ai_settings_from(&serde_json::json!({
-            "settings": { "url": "http://localhost:11434/v1", "model": "" }
-        }))
-        .unwrap();
-        assert!(!partial.ready());
-    }
-
-    #[test]
-    fn ai_settings_rejects_bad_shape() {
-        assert!(ai_settings_from(&serde_json::json!({ "settings": { "url": 42 } })).is_err());
     }
 
     #[test]
@@ -907,41 +498,6 @@ mod tests {
     }
 
     #[test]
-    fn usage_view_shape() {
-        let stats = AiUsageStats {
-            total_tokens: 1234,
-            total_requests: 7,
-            today_tokens: 12,
-            yesterday_tokens: 34,
-            last_7_days_tokens: 56,
-            last_30_days_tokens: 78,
-            days: vec![AiUsageDay {
-                date: "2026-11-28".to_owned(),
-                total_tokens: 90,
-                requests: 2,
-            }],
-        };
-        let view = usage_view_for_test(&stats);
-        assert_eq!(view["items"].as_array().unwrap().len(), 1);
-        assert_eq!(view["items"][0]["date"], "2026-11-28");
-        assert_eq!(view["totalTokens"], 1234);
-        assert_eq!(view["last30DaysTokens"], 78);
-    }
-
-    /// 与 `usage` 同形的铺平（测试用；正式路径直连 core）。
-    fn usage_view_for_test(stats: &AiUsageStats) -> Value {
-        json!({
-            "items": stats.days,
-            "totalTokens": stats.total_tokens,
-            "totalRequests": stats.total_requests,
-            "todayTokens": stats.today_tokens,
-            "yesterdayTokens": stats.yesterday_tokens,
-            "last7DaysTokens": stats.last_7_days_tokens,
-            "last30DaysTokens": stats.last_30_days_tokens,
-        })
-    }
-
-    #[test]
     fn summarize_rejects_message_id_only() {
         // 参数校验：只给 messageId 不给 threadId 时要在 guard 之前拦住。
         let params = serde_json::json!({ "messageId": 12 });
@@ -959,19 +515,4 @@ mod tests {
         );
     }
 
-    #[test]
-    fn ai_settings_view_uses_camel_case_prompts() {
-        let settings = AiSettings {
-            url: "http://localhost:11434/v1".to_owned(),
-            model: "llama3".to_owned(),
-            prompts: vec![AiPrompt {
-                name: "Shorter".to_owned(),
-                instruction: "Make it shorter".to_owned(),
-            }],
-        };
-        let view = ai_settings_view(&settings);
-        assert_eq!(view["model"], "llama3");
-        assert_eq!(view["prompts"][0]["name"], "Shorter");
-        assert_eq!(view["prompts"][0]["instruction"], "Make it shorter");
-    }
 }

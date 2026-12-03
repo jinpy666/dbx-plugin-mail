@@ -16,7 +16,7 @@ IMAP/SMTP 的 XOAUTH2 也不接受应用令牌，所以必须在 core 里新增�
 - db/repo/folders.rs：`Folder.graph_id`，`upsert_graph` / `by_graph_id`（按 graph id 落库、
   路径冲突与父级解析同 upsert_jmap），文件夹能力位（所有文件夹可建子文件夹，只有自建
   文件夹可改名/删除）。
-- db/migrations.rs：注册 078_graph_app_only.sql（见 0004；TableRebuild）。
+- db/migrations.rs：注册 080_graph_app_only.sql（见 0004；GraphAppOnly：上游 078/079 之后，旧库已含 Graph schema 时跳过重建）。
 - lib.rs：`add_graph_app_account` / `update_graph_app_registration` /
   `forget_graph_app_token`、graph 客户端助手、文件夹新建/重命名/删除的 Graph 分支、
   草稿保存/删除走动作队列（`save_draft` / `delete_draft`）、Graph 账户不走委派令牌的
@@ -26,11 +26,46 @@ IMAP/SMTP 的 XOAUTH2 也不接受应用令牌，所以必须在 core 里新增�
 - queue/mod.rs：`fail_action`、`shared_outgoing` 可见性提到 pub(crate)（Graph 动作复用）。
 - sync/mod.rs、sync/engine.rs：挂接 `sync::graph`。
 
+diff --git a/crates/flectar-mail-core/src/accounts/credentials.rs b/crates/flectar-mail-core/src/accounts/credentials.rs
+index a1d8d49..fca9242 100644
+--- a/crates/flectar-mail-core/src/accounts/credentials.rs
++++ b/crates/flectar-mail-core/src/accounts/credentials.rs
+@@ -37,6 +37,10 @@ pub enum Slot {
+     /// registration. The older individual OAuth slots remain readable for
+     /// migration and are removed when an account is deleted.
+     OAuthBundle,
++    /// The application registration a Microsoft Graph mail account signs in
++    /// with (client credentials): a JSON object holding the tenant, the
++    /// client id and the client secret.
++    GraphApp,
+     /// App-level AI API key (stored under account id 0).
+     AiApiKey,
+     /// App password of an account's one CalDAV server, from before an
+@@ -82,6 +86,7 @@ impl Slot {
+             Slot::OAuthClientId => "oauth_client_id".into(),
+             Slot::OAuthClientSecret => "oauth_client_secret".into(),
+             Slot::OAuthBundle => "oauth_bundle".into(),
++            Slot::GraphApp => "graph_app".into(),
+             Slot::AiApiKey => "ai_api_key".into(),
+             Slot::AccountCaldavPassword => "caldav_password".into(),
+             Slot::CaldavPassword(connection_id) => {
+diff --git a/crates/flectar-mail-core/src/accounts/credentials/system.rs b/crates/flectar-mail-core/src/accounts/credentials/system.rs
+index 1821dbd..325f3ab 100644
+--- a/crates/flectar-mail-core/src/accounts/credentials/system.rs
++++ b/crates/flectar-mail-core/src/accounts/credentials/system.rs
+@@ -478,6 +478,7 @@ fn system_delete_all(service: &str, account_id: i64) -> Result<()> {
+         Slot::AccessToken,
+         Slot::OAuthClientId,
+         Slot::OAuthClientSecret,
++        Slot::GraphApp,
+         Slot::OAuthBundle,
+         Slot::AiApiKey,
+         Slot::AccountCaldavPassword,
 diff --git a/crates/flectar-mail-core/src/agents.rs b/crates/flectar-mail-core/src/agents.rs
-index 0000000..0000000 100644
+index bb88de1..0c1a5d7 100644
 --- a/crates/flectar-mail-core/src/agents.rs
 +++ b/crates/flectar-mail-core/src/agents.rs
-@@ -266,7 +266,11 @@
+@@ -266,7 +266,11 @@ impl Core {
  pub fn own_folder_ids(protocol: MailProtocol, folders: &[&FolderInfo]) -> HashSet<i64> {
      match protocol {
          MailProtocol::Imap => own_imap_folder_ids(folders),
@@ -43,11 +78,539 @@ index 0000000..0000000 100644
              folders
                  .iter()
                  .filter(|folder| folder.selectable)
+diff --git a/crates/flectar-mail-core/src/db/migrations.rs b/crates/flectar-mail-core/src/db/migrations.rs
+index 1d1f972..6f59ccd 100644
+--- a/crates/flectar-mail-core/src/db/migrations.rs
++++ b/crates/flectar-mail-core/src/db/migrations.rs
+@@ -11,6 +11,10 @@ enum Migration {
+     /// cascades into nor is blocked by the referencing rows; the step only
+     /// commits when it introduced no foreign-key violation.
+     TableRebuild(&'static str),
++    /// Rebuilds `accounts` to admit Graph mail unless this profile already does.
++    /// The step stays at the end of this list as upstream adds migrations, so a
++    /// profile that ran it under an older number must not rebuild again.
++    GraphAppOnly(&'static str),
+ }
+ 
+ // File metadata search is additive and preserves existing mail profiles.
+@@ -100,6 +104,7 @@ const MIGRATIONS: &[Migration] = &[
+     Migration::Plain(include_str!(
+         "migrations/079_gmail_label_list_visibility.sql"
+     )),
++    Migration::GraphAppOnly(include_str!("migrations/080_graph_app_only.sql")),
+ ];
+ pub const LATEST_VERSION: i64 = MIGRATIONS.len() as i64;
+ 
+@@ -259,9 +264,32 @@ fn apply(conn: &mut Connection, migration: &Migration, target: i64) -> Result<()
+             Ok(())
+         }
+         Migration::TableRebuild(sql) => rebuild(conn, sql, target),
++        Migration::GraphAppOnly(sql) => {
++            if graph_mail_supported(conn)? {
++                let tx = conn.transaction()?;
++                tx.pragma_update(None, "user_version", target)?;
++                tx.commit()?;
++                Ok(())
++            } else {
++                rebuild(conn, sql, target)
++            }
++        }
+     }
+ }
+ 
++/// Whether `accounts` already admits Graph mail, which tells the Graph-only
++/// migration that a profile ran it under an older number.
++fn graph_mail_supported(conn: &Connection) -> Result<bool> {
++    let found: i64 = conn.query_row(
++        "SELECT COUNT(*) FROM sqlite_master
++         WHERE type = 'table' AND name = 'accounts'
++           AND instr(sql, '''graph''') > 0",
++        [],
++        |row| row.get(0),
++    )?;
++    Ok(found > 0)
++}
++
+ fn rebuild(conn: &mut Connection, sql: &str, target: i64) -> Result<()> {
+     rebuild_tables(conn, "mail", target, |tx| {
+         tx.execute_batch(sql)?;
+@@ -2210,4 +2238,42 @@ mod tests {
+             .is_err()
+         );
+     }
++
++    #[test]
++    fn a_profile_that_ran_graph_under_an_older_number_is_not_rebuilt() {
++        let mut conn = Connection::open_in_memory().unwrap();
++        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
++        // A profile written by the build that numbered Graph 078: upstream
++        // 001..077, then the Graph rebuild, with neither 078 nor 079 yet.
++        upgrade_to(&mut conn, 77).unwrap();
++        rebuild(
++            &mut conn,
++            include_str!("migrations/080_graph_app_only.sql"),
++            78,
++        )
++        .unwrap();
++        conn.execute(
++            "INSERT INTO accounts (id, email, provider, auth_kind, mail_protocol,
++               username, incoming_host, incoming_port, smtp_host, smtp_port,
++               created_at, settings_json) VALUES (1, 'graph@example.com',
++               'microsoft', 'oauth2', 'graph', 'graph@example.com',
++               'https://graph.microsoft.com', 0, 'https://graph.microsoft.com', 0,
++               0, '{}')",
++            [],
++        )
++        .unwrap();
++        assert!(graph_mail_supported(&conn).unwrap());
++        run(&mut conn).unwrap();
++        let version: i64 = conn
++            .pragma_query_value(None, "user_version", |row| row.get(0))
++            .unwrap();
++        assert_eq!(version, LATEST_VERSION);
++        assert!(graph_mail_supported(&conn).unwrap());
++        let accounts: i64 = conn
++            .query_row("SELECT COUNT(*) FROM accounts WHERE id = 1", [], |row| {
++                row.get(0)
++            })
++            .unwrap();
++        assert_eq!(accounts, 1);
++    }
+ }
+diff --git a/crates/flectar-mail-core/src/db/repo/accounts.rs b/crates/flectar-mail-core/src/db/repo/accounts.rs
+index a927f44..4a0096e 100644
+--- a/crates/flectar-mail-core/src/db/repo/accounts.rs
++++ b/crates/flectar-mail-core/src/db/repo/accounts.rs
+@@ -195,7 +195,7 @@ pub fn insert_with_sync_state(
+     // protocols validate the operation when it is attempted.
+     let can_create_top_level_mailbox = match a.mail_protocol {
+         MailProtocol::Gmail | MailProtocol::Imap | MailProtocol::Pop3 => true,
+-        MailProtocol::Jmap => false,
++        MailProtocol::Graph | MailProtocol::Jmap => false,
+         MailProtocol::Local => {
+             return Err(crate::error::CoreError::Other(
+                 "mail kept on this device has no account settings".into(),
+@@ -241,7 +241,7 @@ pub fn insert_with_sync_state(
+     match a.mail_protocol {
+         MailProtocol::Pop3 => super::pop3::create_account_state(conn, account_id)?,
+         // Folders come from the server.
+-        MailProtocol::Gmail | MailProtocol::Imap | MailProtocol::Jmap => {}
++        MailProtocol::Gmail | MailProtocol::Graph | MailProtocol::Imap | MailProtocol::Jmap => {}
+         MailProtocol::Local => unreachable!("refused above"),
+     }
+     Ok(account_id)
+diff --git a/crates/flectar-mail-core/src/db/repo/folders.rs b/crates/flectar-mail-core/src/db/repo/folders.rs
+index b1d6e55..19227ae 100644
+--- a/crates/flectar-mail-core/src/db/repo/folders.rs
++++ b/crates/flectar-mail-core/src/db/repo/folders.rs
+@@ -31,6 +31,7 @@ pub struct Folder {
+     pub backfill_cursor: Option<i64>,
+     pub backfill_done: bool,
+     pub jmap_id: Option<String>,
++    pub graph_id: Option<String>,
+     pub selectable: bool,
+     pub can_create_children: bool,
+     pub can_rename: bool,
+@@ -67,6 +68,7 @@ fn from_row(row: &Row) -> rusqlite::Result<Folder> {
+         backfill_cursor: row.get("backfill_cursor")?,
+         backfill_done: row.get::<_, i64>("backfill_done")? != 0,
+         jmap_id: row.get("jmap_id")?,
++        graph_id: row.get("graph_id")?,
+         selectable: row.get::<_, i64>("selectable")? != 0,
+         can_create_children: row.get::<_, i64>("can_create_children")? != 0,
+         can_rename: row.get::<_, i64>("can_rename")? != 0,
+@@ -140,7 +142,7 @@ pub fn list(conn: &Connection, account_id: Option<i64>) -> Result<Vec<Folder>> {
+                 f.uidnext AS uidnext, f.highestmodseq AS highestmodseq,
+                 f.last_seen_uid AS last_seen_uid, f.backfill_cursor AS backfill_cursor,
+                 f.backfill_done AS backfill_done, f.jmap_id AS jmap_id,
+-                f.selectable AS selectable,
++                f.graph_id AS graph_id, f.selectable AS selectable,
+                 f.can_create_children AS can_create_children,
+                 f.can_rename AS can_rename, f.can_delete AS can_delete
+          FROM folders f
+@@ -174,7 +176,13 @@ pub fn list_info(conn: &Connection, account_id: Option<i64>) -> Result<Vec<Folde
+                 Some(MailProtocol::Gmail | MailProtocol::Imap) => {
+                     crate::imap::decode_mailbox_name(&f.path)
+                 }
+-                Some(MailProtocol::Jmap | MailProtocol::Pop3 | MailProtocol::Local) | None => {
++                Some(
++                    MailProtocol::Graph
++                    | MailProtocol::Jmap
++                    | MailProtocol::Pop3
++                    | MailProtocol::Local,
++                )
++                | None => {
+                     f.path.clone()
+                 }
+             },
+@@ -536,8 +544,8 @@ pub fn path_exists(conn: &Connection, account_id: i64, path: &str) -> Result<boo
+ pub fn get(conn: &Connection, id: i64) -> Result<Option<Folder>> {
+     let mut stmt = conn.prepare(
+         "SELECT id, account_id, parent_id, path, delimiter, role, uidvalidity, uidnext,
+-                highestmodseq, last_seen_uid, backfill_cursor, backfill_done, jmap_id, selectable,
+-                can_create_children, can_rename, can_delete
++                highestmodseq, last_seen_uid, backfill_cursor, backfill_done, jmap_id, graph_id,
++                selectable, can_create_children, can_rename, can_delete
+          FROM folders WHERE id = ?1",
+     )?;
+     Ok(stmt.query_row(params![id], from_row).optional()?)
+@@ -607,7 +615,7 @@ pub fn by_role(conn: &Connection, account_id: i64, role: &str) -> Result<Option<
+                 f.uidvalidity AS uidvalidity, f.uidnext AS uidnext,
+                 f.highestmodseq AS highestmodseq, f.last_seen_uid AS last_seen_uid,
+                 f.backfill_cursor AS backfill_cursor, f.backfill_done AS backfill_done,
+-                f.jmap_id AS jmap_id, f.selectable AS selectable,
++                f.jmap_id AS jmap_id, f.graph_id AS graph_id, f.selectable AS selectable,
+                 f.can_create_children AS can_create_children,
+                 f.can_rename AS can_rename, f.can_delete AS can_delete
+          FROM folders f
+@@ -626,8 +634,8 @@ pub fn by_role(conn: &Connection, account_id: i64, role: &str) -> Result<Option<
+ pub fn by_jmap_role(conn: &Connection, account_id: i64, role: &str) -> Result<Option<Folder>> {
+     let mut stmt = conn.prepare(
+         "SELECT id, account_id, parent_id, path, delimiter, role, uidvalidity, uidnext,
+-                highestmodseq, last_seen_uid, backfill_cursor, backfill_done, jmap_id, selectable,
+-                can_create_children, can_rename, can_delete
++                highestmodseq, last_seen_uid, backfill_cursor, backfill_done, jmap_id, graph_id,
++                selectable, can_create_children, can_rename, can_delete
+          FROM folders
+          WHERE account_id=?1 AND role=?2 AND jmap_id IS NOT NULL AND selectable = 1
+          LIMIT 1",
+@@ -640,8 +648,8 @@ pub fn by_jmap_role(conn: &Connection, account_id: i64, role: &str) -> Result<Op
+ pub fn by_jmap_id(conn: &Connection, account_id: i64, jmap_id: &str) -> Result<Option<Folder>> {
+     let mut stmt = conn.prepare(
+         "SELECT id, account_id, parent_id, path, delimiter, role, uidvalidity, uidnext,
+-                highestmodseq, last_seen_uid, backfill_cursor, backfill_done, jmap_id, selectable,
+-                can_create_children, can_rename, can_delete
++                highestmodseq, last_seen_uid, backfill_cursor, backfill_done, jmap_id, graph_id,
++                selectable, can_create_children, can_rename, can_delete
+          FROM folders WHERE account_id = ?1 AND jmap_id = ?2 LIMIT 1",
+     )?;
+     Ok(stmt
+@@ -649,6 +657,20 @@ pub fn by_jmap_id(conn: &Connection, account_id: i64, jmap_id: &str) -> Result<O
+         .optional()?)
+ }
+ 
++/// The account's row for a Graph folder, if the last listing (or a change
++/// made here) knows it.
++pub fn by_graph_id(conn: &Connection, account_id: i64, graph_id: &str) -> Result<Option<Folder>> {
++    let mut stmt = conn.prepare(
++        "SELECT id, account_id, parent_id, path, delimiter, role, uidvalidity, uidnext,
++                highestmodseq, last_seen_uid, backfill_cursor, backfill_done, jmap_id, graph_id,
++                selectable, can_create_children, can_rename, can_delete
++         FROM folders WHERE account_id = ?1 AND graph_id = ?2 LIMIT 1",
++    )?;
++    Ok(stmt
++        .query_row(params![account_id, graph_id], from_row)
++        .optional()?)
++}
++
+ pub fn set_parent(conn: &Connection, folder_id: i64, parent_id: Option<i64>) -> Result<()> {
+     conn.execute(
+         "UPDATE folders SET parent_id = ?2 WHERE id = ?1",
+@@ -727,6 +749,96 @@ pub fn upsert_jmap(
+     )?)
+ }
+ 
++/// The local row a Graph folder's path names as its parent: the row at the
++/// part before the path's last `/`. A folder at the top has none. The row
++/// must already name a Graph folder, as a leftover no server folder owns is
++/// not yet known to be the parent.
++fn graph_parent_id(conn: &Connection, account_id: i64, path: &str) -> Result<Option<i64>> {
++    let Some((parent_path, _leaf)) = path.rsplit_once('/') else {
++        return Ok(None);
++    };
++    Ok(conn
++        .query_row(
++            "SELECT id FROM folders
++             WHERE account_id = ?1 AND path = ?2 AND graph_id IS NOT NULL
++             LIMIT 1",
++            params![account_id, parent_path],
++            |row| row.get::<_, i64>(0),
++        )
++        .optional()?)
++}
++
++/// Mirrors one folder a Graph change made here created or renamed into the
++/// table, with the same shape the listing gives it: a selectable leaf with
++/// `/` between levels, its role, its parent, and the capability flags a
++/// Graph application account has. Every listed folder may take children; a
++/// folder the account made itself can also be renamed or deleted, while a
++/// system folder (one with a role) cannot. Returns its local id.
++///
++/// A path already taken by another Graph folder is told apart with a short
++/// id, as a JMAP mailbox is; a row no server folder owns yet takes the path
++/// over.
++pub fn upsert_graph(
++    conn: &Connection,
++    account_id: i64,
++    graph_id: &str,
++    path: &str,
++    role: Option<&str>,
++) -> Result<i64> {
++    if let Some(folder) = by_graph_id(conn, account_id, graph_id)? {
++        if let Some(conflict_id) = conn
++            .query_row(
++                "SELECT id FROM folders
++                 WHERE account_id=?1 AND path=?2 AND id<>?3 AND graph_id IS NULL",
++                params![account_id, path, folder.id],
++                |row| row.get::<_, i64>(0),
++            )
++            .optional()?
++        {
++            conn.execute(
++                "UPDATE folders SET path = path || ' [removed ' || id || ']'
++                 WHERE id=?1",
++                params![conflict_id],
++            )?;
++        }
++        let path = unique_graph_name(conn, account_id, path, graph_id, Some(folder.id))?;
++        // Every listed folder may take children (Exchange allows subfolders
++        // under Inbox); only a folder the account made itself may be renamed
++        // or deleted, not one of the mailbox's system folders.
++        let renamable = i64::from(role.is_none());
++        conn.execute(
++            "UPDATE folders
++             SET graph_id=?2, path=?3, delimiter='/', role=?4, detected_role=?4,
++                 selectable=1, can_create_children=1, can_rename=?5, can_delete=?5,
++                 missing_on_server=0
++             WHERE id=?1",
++            params![folder.id, graph_id, path, role, renamable],
++        )?;
++        return Ok(folder.id);
++    }
++    let parent_id = graph_parent_id(conn, account_id, path)?;
++    let path = unique_graph_name(conn, account_id, path, graph_id, None)?;
++    let renamable = i64::from(role.is_none());
++    conn.execute(
++        "INSERT INTO folders (account_id, parent_id, path, delimiter, role,
++                              detected_role, graph_id, selectable, can_create_children,
++                              can_rename, can_delete)
++         VALUES (?1, ?2, ?3, '/', ?4, ?4, ?5, 1, 1, ?6, ?6)
++         ON CONFLICT(account_id, path) DO UPDATE SET
++           parent_id = excluded.parent_id, role = excluded.role,
++           detected_role = excluded.detected_role, graph_id = excluded.graph_id,
++           selectable = 1, can_create_children = 1,
++           can_rename = excluded.can_rename, can_delete = excluded.can_delete,
++           missing_on_server = 0",
++        params![account_id, parent_id, path, role, graph_id, renamable],
++    )?;
++    Ok(conn.query_row(
++        "SELECT id FROM folders WHERE account_id = ?1 AND graph_id = ?2",
++        params![account_id, graph_id],
++        |row| row.get(0),
++    )?)
++}
++
+ /// Drops the folders of a JMAP account that no server mailbox stands for,
+ /// left by an earlier server or protocol, once nothing is in them. Mail that
+ /// stays there, such as the account's drafts and the sent mail only this
+@@ -780,6 +892,46 @@ fn unique_jmap_name(
+     Ok(candidate)
+ }
+ 
++/// `unique_jmap_name`'s rule for a Graph folder: a path held by another
++/// Graph folder is told apart with a short form of its id.
++fn unique_graph_name(
++    conn: &Connection,
++    account_id: i64,
++    proposed: &str,
++    graph_id: &str,
++    exclude_id: Option<i64>,
++) -> Result<String> {
++    let conflict: Option<Option<String>> = conn
++        .query_row(
++            "SELECT graph_id FROM folders
++             WHERE account_id=?1 AND path=?2 AND (?3 IS NULL OR id<>?3)",
++            params![account_id, proposed, exclude_id],
++            |row| row.get(0),
++        )
++        .optional()?;
++    if conflict.is_none() || conflict == Some(None) {
++        return Ok(proposed.to_owned());
++    }
++    let short_id = graph_id.chars().take(8).collect::<String>();
++    let base = format!("{proposed} [{short_id}]");
++    let mut candidate = base.clone();
++    let mut suffix = 2;
++    while conn
++        .query_row(
++            "SELECT 1 FROM folders
++             WHERE account_id=?1 AND path=?2 AND (?3 IS NULL OR id<>?3)",
++            params![account_id, candidate, exclude_id],
++            |_| Ok(()),
++        )
++        .optional()?
++        .is_some()
++    {
++        candidate = format!("{base} {suffix}");
++        suffix += 1;
++    }
++    Ok(candidate)
++}
++
+ pub fn set_uid_state(
+     conn: &Connection,
+     id: i64,
+@@ -1846,4 +1998,155 @@ mod tests {
+         let folder = get(&conn, 1).unwrap().unwrap();
+         assert_eq!((folder.last_seen_uid, folder.backfill_done), (0, false));
+     }
++
++    #[test]
++    fn graph_folder_upsert_inserts_a_graph_folder_row() {
++        let conn = testutil::conn();
++        testutil::seed_account(&conn);
++
++        let id = upsert_graph(&conn, 1, "graph-projects", "Projects", None).unwrap();
++        let folder = get(&conn, id).unwrap().unwrap();
++        assert_eq!(folder.account_id, 1);
++        assert_eq!(folder.graph_id.as_deref(), Some("graph-projects"));
++        assert_eq!(folder.path, "Projects");
++        assert_eq!(folder.delimiter.as_deref(), Some("/"));
++        assert_eq!(folder.parent_id, None);
++        assert_eq!(folder.role, None);
++        assert!(folder.selectable);
++        // A Graph application account may change its folders from here.
++        assert!(folder.can_create_children);
++        assert!(folder.can_rename);
++        assert!(folder.can_delete);
++        assert_eq!(
++            by_graph_id(&conn, 1, "graph-projects").unwrap().unwrap().id,
++            id
++        );
++        assert!(by_graph_id(&conn, 1, "no-such-folder").unwrap().is_none());
++        assert!(by_graph_id(&conn, 2, "graph-projects").unwrap().is_none());
++    }
++
++    #[test]
++    fn graph_folder_upsert_updates_a_known_folder_in_place() {
++        let conn = testutil::conn();
++        testutil::seed_account(&conn);
++        let id = upsert_graph(&conn, 1, "graph-one", "Projects", None).unwrap();
++
++        let again = upsert_graph(&conn, 1, "graph-one", "Archive", Some("archive")).unwrap();
++        assert_eq!(again, id);
++        let folder = get(&conn, id).unwrap().unwrap();
++        assert_eq!(folder.path, "Archive");
++        assert_eq!(folder.role.as_deref(), Some("archive"));
++        assert_eq!(
++            conn.query_row("SELECT COUNT(*) FROM folders", [], |row| row.get::<_, i64>(0))
++                .unwrap(),
++            2,
++            "the INBOX seed row and the Graph folder"
++        );
++    }
++
++    #[test]
++    fn graph_folder_upsert_keeps_two_graph_folders_with_one_path_apart() {
++        let conn = testutil::conn();
++        testutil::seed_account(&conn);
++        let first = upsert_graph(&conn, 1, "remote-one", "Projects/Release", None).unwrap();
++        let second = upsert_graph(&conn, 1, "remote-two", "Projects/Release", None).unwrap();
++        assert_ne!(first, second);
++        assert_eq!(get(&conn, first).unwrap().unwrap().path, "Projects/Release");
++        assert_eq!(
++            get(&conn, second).unwrap().unwrap().path,
++            "Projects/Release [remote-t]"
++        );
++        assert_eq!(by_graph_id(&conn, 1, "remote-one").unwrap().unwrap().id, first);
++        assert_eq!(by_graph_id(&conn, 1, "remote-two").unwrap().unwrap().id, second);
++    }
++
++    #[test]
++    fn graph_folder_upsert_takes_over_a_row_no_graph_folder_owns() {
++        let conn = testutil::conn();
++        testutil::seed_account(&conn);
++        conn.execute(
++            "INSERT INTO folders (account_id, path) VALUES (1, 'Projects')",
++            [],
++        )
++        .unwrap();
++        let local: i64 = conn
++            .query_row("SELECT id FROM folders WHERE path = 'Projects'", [], |row| {
++                row.get(0)
++            })
++            .unwrap();
++
++        let id = upsert_graph(&conn, 1, "graph-projects", "Projects", None).unwrap();
++        assert_eq!(id, local);
++        assert_eq!(
++            get(&conn, id).unwrap().unwrap().graph_id.as_deref(),
++            Some("graph-projects")
++        );
++    }
++
++    #[test]
++    fn graph_folder_upsert_system_role_takes_children_but_is_not_renamed() {
++        let conn = testutil::conn();
++        testutil::seed_account(&conn);
++        let inbox = upsert_graph(&conn, 1, "graph-inbox", "Inbox", Some("inbox")).unwrap();
++        let folder = get(&conn, inbox).unwrap().unwrap();
++        assert!(folder.selectable);
++        // Exchange lets a folder be made inside the Inbox (Inbox/Processed),
++        // but the Inbox itself is neither renamed nor deleted.
++        assert!(folder.can_create_children);
++        assert!(!folder.can_rename);
++        assert!(!folder.can_delete);
++    }
++
++    #[test]
++    fn graph_folder_upsert_role_changes_reset_rename_and_delete() {
++        let conn = testutil::conn();
++        testutil::seed_account(&conn);
++        let made = upsert_graph(&conn, 1, "graph-one", "Projects", None).unwrap();
++        upsert_graph(&conn, 1, "graph-one", "Sent", Some("sent")).unwrap();
++        let sent = get(&conn, made).unwrap().unwrap();
++        assert!(sent.can_create_children);
++        assert!(!sent.can_rename);
++        assert!(!sent.can_delete);
++        upsert_graph(&conn, 1, "graph-one", "Projects", None).unwrap();
++        let projects = get(&conn, made).unwrap().unwrap();
++        assert!(projects.can_create_children);
++        assert!(projects.can_rename);
++        assert!(projects.can_delete);
++    }
++
++    #[test]
++    fn graph_folder_upsert_links_a_child_to_its_parent() {
++        let conn = testutil::conn();
++        testutil::seed_account(&conn);
++        let parent = upsert_graph(&conn, 1, "graph-parent", "Archive", Some("archive")).unwrap();
++        let child = upsert_graph(&conn, 1, "graph-child", "Archive/2026", None).unwrap();
++
++        assert_eq!(get(&conn, child).unwrap().unwrap().parent_id, Some(parent));
++        assert_eq!(get(&conn, parent).unwrap().unwrap().parent_id, None);
++    }
++
++    #[test]
++    fn graph_folder_upsert_clears_a_local_row_from_a_renamed_path() {
++        let conn = testutil::conn();
++        testutil::seed_account(&conn);
++        let id = upsert_graph(&conn, 1, "graph-one", "Projects", None).unwrap();
++        conn.execute(
++            "INSERT INTO folders (account_id, path) VALUES (1, 'Archive')",
++            [],
++        )
++        .unwrap();
++        let local: i64 = conn
++            .query_row("SELECT id FROM folders WHERE path = 'Archive'", [], |row| {
++                row.get(0)
++            })
++            .unwrap();
++
++        let renamed = upsert_graph(&conn, 1, "graph-one", "Archive", None).unwrap();
++        assert_eq!(renamed, id);
++        assert_eq!(get(&conn, id).unwrap().unwrap().path, "Archive");
++        assert_eq!(
++            get(&conn, local).unwrap().unwrap().path,
++            format!("Archive [removed {local}]")
++        );
++    }
+ }
 diff --git a/crates/flectar-mail-core/src/lib.rs b/crates/flectar-mail-core/src/lib.rs
-index 0000000..0000000 100644
+index eb466aa..d4542b1 100644
 --- a/crates/flectar-mail-core/src/lib.rs
 +++ b/crates/flectar-mail-core/src/lib.rs
-@@ -22,6 +22,7 @@
+@@ -22,6 +22,7 @@ pub mod files;
  pub mod googlecal;
  pub mod graph;
  pub mod graphcal;
@@ -55,7 +618,7 @@ index 0000000..0000000 100644
  mod http_body;
  pub mod imap;
  mod invitation_card;
-@@ -112,8 +113,11 @@
+@@ -112,8 +113,11 @@ const NOTIFICATION_BATCH: usize = 32;
  const NOTIFICATION_RETRY_MS: i64 = 60_000;
  /// Originals written durably before the transaction that refers to them
  /// commits. One nothing refers to was left by an interrupted write.
@@ -69,7 +632,7 @@ index 0000000..0000000 100644
  const MAX_CACHED_HEADER_BYTES: usize = 256 * 1024;
  const SEND_START_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
  const SEND_STATUS_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
-@@ -341,6 +345,7 @@
+@@ -341,6 +345,7 @@ pub(crate) fn validate_portable_account(config: &PortableAccountConfig) -> Resul
      let account_kind = (config.provider, config.auth_kind);
      let supported = match config.mail_protocol {
          MailProtocol::Gmail => account_kind == (Provider::Gmail, AuthKind::Oauth2),
@@ -77,7 +640,7 @@ index 0000000..0000000 100644
          MailProtocol::Imap => matches!(
              account_kind,
              (Provider::Generic, AuthKind::Password) | (Provider::Microsoft, AuthKind::Oauth2)
-@@ -374,6 +379,8 @@
+@@ -374,6 +379,8 @@ pub(crate) fn validate_portable_account(config: &PortableAccountConfig) -> Resul
      let complete = match config.mail_protocol {
          // Provider presets own the server settings of OAuth accounts.
          MailProtocol::Gmail => true,
@@ -86,7 +649,7 @@ index 0000000..0000000 100644
          MailProtocol::Imap if config.provider == Provider::Microsoft => true,
          // An account without an SMTP server only receives mail (#252).
          MailProtocol::Imap | MailProtocol::Pop3 => {
-@@ -400,7 +407,7 @@
+@@ -400,7 +407,7 @@ pub(crate) fn validate_portable_account(config: &PortableAccountConfig) -> Resul
  fn folder_path_delimiter(protocol: MailProtocol, folder: &repo::folders::Folder) -> String {
      match protocol {
          MailProtocol::Jmap => " / ".to_owned(),
@@ -95,7 +658,7 @@ index 0000000..0000000 100644
              folder.delimiter.clone().unwrap_or_else(|| "/".into())
          }
          MailProtocol::Pop3 | MailProtocol::Local => repo::folders::DEVICE_DELIMITER.to_owned(),
-@@ -511,7 +518,90 @@
+@@ -511,7 +518,90 @@ fn folder_exists() -> CoreError {
      CoreError::Other("a folder with this name already exists".into())
  }
  
@@ -187,7 +750,7 @@ index 0000000..0000000 100644
  fn gmail_needs_google_sign_in() -> CoreError {
      CoreError::Auth("Gmail accounts sign in with Google, not with a password".into())
  }
-@@ -1877,6 +1967,12 @@
+@@ -1877,6 +1967,12 @@ impl Core {
                  repo::folders::forget_server_only_unseen(&transaction, account_id)?;
                  match config.mail_protocol {
                      MailProtocol::Gmail => repo::gmail::expire_history(&transaction, account_id)?,
@@ -200,7 +763,7 @@ index 0000000..0000000 100644
                      MailProtocol::Jmap => {
                          transaction.execute(
                              "UPDATE jmap_sync_state SET email_state = NULL, count_state = NULL
-@@ -1959,7 +2055,10 @@
+@@ -1959,7 +2055,10 @@ impl Core {
                  let mut config = repo::accounts::get_config(&tx, account_id)?
                      .ok_or_else(|| CoreError::NotFound(format!("account {account_id}")))?;
                  match config.mail_protocol {
@@ -212,7 +775,7 @@ index 0000000..0000000 100644
                      MailProtocol::Pop3 => {
                          return Err(CoreError::Other(
                              "POP3 accounts keep sent mail on this device".into(),
-@@ -2000,6 +2099,7 @@
+@@ -2000,6 +2099,7 @@ impl Core {
                  match config.mail_protocol {
                      MailProtocol::Imap => {}
                      MailProtocol::Gmail
@@ -220,7 +783,7 @@ index 0000000..0000000 100644
                      | MailProtocol::Jmap
                      | MailProtocol::Pop3
                      | MailProtocol::Local => {
-@@ -2479,6 +2579,7 @@
+@@ -2511,6 +2611,7 @@ impl Core {
                  match config.mail_protocol {
                      MailProtocol::Pop3 => {}
                      MailProtocol::Gmail
@@ -228,7 +791,7 @@ index 0000000..0000000 100644
                      | MailProtocol::Imap
                      | MailProtocol::Jmap
                      | MailProtocol::Local => {
-@@ -2524,6 +2625,7 @@
+@@ -2556,6 +2657,7 @@ impl Core {
                  .map(drop)
                  .map_err(|error| error.to_string()),
              MailProtocol::Gmail => Err(gmail_needs_google_sign_in().to_string()),
@@ -236,7 +799,7 @@ index 0000000..0000000 100644
              MailProtocol::Local => Err(local_mail_has_no_server().to_string()),
          };
          match result {
-@@ -2583,6 +2685,276 @@
+@@ -2615,6 +2717,276 @@ impl Core {
          Ok(probe)
      }
  
@@ -513,7 +1076,7 @@ index 0000000..0000000 100644
      pub async fn add_account_password(&self, args: AddPasswordAccountArgs) -> Result<Account> {
          net::tls::trusted_certificates(&args.connection.trusted_certificate_pem)?;
          let email = normalize_account_email(&args.email)
-@@ -2666,6 +3038,7 @@
+@@ -2698,6 +3070,7 @@ impl Core {
                      crate::jmap::client::normalize_base_url(&args.jmap_url, &args.email)?;
              }
              MailProtocol::Gmail => return Err(gmail_needs_google_sign_in()),
@@ -521,7 +1084,7 @@ index 0000000..0000000 100644
              MailProtocol::Local => return Err(local_mail_has_no_server()),
          }
  
-@@ -2776,6 +3149,7 @@
+@@ -2808,6 +3181,7 @@ impl Core {
                  None
              }
              MailProtocol::Gmail => return Err(gmail_needs_google_sign_in()),
@@ -529,7 +1092,7 @@ index 0000000..0000000 100644
              MailProtocol::Local => return Err(local_mail_has_no_server()),
          };
          let is_new_account = existing.is_none();
-@@ -3133,6 +3507,14 @@
+@@ -3165,6 +3539,14 @@ impl Core {
                      existing.provider.as_str()
                  )));
              }
@@ -544,7 +1107,7 @@ index 0000000..0000000 100644
              return self.reconnect(existing, outcome).await;
          }
  
-@@ -3216,6 +3598,11 @@
+@@ -3248,6 +3630,11 @@ impl Core {
              .read(move |conn| repo::accounts::get(conn, account_id))
              .await?
              .ok_or_else(|| CoreError::NotFound("account".into()))?;
@@ -556,7 +1119,7 @@ index 0000000..0000000 100644
          // Only OAuth mailboxes reauth through the browser; password/IMAP
          // accounts recover by re-entering credentials in the account editor.
          let google_scopes;
-@@ -3634,7 +4021,8 @@
+@@ -3666,7 +4053,8 @@ impl Core {
              .read(|conn| {
                  let mut statement = conn.prepare(
                      "SELECT raw_path FROM messages
@@ -566,7 +1129,7 @@ index 0000000..0000000 100644
                  )?;
                  let paths = statement
                      .query_map(DURABLE_ORIGINAL_SUFFIXES, |row| row.get::<_, String>(0))?
-@@ -3660,6 +4048,9 @@
+@@ -3692,6 +4080,9 @@ impl Core {
                          .iter()
                          .any(|suffix| name.ends_with(suffix))
                  }) && !stored.contains(&name)
@@ -576,7 +1139,7 @@ index 0000000..0000000 100644
                      && file.file_type().await?.is_file()
                  {
                      tokio::fs::remove_file(file.path()).await?;
-@@ -3894,7 +4285,10 @@
+@@ -3926,7 +4317,10 @@ impl Core {
      ) -> Result<MailExport> {
          match self.account_protocol(account_id).await? {
              MailProtocol::Pop3 | MailProtocol::Local => {}
@@ -588,13 +1151,10 @@ index 0000000..0000000 100644
                  return Err(CoreError::Other(
                      "only POP3 accounts and mail kept on this device are here alone".into(),
                  ));
-@@ -5544,6 +5938,27 @@
-                             .find(|folder| folder.path == full_name)
-                             .map(|folder| folder.id)
-                             .ok_or_else(|| CoreError::NotFound(format!("Gmail folder {full_name}")))
-+                    })
-+                    .await?
-+            }
+@@ -5579,6 +5973,27 @@ impl Core {
+                     })
+                     .await?
+             }
 +            MailProtocol::Graph => {
 +                let config = self.folder_account_config(account_id).await?;
 +                let client = self.graph_mail_api(&config)?;
@@ -613,10 +1173,13 @@ index 0000000..0000000 100644
 +                self.db
 +                    .write(move |conn| {
 +                        repo::folders::upsert_graph(conn, account_id, &graph_id, &path, None)
-                     })
-                     .await?
-             }
-@@ -5760,6 +6175,25 @@
++                    })
++                    .await?
++            }
+             MailProtocol::Jmap => {
+                 let config = self.folder_account_config(account_id).await?;
+                 let secret =
+@@ -5792,6 +6207,25 @@ impl Core {
                  sync::gmail::rename_user_folder(&self.sync_ctx(), &config, folder_id, &full_name)
                      .await?;
              }
@@ -642,7 +1205,7 @@ index 0000000..0000000 100644
              MailProtocol::Jmap => {
                  let config = self.folder_account_config(account_id).await?;
                  let secret =
-@@ -5875,6 +6309,19 @@
+@@ -5907,6 +6341,19 @@ impl Core {
                          .await?;
                  }
              }
@@ -662,12 +1225,10 @@ index 0000000..0000000 100644
              MailProtocol::Jmap => {
                  let config = self.folder_account_config(account_id).await?;
                  let secret =
-@@ -5940,6 +6387,17 @@
-             .read(move |conn| repo::accounts::get_config(conn, account_id))
-             .await?
+@@ -5974,6 +6421,17 @@ impl Core {
              .ok_or_else(|| CoreError::NotFound(format!("account {account_id}")))
-+    }
-+
+     }
+ 
 +    /// The Graph mail client of an account, for what the app does to it
 +    /// outside a sync cycle (folders, drafts).
 +    fn graph_mail_api(&self, config: &AccountConfig) -> Result<graphmail::GraphMailApi> {
@@ -677,10 +1238,12 @@ index 0000000..0000000 100644
 +            config.id,
 +            &config.username,
 +        )
-     }
- 
++    }
++
      async fn folder_for_child(
-@@ -7208,7 +7666,7 @@
+         &self,
+         account_id: i64,
+@@ -7240,7 +7698,7 @@ impl Core {
                  // Protected drafts stay local until explicit Send. Even incomplete
                  // recipient lists must never cause a plaintext server upload.
                  let uploads_drafts = match mail_protocol {
@@ -689,7 +1252,7 @@ index 0000000..0000000 100644
                      MailProtocol::Imap | MailProtocol::Pop3 | MailProtocol::Local => false,
                  };
                  let sync_remote_account = if !security.enabled() && uploads_drafts {
-@@ -7406,7 +7864,7 @@
+@@ -7438,7 +7896,7 @@ impl Core {
                      .query_row(
                          "SELECT m.account_id, m.thread_id, m.folder_id, m.uid, m.is_draft,
                                  COALESCE(f.role, ''), m.gm_msgid, m.gmail_draft_id,
@@ -698,7 +1261,7 @@ index 0000000..0000000 100644
                           FROM messages m LEFT JOIN folders f ON f.id = m.folder_id
                           JOIN accounts a ON a.id = m.account_id
                           WHERE m.id = ?1",
-@@ -7423,6 +7881,7 @@
+@@ -7455,6 +7913,7 @@ impl Core {
                                  row.get::<_, Option<String>>(7)?,
                                  row.get::<_, MailProtocol>(8)?,
                                  row.get::<_, Option<String>>(9)?,
@@ -706,7 +1269,7 @@ index 0000000..0000000 100644
                              ))
                          },
                      )
-@@ -7528,6 +7987,31 @@
+@@ -7560,6 +8019,31 @@ impl Core {
                          staged_paths = repo::messages::take_draft_attachment_paths(conn, draft_id)?;
                          repo::messages::delete(conn, draft_id)?;
                      }
@@ -738,7 +1301,7 @@ index 0000000..0000000 100644
                      MailProtocol::Imap if row.3.is_some() && row.5 != roles::TRASH => {
                          // This draft exists on IMAP. Move it optimistically and
                          // queue the matching remote move so the next sync cannot
-@@ -7551,7 +8035,9 @@
+@@ -7583,7 +8067,9 @@ impl Core {
                          )?;
                          nudge_account = Some(row.0);
                      }
@@ -749,7 +1312,7 @@ index 0000000..0000000 100644
                          // Purely local drafts have no remote copy to preserve.
                          staged_paths = repo::messages::take_draft_attachment_paths(conn, draft_id)?;
                          repo::messages::delete(conn, draft_id)?;
-@@ -7869,6 +8355,7 @@
+@@ -7901,6 +8387,7 @@ impl Core {
              // Imported mail has no other copy here to restore from.
              MailProtocol::Pop3
              | MailProtocol::Gmail
@@ -757,7 +1320,7 @@ index 0000000..0000000 100644
              | MailProtocol::Imap
              | MailProtocol::Jmap
              | MailProtocol::Local => {
-@@ -8762,10 +9249,11 @@
+@@ -8794,10 +9281,11 @@ impl Core {
          // which already succeeded locally. Skipped when the account has a
          // calendar connection: the sync task pushes the event to its calendar
          // (and a second direct POST would duplicate the event in Outlook).
@@ -773,25 +1336,85 @@ index 0000000..0000000 100644
              let has_connection = self
                  .calendar_db
                  .read(move |conn| repo::caldav::account_has_connections(conn, account_id))
-@@ -9528,6 +10016,13 @@
-             .ok_or_else(|| CoreError::NotFound("account".into()))?;
+@@ -9561,6 +10049,13 @@ impl Core {
          if account.provider != Provider::Microsoft {
              return Err(CoreError::Auth("needs a Microsoft account".into()));
-+        }
+         }
 +        // An application token is not a user's, and widening consent would
 +        // store a user's tokens in the account.
 +        if account.mail_protocol == MailProtocol::Graph {
 +            return Err(CoreError::Auth(
 +                "this isn't available for Microsoft Graph application accounts, which have no user sign-in".into(),
 +            ));
-         }
++        }
  
          let extra_scopes = [scope];
+         match self
+diff --git a/crates/flectar-mail-core/src/mail_import/upload.rs b/crates/flectar-mail-core/src/mail_import/upload.rs
+index cbd5706..b619c05 100644
+--- a/crates/flectar-mail-core/src/mail_import/upload.rs
++++ b/crates/flectar-mail-core/src/mail_import/upload.rs
+@@ -120,6 +120,11 @@ impl crate::Core {
+                 uploader: Box::new(sync::gmail::Uploader::new(self.sync_ctx(), config.clone())?),
+                 insert: false,
+             },
++            MailProtocol::Graph => {
++                return Err(CoreError::Other(
++                    "mail can't be uploaded to a Microsoft Graph account yet".into(),
++                ));
++            }
+             MailProtocol::Pop3 | MailProtocol::Local => {
+                 return Err(CoreError::Other(
+                     "mail kept on this device is not uploaded".into(),
+@@ -290,6 +295,11 @@ impl crate::Core {
+                         )?),
+                         insert: true,
+                     },
++                    MailProtocol::Graph => {
++                        return Err(CoreError::Other(
++                            "mail can't be uploaded to a Microsoft Graph account yet".into(),
++                        ));
++                    }
+                     MailProtocol::Pop3 | MailProtocol::Local => {
+                         return Err(CoreError::Other(
+                             "mail kept on this device is not uploaded".into(),
+diff --git a/crates/flectar-mail-core/src/mail_import/write.rs b/crates/flectar-mail-core/src/mail_import/write.rs
+index 6ff33c5..eb6bdc2 100644
+--- a/crates/flectar-mail-core/src/mail_import/write.rs
++++ b/crates/flectar-mail-core/src/mail_import/write.rs
+@@ -227,6 +227,11 @@ impl crate::Core {
+         let protocol = self.account_protocol(account_id).await?;
+         match protocol {
+             MailProtocol::Pop3 | MailProtocol::Local => {}
++            MailProtocol::Graph => {
++                return Err(CoreError::Other(
++                    "mail can't be imported into a Microsoft Graph account yet".into(),
++                ));
++            }
+             MailProtocol::Gmail | MailProtocol::Imap | MailProtocol::Jmap => {
+                 return self
+                     .upload_mail(
+diff --git a/crates/flectar-mail-core/src/mark_all_read.rs b/crates/flectar-mail-core/src/mark_all_read.rs
+index f4fcd4e..ff515ea 100644
+--- a/crates/flectar-mail-core/src/mark_all_read.rs
++++ b/crates/flectar-mail-core/src/mark_all_read.rs
+@@ -274,6 +274,11 @@ fn server_payload(
+         "jmap" => Ok(mailbox
+             .folder_id
+             .map(|folder_id| serde_json::json!({ "folderId": folder_id, "before": now }))),
++        // Graph marks the folder's messages read one by one, up to the time
++        // the user asked.
++        "graph" => Ok(mailbox
++            .folder_id
++            .map(|folder_id| serde_json::json!({ "folderId": folder_id, "before": now }))),
+         "gmail" => Ok(mailbox.gmail_label.as_ref().map(|(label, _)| {
+             serde_json::json!({
+                 "folderId": mailbox.folder_id,
 diff --git a/crates/flectar-mail-core/src/models.rs b/crates/flectar-mail-core/src/models.rs
-index 0000000..0000000 100644
+index 0f7d2d7..41cde3d 100644
 --- a/crates/flectar-mail-core/src/models.rs
 +++ b/crates/flectar-mail-core/src/models.rs
-@@ -49,6 +49,9 @@
+@@ -49,6 +49,9 @@ pub enum AuthKind {
  pub enum MailProtocol {
      /// The Gmail REST API for synchronization, labels, drafts, and sending.
      Gmail,
@@ -801,7 +1424,7 @@ index 0000000..0000000 100644
      /// IMAP access with SMTP submission.
      Imap,
      /// RFC 8620/8621 JMAP Mail and EmailSubmission.
-@@ -66,6 +69,7 @@
+@@ -66,6 +69,7 @@ impl MailProtocol {
      pub const fn as_str(self) -> &'static str {
          match self {
              Self::Gmail => "gmail",
@@ -809,7 +1432,7 @@ index 0000000..0000000 100644
              Self::Imap => "imap",
              Self::Jmap => "jmap",
              Self::Pop3 => "pop3",
-@@ -76,6 +80,7 @@
+@@ -76,6 +80,7 @@ impl MailProtocol {
      pub fn parse(value: &str) -> Option<Self> {
          match value {
              "gmail" => Some(Self::Gmail),
@@ -817,7 +1440,7 @@ index 0000000..0000000 100644
              "imap" => Some(Self::Imap),
              "jmap" => Some(Self::Jmap),
              "pop3" => Some(Self::Pop3),
-@@ -90,7 +95,7 @@
+@@ -90,7 +95,7 @@ impl MailProtocol {
      pub const fn has_multi_mailbox_messages(self) -> bool {
          match self {
              Self::Gmail | Self::Jmap => true,
@@ -826,7 +1449,7 @@ index 0000000..0000000 100644
          }
      }
  }
-@@ -1092,7 +1097,7 @@
+@@ -1104,7 +1109,7 @@ impl AccountConfig {
      pub fn sends_mail(&self) -> bool {
          match self.mail_protocol {
              MailProtocol::Imap | MailProtocol::Pop3 => !self.smtp_host.is_empty(),
@@ -835,12 +1458,10 @@ index 0000000..0000000 100644
              MailProtocol::Local => false,
          }
      }
-@@ -2319,6 +2324,24 @@
- pub struct MessageSearchPage {
-     pub messages: Vec<MessageSummary>,
+@@ -2372,6 +2377,24 @@ pub struct MessageSearchPage {
      pub next_cursor: Option<MessageSearchCursor>,
-+}
-+
+ }
+ 
 +/// The application registration of a Microsoft Graph account, and the
 +/// mailbox it signs in to (client credentials: no browser, no refresh
 +/// token). Deliberately no `Debug`: it would print the client secret.
@@ -857,58 +1478,16 @@ index 0000000..0000000 100644
 +    pub tenant_id: String,
 +    pub client_id: String,
 +    pub client_secret: String,
- }
- 
++}
++
  // Deliberately no `Debug`: it would print the account password.
-diff --git a/crates/flectar-mail-core/src/sender_identities.rs b/crates/flectar-mail-core/src/sender_identities.rs
-index 0000000..0000000 100644
---- a/crates/flectar-mail-core/src/sender_identities.rs
-+++ b/crates/flectar-mail-core/src/sender_identities.rs
-@@ -94,8 +94,10 @@
-                 let connected = crate::jmap::client::connect(&account, &secret).await?;
-                 jmap_sender_identities(&account, &connected).await?
-             }
--            // SMTP servers publish no identity list.
--            MailProtocol::Imap | MailProtocol::Pop3 => vec![primary_identity(&account)],
-+            // SMTP servers and the Graph application publish no identity list.
-+            MailProtocol::Graph | MailProtocol::Imap | MailProtocol::Pop3 => {
-+                vec![primary_identity(&account)]
-+            }
-             // It has no address to send from.
-             MailProtocol::Local => Vec::new(),
-         };
-@@ -448,7 +450,9 @@
- 
- pub(crate) fn manual_identity_policy_for(protocol: MailProtocol) -> ManualIdentityPolicy {
-     match protocol {
--        MailProtocol::Gmail | MailProtocol::Local => ManualIdentityPolicy::Never,
-+        MailProtocol::Gmail | MailProtocol::Graph | MailProtocol::Local => {
-+            ManualIdentityPolicy::Never
-+        }
-         MailProtocol::Jmap => ManualIdentityPolicy::WithinWildcard,
-         MailProtocol::Imap | MailProtocol::Pop3 => ManualIdentityPolicy::Any,
-     }
-diff --git a/crates/flectar-mail-core/src/mark_all_read.rs b/crates/flectar-mail-core/src/mark_all_read.rs
-index 0000000..0000000 100644
---- a/crates/flectar-mail-core/src/mark_all_read.rs
-+++ b/crates/flectar-mail-core/src/mark_all_read.rs
-@@ -272,6 +272,11 @@
-             }))
-         }
-         "jmap" => Ok(mailbox
-+            .folder_id
-+            .map(|folder_id| serde_json::json!({ "folderId": folder_id, "before": now }))),
-+        // Graph marks the folder's messages read one by one, up to the time
-+        // the user asked.
-+        "graph" => Ok(mailbox
-             .folder_id
-             .map(|folder_id| serde_json::json!({ "folderId": folder_id, "before": now }))),
-         "gmail" => Ok(mailbox.gmail_label.as_ref().map(|(label, _)| {
+ #[derive(Clone, Deserialize)]
+ #[serde(rename_all = "camelCase")]
 diff --git a/crates/flectar-mail-core/src/network.rs b/crates/flectar-mail-core/src/network.rs
-index 0000000..0000000 100644
+index ad860c9..a8fa189 100644
 --- a/crates/flectar-mail-core/src/network.rs
 +++ b/crates/flectar-mail-core/src/network.rs
-@@ -370,6 +370,7 @@
+@@ -370,6 +370,7 @@ fn incoming_server(config: &AccountConfig) -> Option<(&'static str, String, u16)
              ))
          }
          MailProtocol::Gmail => Some(("https", "gmail.googleapis.com".into(), 443)),
@@ -916,43 +1495,11 @@ index 0000000..0000000 100644
          MailProtocol::Local => None,
      }
  }
-diff --git a/crates/flectar-mail-core/src/transfer.rs b/crates/flectar-mail-core/src/transfer.rs
-index 0000000..0000000 100644
---- a/crates/flectar-mail-core/src/transfer.rs
-+++ b/crates/flectar-mail-core/src/transfer.rs
-@@ -379,7 +379,7 @@
-                 MailProtocol::Imap => self.fetch_from_imap(run, source).await?,
-                 MailProtocol::Jmap => self.fetch_from_jmap(run, source).await?,
-                 MailProtocol::Gmail => self.fetch_from_gmail(run, source).await?,
--                MailProtocol::Pop3 | MailProtocol::Local => {
-+                MailProtocol::Graph | MailProtocol::Pop3 | MailProtocol::Local => {
-                     return Err(CoreError::NotFound("the message's original".into()));
-                 }
-             },
-@@ -537,6 +537,9 @@
-                     transfer.received_at,
-                 )
-                 .await?),
-+            MailProtocol::Graph => Err(CoreError::Other(
-+                "mail can't be copied into a Microsoft Graph account yet".into(),
-+            )),
-             MailProtocol::Imap | MailProtocol::Jmap | MailProtocol::Gmail => {
-                 match self
-                     .upload_to_folder(
-@@ -622,7 +625,7 @@
-                 }
-                 Ok(())
-             }
--            MailProtocol::Gmail => {
-+            MailProtocol::Gmail | MailProtocol::Graph => {
-                 let in_trash = self
-                     .db
-                     .read(move |conn| {
 diff --git a/crates/flectar-mail-core/src/oauth/tokens.rs b/crates/flectar-mail-core/src/oauth/tokens.rs
-index 0000000..0000000 100644
+index 662522e..3dbfac9 100644
 --- a/crates/flectar-mail-core/src/oauth/tokens.rs
 +++ b/crates/flectar-mail-core/src/oauth/tokens.rs
-@@ -17,6 +17,17 @@
+@@ -17,6 +17,17 @@ use std::collections::HashMap;
  use std::sync::Arc;
  use tokio::sync::Mutex;
  
@@ -970,7 +1517,7 @@ index 0000000..0000000 100644
  #[derive(Clone)]
  struct CachedToken {
      access_token: String,
-@@ -33,6 +44,11 @@
+@@ -33,6 +44,11 @@ pub struct TokenProvider {
      refresh_locks: Arc<Mutex<HashMap<i64, Arc<Mutex<()>>>>>,
      credentials: CredentialStoreHandle,
      oauth_platform: OAuthRedirectBrokerHandle,
@@ -982,7 +1529,7 @@ index 0000000..0000000 100644
  }
  
  const PLATFORM_GOOGLE_PREFIX: &str = "flectar-platform-google-v1:";
-@@ -155,6 +171,7 @@
+@@ -155,6 +171,7 @@ impl TokenProvider {
              refresh_locks: Arc::default(),
              credentials,
              oauth_platform,
@@ -990,7 +1537,7 @@ index 0000000..0000000 100644
          }
      }
  
-@@ -172,6 +189,7 @@
+@@ -172,6 +189,7 @@ impl TokenProvider {
              Some(lock) => Some(lock.lock().await),
              None => None,
          };
@@ -998,7 +1545,7 @@ index 0000000..0000000 100644
          self.cache.lock().await.remove(&account_id);
          self.refresh_locks.lock().await.remove(&account_id);
      }
-@@ -234,6 +252,89 @@
+@@ -234,6 +252,89 @@ impl TokenProvider {
          Ok(())
      }
  
@@ -1088,7 +1635,7 @@ index 0000000..0000000 100644
      /// A valid access token, refreshed if less than 5 minutes remain.
      pub async fn access_token(&self, account_id: i64, provider: Provider) -> Result<String> {
          {
-@@ -570,6 +671,83 @@
+@@ -570,6 +671,83 @@ pub async fn post_form(owner: Owner, url: &str, form: &[(String, String)]) -> Re
      Ok(body)
  }
  
@@ -1172,8 +1719,43 @@ index 0000000..0000000 100644
  fn token_error_requires_reauth(body: &str) -> bool {
      let lower = body.to_ascii_lowercase();
      [
+diff --git a/crates/flectar-mail-core/src/queue/mod.rs b/crates/flectar-mail-core/src/queue/mod.rs
+index c607b52..952d507 100644
+--- a/crates/flectar-mail-core/src/queue/mod.rs
++++ b/crates/flectar-mail-core/src/queue/mod.rs
+@@ -316,7 +316,7 @@ fn is_move_kind(kind: &str) -> bool {
+ /// Mark an exhausted action failed and undo its optimistic move when it is
+ /// still the newest intent for that message. A later queued move owns the
+ /// visible location and must not be overwritten by an older failure.
+-async fn fail_action(
++pub(crate) async fn fail_action(
+     ctx: &SyncCtx,
+     action: &repo::actions::PendingAction,
+     message: String,
+@@ -1330,7 +1330,11 @@ pub(crate) async fn build_outgoing(
+ 
+ /// Another device's IMAP or POP3 message, as its shared record carries it,
+ /// dated now: it goes out from this device as it would have from that one.
+-async fn shared_outgoing(db: &crate::db::Db, account_id: i64, sync_id: &str) -> Result<Outgoing> {
++pub(crate) async fn shared_outgoing(
++    db: &crate::db::Db,
++    account_id: i64,
++    sync_id: &str,
++) -> Result<Outgoing> {
+     let sync_id = sync_id.to_owned();
+     let mime = db
+         .read(move |conn| repo::synced_sends::mime(conn, &sync_id))
+@@ -1606,7 +1610,7 @@ async fn send_action(
+                 // Mail kept on this device is never sent.
+                 MailProtocol::Local => false,
+                 // These submit through their own APIs, which file sent mail.
+-                MailProtocol::Gmail | MailProtocol::Jmap => false,
++                MailProtocol::Gmail | MailProtocol::Graph | MailProtocol::Jmap => false,
+             };
+ 
+             tx.execute(
 diff --git a/crates/flectar-mail-core/src/search/server.rs b/crates/flectar-mail-core/src/search/server.rs
-index 0000000..0000000 100644
+index 2ac2464..248dd0e 100644
 --- a/crates/flectar-mail-core/src/search/server.rs
 +++ b/crates/flectar-mail-core/src/search/server.rs
 @@ -1,6 +1,6 @@
@@ -1185,7 +1767,7 @@ index 0000000..0000000 100644
  //!
  //! A part a server can't search for widens what it finds rather than narrows
  //! it, as finding a message too many is better than missing one: it matches
-@@ -400,6 +400,116 @@
+@@ -400,6 +400,116 @@ fn gmail_part(expr: &Expr, nested: bool) -> String {
      }
  }
  
@@ -1302,11 +1884,10 @@ index 0000000..0000000 100644
  #[cfg(test)]
  mod tests {
      use super::*;
-@@ -583,6 +693,91 @@
-             gmail(&tree("in:anywhere is:starred")),
+@@ -584,6 +694,91 @@ mod tests {
              "in:anywhere is:starred"
          );
-+    }
+     }
 +
 +    /// Dates are compared in UTC here, so a UTC clock puts a day's start
 +    /// where the query parser's local day starts.
@@ -1391,564 +1972,65 @@ index 0000000..0000000 100644
 +        assert_eq!(graph(&tree("-filename:pdf")), "");
 +        // Negating everything matches nothing.
 +        assert_eq!(graph(&tree("-in:anywhere")), GRAPH_NOTHING);
-     }
++    }
  }
  
-diff --git a/crates/flectar-mail-core/src/accounts/credentials.rs b/crates/flectar-mail-core/src/accounts/credentials.rs
-index 0000000..0000000 100644
---- a/crates/flectar-mail-core/src/accounts/credentials.rs
-+++ b/crates/flectar-mail-core/src/accounts/credentials.rs
-@@ -37,6 +37,10 @@
-     /// registration. The older individual OAuth slots remain readable for
-     /// migration and are removed when an account is deleted.
-     OAuthBundle,
-+    /// The application registration a Microsoft Graph mail account signs in
-+    /// with (client credentials): a JSON object holding the tenant, the
-+    /// client id and the client secret.
-+    GraphApp,
-     /// App-level AI API key (stored under account id 0).
-     AiApiKey,
-     /// App password of an account's one CalDAV server, from before an
-@@ -82,6 +86,7 @@
-             Slot::OAuthClientId => "oauth_client_id".into(),
-             Slot::OAuthClientSecret => "oauth_client_secret".into(),
-             Slot::OAuthBundle => "oauth_bundle".into(),
-+            Slot::GraphApp => "graph_app".into(),
-             Slot::AiApiKey => "ai_api_key".into(),
-             Slot::AccountCaldavPassword => "caldav_password".into(),
-             Slot::CaldavPassword(connection_id) => {
-diff --git a/crates/flectar-mail-core/src/accounts/credentials/system.rs b/crates/flectar-mail-core/src/accounts/credentials/system.rs
-index 0000000..0000000 100644
---- a/crates/flectar-mail-core/src/accounts/credentials/system.rs
-+++ b/crates/flectar-mail-core/src/accounts/credentials/system.rs
-@@ -478,6 +478,7 @@
-         Slot::AccessToken,
-         Slot::OAuthClientId,
-         Slot::OAuthClientSecret,
-+        Slot::GraphApp,
-         Slot::OAuthBundle,
-         Slot::AiApiKey,
-         Slot::AccountCaldavPassword,
-diff --git a/crates/flectar-mail-core/src/mail_import/write.rs b/crates/flectar-mail-core/src/mail_import/write.rs
-index 0000000..0000000 100644
---- a/crates/flectar-mail-core/src/mail_import/write.rs
-+++ b/crates/flectar-mail-core/src/mail_import/write.rs
-@@ -227,6 +227,11 @@
-         let protocol = self.account_protocol(account_id).await?;
-         match protocol {
-             MailProtocol::Pop3 | MailProtocol::Local => {}
-+            MailProtocol::Graph => {
-+                return Err(CoreError::Other(
-+                    "mail can't be imported into a Microsoft Graph account yet".into(),
-+                ));
+ #[cfg(test)]
+diff --git a/crates/flectar-mail-core/src/sender_identities.rs b/crates/flectar-mail-core/src/sender_identities.rs
+index d953a70..9c6bfe9 100644
+--- a/crates/flectar-mail-core/src/sender_identities.rs
++++ b/crates/flectar-mail-core/src/sender_identities.rs
+@@ -94,8 +94,10 @@ impl Core {
+                 let connected = crate::jmap::client::connect(&account, &secret).await?;
+                 jmap_sender_identities(&account, &connected).await?
+             }
+-            // SMTP servers publish no identity list.
+-            MailProtocol::Imap | MailProtocol::Pop3 => vec![primary_identity(&account)],
++            // SMTP servers and the Graph application publish no identity list.
++            MailProtocol::Graph | MailProtocol::Imap | MailProtocol::Pop3 => {
++                vec![primary_identity(&account)]
 +            }
-             MailProtocol::Gmail | MailProtocol::Imap | MailProtocol::Jmap => {
-                 return self
-                     .upload_mail(
-diff --git a/crates/flectar-mail-core/src/mail_import/upload.rs b/crates/flectar-mail-core/src/mail_import/upload.rs
-index 0000000..0000000 100644
---- a/crates/flectar-mail-core/src/mail_import/upload.rs
-+++ b/crates/flectar-mail-core/src/mail_import/upload.rs
-@@ -120,6 +120,11 @@
-                 uploader: Box::new(sync::gmail::Uploader::new(self.sync_ctx(), config.clone())?),
-                 insert: false,
-             },
-+            MailProtocol::Graph => {
-+                return Err(CoreError::Other(
-+                    "mail can't be uploaded to a Microsoft Graph account yet".into(),
-+                ));
-+            }
-             MailProtocol::Pop3 | MailProtocol::Local => {
-                 return Err(CoreError::Other(
-                     "mail kept on this device is not uploaded".into(),
-@@ -290,6 +295,11 @@
-                         )?),
-                         insert: true,
-                     },
-+                    MailProtocol::Graph => {
-+                        return Err(CoreError::Other(
-+                            "mail can't be uploaded to a Microsoft Graph account yet".into(),
-+                        ));
-+                    }
-                     MailProtocol::Pop3 | MailProtocol::Local => {
-                         return Err(CoreError::Other(
-                             "mail kept on this device is not uploaded".into(),
-diff --git a/crates/flectar-mail-core/src/queue/mod.rs b/crates/flectar-mail-core/src/queue/mod.rs
-index 0000000..0000000 100644
---- a/crates/flectar-mail-core/src/queue/mod.rs
-+++ b/crates/flectar-mail-core/src/queue/mod.rs
-@@ -316,7 +316,7 @@
- /// Mark an exhausted action failed and undo its optimistic move when it is
- /// still the newest intent for that message. A later queued move owns the
- /// visible location and must not be overwritten by an older failure.
--async fn fail_action(
-+pub(crate) async fn fail_action(
-     ctx: &SyncCtx,
-     action: &repo::actions::PendingAction,
-     message: String,
-@@ -1330,7 +1330,11 @@
+             // It has no address to send from.
+             MailProtocol::Local => Vec::new(),
+         };
+@@ -448,7 +450,9 @@ pub fn manual_identity_policy(account: &AccountConfig) -> ManualIdentityPolicy {
  
- /// Another device's IMAP or POP3 message, as its shared record carries it,
- /// dated now: it goes out from this device as it would have from that one.
--async fn shared_outgoing(db: &crate::db::Db, account_id: i64, sync_id: &str) -> Result<Outgoing> {
-+pub(crate) async fn shared_outgoing(
-+    db: &crate::db::Db,
-+    account_id: i64,
-+    sync_id: &str,
-+) -> Result<Outgoing> {
-     let sync_id = sync_id.to_owned();
-     let mime = db
-         .read(move |conn| repo::synced_sends::mime(conn, &sync_id))
-@@ -1606,7 +1610,7 @@
-                 // Mail kept on this device is never sent.
-                 MailProtocol::Local => false,
-                 // These submit through their own APIs, which file sent mail.
--                MailProtocol::Gmail | MailProtocol::Jmap => false,
-+                MailProtocol::Gmail | MailProtocol::Graph | MailProtocol::Jmap => false,
-             };
- 
-             tx.execute(
-diff --git a/crates/flectar-mail-core/src/db/migrations.rs b/crates/flectar-mail-core/src/db/migrations.rs
-index 0000000..0000000 100644
---- a/crates/flectar-mail-core/src/db/migrations.rs
-+++ b/crates/flectar-mail-core/src/db/migrations.rs
-@@ -94,6 +94,7 @@
-     Migration::Plain(include_str!("migrations/075_gmail_text_decoded_twice.sql")),
-     Migration::Plain(include_str!("migrations/076_gmail_body_downloads.sql")),
-     Migration::Plain(include_str!("migrations/077_google_contacts.sql")),
-+    Migration::TableRebuild(include_str!("migrations/078_graph_app_only.sql")),
- ];
- pub const LATEST_VERSION: i64 = MIGRATIONS.len() as i64;
- 
-diff --git a/crates/flectar-mail-core/src/db/repo/accounts.rs b/crates/flectar-mail-core/src/db/repo/accounts.rs
-index 0000000..0000000 100644
---- a/crates/flectar-mail-core/src/db/repo/accounts.rs
-+++ b/crates/flectar-mail-core/src/db/repo/accounts.rs
-@@ -195,7 +195,7 @@
-     // protocols validate the operation when it is attempted.
-     let can_create_top_level_mailbox = match a.mail_protocol {
-         MailProtocol::Gmail | MailProtocol::Imap | MailProtocol::Pop3 => true,
--        MailProtocol::Jmap => false,
-+        MailProtocol::Graph | MailProtocol::Jmap => false,
-         MailProtocol::Local => {
-             return Err(crate::error::CoreError::Other(
-                 "mail kept on this device has no account settings".into(),
-@@ -241,7 +241,7 @@
-     match a.mail_protocol {
-         MailProtocol::Pop3 => super::pop3::create_account_state(conn, account_id)?,
-         // Folders come from the server.
--        MailProtocol::Gmail | MailProtocol::Imap | MailProtocol::Jmap => {}
-+        MailProtocol::Gmail | MailProtocol::Graph | MailProtocol::Imap | MailProtocol::Jmap => {}
-         MailProtocol::Local => unreachable!("refused above"),
-     }
-     Ok(account_id)
-diff --git a/crates/flectar-mail-core/src/db/repo/folders.rs b/crates/flectar-mail-core/src/db/repo/folders.rs
-index 0000000..0000000 100644
---- a/crates/flectar-mail-core/src/db/repo/folders.rs
-+++ b/crates/flectar-mail-core/src/db/repo/folders.rs
-@@ -31,6 +31,7 @@
-     pub backfill_cursor: Option<i64>,
-     pub backfill_done: bool,
-     pub jmap_id: Option<String>,
-+    pub graph_id: Option<String>,
-     pub selectable: bool,
-     pub can_create_children: bool,
-     pub can_rename: bool,
-@@ -67,6 +68,7 @@
-         backfill_cursor: row.get("backfill_cursor")?,
-         backfill_done: row.get::<_, i64>("backfill_done")? != 0,
-         jmap_id: row.get("jmap_id")?,
-+        graph_id: row.get("graph_id")?,
-         selectable: row.get::<_, i64>("selectable")? != 0,
-         can_create_children: row.get::<_, i64>("can_create_children")? != 0,
-         can_rename: row.get::<_, i64>("can_rename")? != 0,
-@@ -140,7 +142,7 @@
-                 f.uidnext AS uidnext, f.highestmodseq AS highestmodseq,
-                 f.last_seen_uid AS last_seen_uid, f.backfill_cursor AS backfill_cursor,
-                 f.backfill_done AS backfill_done, f.jmap_id AS jmap_id,
--                f.selectable AS selectable,
-+                f.graph_id AS graph_id, f.selectable AS selectable,
-                 f.can_create_children AS can_create_children,
-                 f.can_rename AS can_rename, f.can_delete AS can_delete
-          FROM folders f
-@@ -174,7 +176,13 @@
-                 Some(MailProtocol::Gmail | MailProtocol::Imap) => {
-                     crate::imap::decode_mailbox_name(&f.path)
-                 }
--                Some(MailProtocol::Jmap | MailProtocol::Pop3 | MailProtocol::Local) | None => {
-+                Some(
-+                    MailProtocol::Graph
-+                    | MailProtocol::Jmap
-+                    | MailProtocol::Pop3
-+                    | MailProtocol::Local,
-+                )
-+                | None => {
-                     f.path.clone()
-                 }
-             },
-@@ -520,8 +528,8 @@
- pub fn get(conn: &Connection, id: i64) -> Result<Option<Folder>> {
-     let mut stmt = conn.prepare(
-         "SELECT id, account_id, parent_id, path, delimiter, role, uidvalidity, uidnext,
--                highestmodseq, last_seen_uid, backfill_cursor, backfill_done, jmap_id, selectable,
--                can_create_children, can_rename, can_delete
-+                highestmodseq, last_seen_uid, backfill_cursor, backfill_done, jmap_id, graph_id,
-+                selectable, can_create_children, can_rename, can_delete
-          FROM folders WHERE id = ?1",
-     )?;
-     Ok(stmt.query_row(params![id], from_row).optional()?)
-@@ -591,7 +599,7 @@
-                 f.uidvalidity AS uidvalidity, f.uidnext AS uidnext,
-                 f.highestmodseq AS highestmodseq, f.last_seen_uid AS last_seen_uid,
-                 f.backfill_cursor AS backfill_cursor, f.backfill_done AS backfill_done,
--                f.jmap_id AS jmap_id, f.selectable AS selectable,
-+                f.jmap_id AS jmap_id, f.graph_id AS graph_id, f.selectable AS selectable,
-                 f.can_create_children AS can_create_children,
-                 f.can_rename AS can_rename, f.can_delete AS can_delete
-          FROM folders f
-@@ -610,8 +618,8 @@
- pub fn by_jmap_role(conn: &Connection, account_id: i64, role: &str) -> Result<Option<Folder>> {
-     let mut stmt = conn.prepare(
-         "SELECT id, account_id, parent_id, path, delimiter, role, uidvalidity, uidnext,
--                highestmodseq, last_seen_uid, backfill_cursor, backfill_done, jmap_id, selectable,
--                can_create_children, can_rename, can_delete
-+                highestmodseq, last_seen_uid, backfill_cursor, backfill_done, jmap_id, graph_id,
-+                selectable, can_create_children, can_rename, can_delete
-          FROM folders
-          WHERE account_id=?1 AND role=?2 AND jmap_id IS NOT NULL AND selectable = 1
-          LIMIT 1",
-@@ -624,12 +632,26 @@
- pub fn by_jmap_id(conn: &Connection, account_id: i64, jmap_id: &str) -> Result<Option<Folder>> {
-     let mut stmt = conn.prepare(
-         "SELECT id, account_id, parent_id, path, delimiter, role, uidvalidity, uidnext,
--                highestmodseq, last_seen_uid, backfill_cursor, backfill_done, jmap_id, selectable,
--                can_create_children, can_rename, can_delete
-+                highestmodseq, last_seen_uid, backfill_cursor, backfill_done, jmap_id, graph_id,
-+                selectable, can_create_children, can_rename, can_delete
-          FROM folders WHERE account_id = ?1 AND jmap_id = ?2 LIMIT 1",
-     )?;
-     Ok(stmt
-         .query_row(params![account_id, jmap_id], from_row)
-+        .optional()?)
-+}
-+
-+/// The account's row for a Graph folder, if the last listing (or a change
-+/// made here) knows it.
-+pub fn by_graph_id(conn: &Connection, account_id: i64, graph_id: &str) -> Result<Option<Folder>> {
-+    let mut stmt = conn.prepare(
-+        "SELECT id, account_id, parent_id, path, delimiter, role, uidvalidity, uidnext,
-+                highestmodseq, last_seen_uid, backfill_cursor, backfill_done, jmap_id, graph_id,
-+                selectable, can_create_children, can_rename, can_delete
-+         FROM folders WHERE account_id = ?1 AND graph_id = ?2 LIMIT 1",
-+    )?;
-+    Ok(stmt
-+        .query_row(params![account_id, graph_id], from_row)
-         .optional()?)
- }
- 
-@@ -711,6 +733,96 @@
-     )?)
- }
- 
-+/// The local row a Graph folder's path names as its parent: the row at the
-+/// part before the path's last `/`. A folder at the top has none. The row
-+/// must already name a Graph folder, as a leftover no server folder owns is
-+/// not yet known to be the parent.
-+fn graph_parent_id(conn: &Connection, account_id: i64, path: &str) -> Result<Option<i64>> {
-+    let Some((parent_path, _leaf)) = path.rsplit_once('/') else {
-+        return Ok(None);
-+    };
-+    Ok(conn
-+        .query_row(
-+            "SELECT id FROM folders
-+             WHERE account_id = ?1 AND path = ?2 AND graph_id IS NOT NULL
-+             LIMIT 1",
-+            params![account_id, parent_path],
-+            |row| row.get::<_, i64>(0),
-+        )
-+        .optional()?)
-+}
-+
-+/// Mirrors one folder a Graph change made here created or renamed into the
-+/// table, with the same shape the listing gives it: a selectable leaf with
-+/// `/` between levels, its role, its parent, and the capability flags a
-+/// Graph application account has. Every listed folder may take children; a
-+/// folder the account made itself can also be renamed or deleted, while a
-+/// system folder (one with a role) cannot. Returns its local id.
-+///
-+/// A path already taken by another Graph folder is told apart with a short
-+/// id, as a JMAP mailbox is; a row no server folder owns yet takes the path
-+/// over.
-+pub fn upsert_graph(
-+    conn: &Connection,
-+    account_id: i64,
-+    graph_id: &str,
-+    path: &str,
-+    role: Option<&str>,
-+) -> Result<i64> {
-+    if let Some(folder) = by_graph_id(conn, account_id, graph_id)? {
-+        if let Some(conflict_id) = conn
-+            .query_row(
-+                "SELECT id FROM folders
-+                 WHERE account_id=?1 AND path=?2 AND id<>?3 AND graph_id IS NULL",
-+                params![account_id, path, folder.id],
-+                |row| row.get::<_, i64>(0),
-+            )
-+            .optional()?
-+        {
-+            conn.execute(
-+                "UPDATE folders SET path = path || ' [removed ' || id || ']'
-+                 WHERE id=?1",
-+                params![conflict_id],
-+            )?;
+ pub(crate) fn manual_identity_policy_for(protocol: MailProtocol) -> ManualIdentityPolicy {
+     match protocol {
+-        MailProtocol::Gmail | MailProtocol::Local => ManualIdentityPolicy::Never,
++        MailProtocol::Gmail | MailProtocol::Graph | MailProtocol::Local => {
++            ManualIdentityPolicy::Never
 +        }
-+        let path = unique_graph_name(conn, account_id, path, graph_id, Some(folder.id))?;
-+        // Every listed folder may take children (Exchange allows subfolders
-+        // under Inbox); only a folder the account made itself may be renamed
-+        // or deleted, not one of the mailbox's system folders.
-+        let renamable = i64::from(role.is_none());
-+        conn.execute(
-+            "UPDATE folders
-+             SET graph_id=?2, path=?3, delimiter='/', role=?4, detected_role=?4,
-+                 selectable=1, can_create_children=1, can_rename=?5, can_delete=?5,
-+                 missing_on_server=0
-+             WHERE id=?1",
-+            params![folder.id, graph_id, path, role, renamable],
-+        )?;
-+        return Ok(folder.id);
-+    }
-+    let parent_id = graph_parent_id(conn, account_id, path)?;
-+    let path = unique_graph_name(conn, account_id, path, graph_id, None)?;
-+    let renamable = i64::from(role.is_none());
-+    conn.execute(
-+        "INSERT INTO folders (account_id, parent_id, path, delimiter, role,
-+                              detected_role, graph_id, selectable, can_create_children,
-+                              can_rename, can_delete)
-+         VALUES (?1, ?2, ?3, '/', ?4, ?4, ?5, 1, 1, ?6, ?6)
-+         ON CONFLICT(account_id, path) DO UPDATE SET
-+           parent_id = excluded.parent_id, role = excluded.role,
-+           detected_role = excluded.detected_role, graph_id = excluded.graph_id,
-+           selectable = 1, can_create_children = 1,
-+           can_rename = excluded.can_rename, can_delete = excluded.can_delete,
-+           missing_on_server = 0",
-+        params![account_id, parent_id, path, role, graph_id, renamable],
-+    )?;
-+    Ok(conn.query_row(
-+        "SELECT id FROM folders WHERE account_id = ?1 AND graph_id = ?2",
-+        params![account_id, graph_id],
-+        |row| row.get(0),
-+    )?)
-+}
-+
- /// Drops the folders of a JMAP account that no server mailbox stands for,
- /// left by an earlier server or protocol, once nothing is in them. Mail that
- /// stays there, such as the account's drafts and the sent mail only this
-@@ -745,6 +857,46 @@
-         return Ok(proposed.to_owned());
+         MailProtocol::Jmap => ManualIdentityPolicy::WithinWildcard,
+         MailProtocol::Imap | MailProtocol::Pop3 => ManualIdentityPolicy::Any,
      }
-     let short_id = jmap_id.chars().take(8).collect::<String>();
-+    let base = format!("{proposed} [{short_id}]");
-+    let mut candidate = base.clone();
-+    let mut suffix = 2;
-+    while conn
-+        .query_row(
-+            "SELECT 1 FROM folders
-+             WHERE account_id=?1 AND path=?2 AND (?3 IS NULL OR id<>?3)",
-+            params![account_id, candidate, exclude_id],
-+            |_| Ok(()),
-+        )
-+        .optional()?
-+        .is_some()
-+    {
-+        candidate = format!("{base} {suffix}");
-+        suffix += 1;
-+    }
-+    Ok(candidate)
-+}
-+
-+/// `unique_jmap_name`'s rule for a Graph folder: a path held by another
-+/// Graph folder is told apart with a short form of its id.
-+fn unique_graph_name(
-+    conn: &Connection,
-+    account_id: i64,
-+    proposed: &str,
-+    graph_id: &str,
-+    exclude_id: Option<i64>,
-+) -> Result<String> {
-+    let conflict: Option<Option<String>> = conn
-+        .query_row(
-+            "SELECT graph_id FROM folders
-+             WHERE account_id=?1 AND path=?2 AND (?3 IS NULL OR id<>?3)",
-+            params![account_id, proposed, exclude_id],
-+            |row| row.get(0),
-+        )
-+        .optional()?;
-+    if conflict.is_none() || conflict == Some(None) {
-+        return Ok(proposed.to_owned());
-+    }
-+    let short_id = graph_id.chars().take(8).collect::<String>();
-     let base = format!("{proposed} [{short_id}]");
-     let mut candidate = base.clone();
-     let mut suffix = 2;
-@@ -1830,4 +1982,155 @@
-         let folder = get(&conn, 1).unwrap().unwrap();
-         assert_eq!((folder.last_seen_uid, folder.backfill_done), (0, false));
-     }
--}
-+
-+    #[test]
-+    fn graph_folder_upsert_inserts_a_graph_folder_row() {
-+        let conn = testutil::conn();
-+        testutil::seed_account(&conn);
-+
-+        let id = upsert_graph(&conn, 1, "graph-projects", "Projects", None).unwrap();
-+        let folder = get(&conn, id).unwrap().unwrap();
-+        assert_eq!(folder.account_id, 1);
-+        assert_eq!(folder.graph_id.as_deref(), Some("graph-projects"));
-+        assert_eq!(folder.path, "Projects");
-+        assert_eq!(folder.delimiter.as_deref(), Some("/"));
-+        assert_eq!(folder.parent_id, None);
-+        assert_eq!(folder.role, None);
-+        assert!(folder.selectable);
-+        // A Graph application account may change its folders from here.
-+        assert!(folder.can_create_children);
-+        assert!(folder.can_rename);
-+        assert!(folder.can_delete);
-+        assert_eq!(
-+            by_graph_id(&conn, 1, "graph-projects").unwrap().unwrap().id,
-+            id
-+        );
-+        assert!(by_graph_id(&conn, 1, "no-such-folder").unwrap().is_none());
-+        assert!(by_graph_id(&conn, 2, "graph-projects").unwrap().is_none());
-+    }
-+
-+    #[test]
-+    fn graph_folder_upsert_updates_a_known_folder_in_place() {
-+        let conn = testutil::conn();
-+        testutil::seed_account(&conn);
-+        let id = upsert_graph(&conn, 1, "graph-one", "Projects", None).unwrap();
-+
-+        let again = upsert_graph(&conn, 1, "graph-one", "Archive", Some("archive")).unwrap();
-+        assert_eq!(again, id);
-+        let folder = get(&conn, id).unwrap().unwrap();
-+        assert_eq!(folder.path, "Archive");
-+        assert_eq!(folder.role.as_deref(), Some("archive"));
-+        assert_eq!(
-+            conn.query_row("SELECT COUNT(*) FROM folders", [], |row| row.get::<_, i64>(0))
-+                .unwrap(),
-+            2,
-+            "the INBOX seed row and the Graph folder"
-+        );
-+    }
-+
-+    #[test]
-+    fn graph_folder_upsert_keeps_two_graph_folders_with_one_path_apart() {
-+        let conn = testutil::conn();
-+        testutil::seed_account(&conn);
-+        let first = upsert_graph(&conn, 1, "remote-one", "Projects/Release", None).unwrap();
-+        let second = upsert_graph(&conn, 1, "remote-two", "Projects/Release", None).unwrap();
-+        assert_ne!(first, second);
-+        assert_eq!(get(&conn, first).unwrap().unwrap().path, "Projects/Release");
-+        assert_eq!(
-+            get(&conn, second).unwrap().unwrap().path,
-+            "Projects/Release [remote-t]"
-+        );
-+        assert_eq!(by_graph_id(&conn, 1, "remote-one").unwrap().unwrap().id, first);
-+        assert_eq!(by_graph_id(&conn, 1, "remote-two").unwrap().unwrap().id, second);
-+    }
-+
-+    #[test]
-+    fn graph_folder_upsert_takes_over_a_row_no_graph_folder_owns() {
-+        let conn = testutil::conn();
-+        testutil::seed_account(&conn);
-+        conn.execute(
-+            "INSERT INTO folders (account_id, path) VALUES (1, 'Projects')",
-+            [],
-+        )
-+        .unwrap();
-+        let local: i64 = conn
-+            .query_row("SELECT id FROM folders WHERE path = 'Projects'", [], |row| {
-+                row.get(0)
-+            })
-+            .unwrap();
-+
-+        let id = upsert_graph(&conn, 1, "graph-projects", "Projects", None).unwrap();
-+        assert_eq!(id, local);
-+        assert_eq!(
-+            get(&conn, id).unwrap().unwrap().graph_id.as_deref(),
-+            Some("graph-projects")
-+        );
-+    }
-+
-+    #[test]
-+    fn graph_folder_upsert_system_role_takes_children_but_is_not_renamed() {
-+        let conn = testutil::conn();
-+        testutil::seed_account(&conn);
-+        let inbox = upsert_graph(&conn, 1, "graph-inbox", "Inbox", Some("inbox")).unwrap();
-+        let folder = get(&conn, inbox).unwrap().unwrap();
-+        assert!(folder.selectable);
-+        // Exchange lets a folder be made inside the Inbox (Inbox/Processed),
-+        // but the Inbox itself is neither renamed nor deleted.
-+        assert!(folder.can_create_children);
-+        assert!(!folder.can_rename);
-+        assert!(!folder.can_delete);
-+    }
-+
-+    #[test]
-+    fn graph_folder_upsert_role_changes_reset_rename_and_delete() {
-+        let conn = testutil::conn();
-+        testutil::seed_account(&conn);
-+        let made = upsert_graph(&conn, 1, "graph-one", "Projects", None).unwrap();
-+        upsert_graph(&conn, 1, "graph-one", "Sent", Some("sent")).unwrap();
-+        let sent = get(&conn, made).unwrap().unwrap();
-+        assert!(sent.can_create_children);
-+        assert!(!sent.can_rename);
-+        assert!(!sent.can_delete);
-+        upsert_graph(&conn, 1, "graph-one", "Projects", None).unwrap();
-+        let projects = get(&conn, made).unwrap().unwrap();
-+        assert!(projects.can_create_children);
-+        assert!(projects.can_rename);
-+        assert!(projects.can_delete);
-+    }
-+
-+    #[test]
-+    fn graph_folder_upsert_links_a_child_to_its_parent() {
-+        let conn = testutil::conn();
-+        testutil::seed_account(&conn);
-+        let parent = upsert_graph(&conn, 1, "graph-parent", "Archive", Some("archive")).unwrap();
-+        let child = upsert_graph(&conn, 1, "graph-child", "Archive/2026", None).unwrap();
-+
-+        assert_eq!(get(&conn, child).unwrap().unwrap().parent_id, Some(parent));
-+        assert_eq!(get(&conn, parent).unwrap().unwrap().parent_id, None);
-+    }
-+
-+    #[test]
-+    fn graph_folder_upsert_clears_a_local_row_from_a_renamed_path() {
-+        let conn = testutil::conn();
-+        testutil::seed_account(&conn);
-+        let id = upsert_graph(&conn, 1, "graph-one", "Projects", None).unwrap();
-+        conn.execute(
-+            "INSERT INTO folders (account_id, path) VALUES (1, 'Archive')",
-+            [],
-+        )
-+        .unwrap();
-+        let local: i64 = conn
-+            .query_row("SELECT id FROM folders WHERE path = 'Archive'", [], |row| {
-+                row.get(0)
-+            })
-+            .unwrap();
-+
-+        let renamed = upsert_graph(&conn, 1, "graph-one", "Archive", None).unwrap();
-+        assert_eq!(renamed, id);
-+        assert_eq!(get(&conn, id).unwrap().unwrap().path, "Archive");
-+        assert_eq!(
-+            get(&conn, local).unwrap().unwrap().path,
-+            format!("Archive [removed {local}]")
-+        );
-+    }
-+}
+diff --git a/crates/flectar-mail-core/src/sync/engine.rs b/crates/flectar-mail-core/src/sync/engine.rs
+index 8daaff9..3b6fc8c 100644
+--- a/crates/flectar-mail-core/src/sync/engine.rs
++++ b/crates/flectar-mail-core/src/sync/engine.rs
+@@ -475,6 +475,11 @@ pub fn spawn_account(ctx: SyncCtx, config: AccountConfig) -> AccountHandle {
+                 None,
+                 None,
+             ),
++            MailProtocol::Graph => (
++                crate::sync::graph::spawn(ctx, config, rx, body_rx, settings_rx),
++                None,
++                None,
++            ),
+             MailProtocol::Jmap => (
+                 crate::jmap::sync::spawn(
+                     ctx,
+@@ -1834,7 +1839,7 @@ pub async fn status_for_account(db: &Db, account_id: i64) -> Result<SyncStatus>
+             )?,
+             // POP3 downloads whole messages in its foreground sync, and
+             // imported mail has nothing to download.
+-            MailProtocol::Pop3 | MailProtocol::Local => (0, 0),
++            MailProtocol::Graph | MailProtocol::Pop3 | MailProtocol::Local => (0, 0),
+         };
+         let header_failed: i64 = conn.query_row(
+             "SELECT COUNT(*)
 diff --git a/crates/flectar-mail-core/src/sync/mod.rs b/crates/flectar-mail-core/src/sync/mod.rs
-index 0000000..0000000 100644
+index e8cb068..6d50f82 100644
 --- a/crates/flectar-mail-core/src/sync/mod.rs
 +++ b/crates/flectar-mail-core/src/sync/mod.rs
 @@ -1,6 +1,7 @@
@@ -1959,7 +2041,7 @@ index 0000000..0000000 100644
  pub(crate) mod ingest;
  pub(crate) mod local;
  pub mod pacing;
-@@ -89,7 +90,7 @@
+@@ -89,7 +90,7 @@ pub(crate) async fn is_local_only_draft(ctx: &SyncCtx, message_id: i64) -> Resul
                      Ok(!moved_from_server)
                  }
                  // Drafts never leave the device.
@@ -1968,28 +2050,35 @@ index 0000000..0000000 100644
              }
          })
          .await
-diff --git a/crates/flectar-mail-core/src/sync/engine.rs b/crates/flectar-mail-core/src/sync/engine.rs
-index 0000000..0000000 100644
---- a/crates/flectar-mail-core/src/sync/engine.rs
-+++ b/crates/flectar-mail-core/src/sync/engine.rs
-@@ -468,6 +468,11 @@
-         crate::net::timeouts::sync_scope(server_timeout, || match config.mail_protocol {
-             MailProtocol::Gmail => (
-                 crate::sync::gmail::spawn(ctx, config, rx, body_rx, settings_rx),
-+                None,
-+                None,
-+            ),
-+            MailProtocol::Graph => (
-+                crate::sync::graph::spawn(ctx, config, rx, body_rx, settings_rx),
-                 None,
-                 None,
-             ),
-@@ -1823,7 +1828,7 @@
-             )?,
-             // POP3 downloads whole messages in its foreground sync, and
-             // imported mail has nothing to download.
--            MailProtocol::Pop3 | MailProtocol::Local => (0, 0),
-+            MailProtocol::Graph | MailProtocol::Pop3 | MailProtocol::Local => (0, 0),
-         };
-         let header_failed: i64 = conn.query_row(
-             "SELECT COUNT(*)
+diff --git a/crates/flectar-mail-core/src/transfer.rs b/crates/flectar-mail-core/src/transfer.rs
+index d90d1e6..78b1be4 100644
+--- a/crates/flectar-mail-core/src/transfer.rs
++++ b/crates/flectar-mail-core/src/transfer.rs
+@@ -379,7 +379,7 @@ impl crate::Core {
+                 MailProtocol::Imap => self.fetch_from_imap(run, source).await?,
+                 MailProtocol::Jmap => self.fetch_from_jmap(run, source).await?,
+                 MailProtocol::Gmail => self.fetch_from_gmail(run, source).await?,
+-                MailProtocol::Pop3 | MailProtocol::Local => {
++                MailProtocol::Graph | MailProtocol::Pop3 | MailProtocol::Local => {
+                     return Err(CoreError::NotFound("the message's original".into()));
+                 }
+             },
+@@ -537,6 +537,9 @@ impl crate::Core {
+                     transfer.received_at,
+                 )
+                 .await?),
++            MailProtocol::Graph => Err(CoreError::Other(
++                "mail can't be copied into a Microsoft Graph account yet".into(),
++            )),
+             MailProtocol::Imap | MailProtocol::Jmap | MailProtocol::Gmail => {
+                 match self
+                     .upload_to_folder(
+@@ -622,7 +625,7 @@ impl crate::Core {
+                 }
+                 Ok(())
+             }
+-            MailProtocol::Gmail => {
++            MailProtocol::Gmail | MailProtocol::Graph => {
+                 let in_trash = self
+                     .db
+                     .read(move |conn| {

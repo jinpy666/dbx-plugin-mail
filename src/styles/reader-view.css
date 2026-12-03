@@ -1,0 +1,88 @@
+/*
+ * reader-view.css — 消息显示方式（上游 #544）与纯文本排版
+ *
+ * original / reader / plainText 三种显示方式共用的正文样式：
+ * - 阅读模式（.mail-reader-mode）：限制行宽、放大字号与行高、图片不溢出
+ * - 非等宽纯文本（.mail-text-prose）：按空行分段，保留换行与引用符
+ *
+ * mail.css 不在改动范围内，新增样式集中在这里，由 Reader.tsx 引入。
+ */
+
+/* ---- #544 显示方式分段控件（4 项，菜单宽 236px，字号略小避免换行） ---- */
+
+.reader-w4-seg.reader-view-seg button {
+  font-size: 11px;
+  padding: 4px 2px;
+}
+
+/* ---- 阅读模式：更舒适的阅读版式 ---- */
+
+.mail-html.mail-reader-mode {
+  max-width: 70ch;
+  font-size: 15.5px;
+  line-height: 1.78;
+}
+
+/* 图片/表格不撑破行宽 */
+.mail-html.mail-reader-mode img {
+  max-width: 100%;
+  height: auto;
+}
+
+.mail-html.mail-reader-mode table {
+  max-width: 100%;
+}
+
+.mail-html.mail-reader-mode pre {
+  overflow-x: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* 引用块与正文区分 */
+.mail-html.mail-reader-mode blockquote {
+  margin: 0.9em 0;
+  padding-left: 0.9em;
+  border-left: 2px solid var(--border);
+  color: var(--muted);
+}
+
+/* ---- 非等宽纯文本：段落化渲染 ---- */
+
+.mail-text-prose {
+  max-width: 70ch;
+  font-size: 14.5px;
+  line-height: 1.72;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+
+.mail-text-prose p {
+  margin: 0 0 0.9em;
+}
+
+.mail-text-prose p:last-child {
+  margin-bottom: 0;
+}
+
+/* 段内换行/缩进按原文保留 */
+.mail-text-prose span {
+  white-space: pre-wrap;
+}
+
+/* 引用行（> 开头）：左侧竖线 + 弱化颜色，标记符原样保留 */
+.mail-text-prose .mail-text-quote {
+  display: block;
+  padding-left: 0.8em;
+  border-left: 2px solid var(--border);
+  color: var(--muted);
+}
+
+/* 阅读字号偏好同时作用于段落化纯文本（与 reader-w4.css 的 .mail-text 规则对齐） */
+.reader-pane.w4-font-small .mail-text-prose {
+  font-size: 13px;
+}
+
+.reader-pane.w4-font-large .mail-text-prose {
+  font-size: 16.5px;
+}

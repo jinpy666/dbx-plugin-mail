@@ -19,6 +19,8 @@ export interface DbxPluginBridge {
   readonly context?: Record<string, unknown>
   readonly locale: string
   readonly theme?: DbxTheme
+  /** 宿主能力位（Host API 1.2+）；`aiCompletion` 为真才可调用 host.ai.*。 */
+  readonly capabilities?: Record<string, boolean>
   request(method: string, params?: unknown): Promise<unknown>
   invoke?(method: string, params?: unknown, options?: { timeoutMs?: number }): Promise<unknown>
   copy?(text: string): Promise<unknown>

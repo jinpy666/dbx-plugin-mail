@@ -44,6 +44,8 @@ export interface MailLabel {
   ownerAccountId: number | null
   /** 上游自动分类（Marketing/News/Social/Pitch），不可删除 */
   isAuto: boolean
+  /** Gmail 标签列表可见性（上游 #253；其他标签恒为 show） */
+  listVisibility?: 'show' | 'showIfUnread' | 'hide'
 }
 
 export interface UnsubscribeOffer {
@@ -239,6 +241,7 @@ export function labelSave(payload: {
   color?: string
   position?: number
   ownerAccountId?: number
+  listVisibility?: 'show' | 'showIfUnread' | 'hide'
 }): Promise<{ label: MailLabel }> {
   return call('label/save', payload)
 }

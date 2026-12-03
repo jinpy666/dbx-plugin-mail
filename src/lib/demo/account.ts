@@ -20,6 +20,7 @@ const demoAccountSettings: AccountSettings = {
   subscribedFoldersOnly: false,
   messageFormat: 'formatted',
   plainTextReplies: false,
+  replyBelowQuote: false,
   requestReadReceipts: false,
 }
 

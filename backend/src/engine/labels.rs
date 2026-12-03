@@ -9,7 +9,7 @@
 use std::sync::Arc;
 
 use flectar_mail_core::models::{
-    ActionKind, ActionParams, ActionTarget, Label, PerformActionArgs,
+    ActionKind, ActionParams, ActionTarget, Label, LabelListVisibility, PerformActionArgs,
 };
 use serde_json::{json, Value};
 
@@ -50,10 +50,24 @@ pub fn save(app: &Arc<App>, handle: &EngineHandle, params: &Value) -> RpcResult 
         .and_then(Value::as_i64)
         .filter(|id| *id > 0);
 
-    let label: Label = app
+    // Gmail 的「在标签列表中显示」：show / showIfUnread / hide（上游 #253）。
+    let list_visibility = match params.get("listVisibility").and_then(Value::as_str) {
+        Some("show") => Some(LabelListVisibility::Show),
+        Some("showIfUnread") => Some(LabelListVisibility::ShowIfUnread),
+        Some("hide") => Some(LabelListVisibility::Hide),
+        Some(_) => return Err(RpcError::invalid("未知的标签可见性")),
+        None => None,
+    };
+    let mut label: Label = app
         .rt
         .block_on(handle.core().save_label(id, name, color, position, owner_account_id))
         .map_err(|error| core_error("保存标签失败", error))?;
+    if let Some(visibility) = list_visibility {
+        app.rt
+            .block_on(handle.core().set_label_list_visibility(label.id, visibility))
+            .map_err(|error| core_error("保存标签可见性失败", error))?;
+        label.list_visibility = visibility;
+    }
     Ok(json!({ "label": label }))
 }
 

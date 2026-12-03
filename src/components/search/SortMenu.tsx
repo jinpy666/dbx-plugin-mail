@@ -39,7 +39,8 @@ export function SortMenu({
       <button
         type="button"
         className="sort-menu-btn"
-        title={t(locale, 'search.sort.label')}
+        title={t(locale, value === 'oldest' ? 'search.sort.oldest' : 'search.sort.newest')}
+        aria-label={t(locale, value === 'oldest' ? 'search.sort.oldest' : 'search.sort.newest')}
         onClick={() => setOpen((prev) => !prev)}
       >
         <ArrowDownUp size={14} />

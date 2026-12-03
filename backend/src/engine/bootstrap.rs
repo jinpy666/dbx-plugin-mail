@@ -176,6 +176,17 @@ pub fn bootstrap(app: &Arc<App>, handle: &EngineHandle, params: &Value) -> RpcRe
         .iter()
         .filter(|send| in_scope(send.account_id))
         .count() as i64;
+    // 每标签未读数：Gmail 的 labelShowIfUnread 用它决定是否进「更多」分组。
+    let mut label_unread: HashMap<i64, i64> = HashMap::new();
+    for counts in badges.iter().filter(|counts| in_scope(counts.account_id)) {
+        for (label_id, unread) in &counts.labels {
+            *label_unread.entry(*label_id).or_default() += *unread;
+        }
+    }
+    let labels: serde_json::Map<String, Value> = label_unread
+        .into_iter()
+        .map(|(label_id, unread)| (label_id.to_string(), json!(unread)))
+        .collect();
 
     Ok(json!({
         "version": env!("CARGO_PKG_VERSION"),
@@ -190,6 +201,7 @@ pub fn bootstrap(app: &Arc<App>, handle: &EngineHandle, params: &Value) -> RpcRe
             "starred": starred,
             "drafts": drafts,
             "outbox": outbox,
+            "labels": labels,
         }
     }))
 }

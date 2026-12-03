@@ -1,8 +1,8 @@
 # 实施计划：完整对标 flectar/mail（差距矩阵与并发批次）
 
-日期：2026-11-28
-分支基线：`feat/flectar-engine-p1`
-上游：`flectar/mail @ f825d45cd422284e9ed9dad3e20662157f57f107`（与 `vendor/flectar/UPSTREAM.md` 一致；本文早期版本写的 `f62d700…` 在上游不存在，已更正）
+日期：2026-12-03（上游同步）
+分支基线：`upgrade/flectar-9d738e3`
+上游：`flectar/mail @ 9d738e3910f7531994179f05dc54e84c53260548`（与 `vendor/flectar/UPSTREAM.md` 一致；本文早期版本写的 `f62d700…` 在上游不存在，已更正）
 核心：`flectar-mail-core 0.2.29`（+ 补丁 `jmap-client 0.4.2`）
 
 对标证据：
@@ -872,3 +872,44 @@ B0 完成后即可按第 3 节波次并行开工。
 W5 后：C12 OpenPGP → ✅（等价：GnuPG 探测 + inline PGP，未安装时能力降级）；
 ⛔ 收敛为 **M03 独立窗口 / Y01 外部同步服务**（平台/外部服务级，等价已文档化）
 与 V06 平台壳说明。Profile/JMAP 相关遗留备注清零。
+
+## 13. 2026-12-03 上游同步（`9d738e3`）
+
+vendor 从 `f825d45` 前进到 `9d738e3`（117 个提交，含上游 PR #547–#579）。
+Graph 纯后台迁移重编号为 080 并加 `GraphAppOnly` 幂等守卫（旧库按 078 跑过
+Graph 时跳过重建）；上游新增 `078_flowed_bodies_to_read_again` 与
+`079_gmail_label_list_visibility` 已随 vendor 进入。
+
+已随引擎自动生效（无需 UI 改动）：
+
+- format=flowed 阅读与发送（RFC 3676）、7-bit 服务器 base64 降级；
+- 发件/草稿：已发送与草稿保留格式、草稿纯文本 part；
+- 签名 HTML 清洗、外链 CSS 阻断、外部签名表格布局保留；
+- JMAP 每个文件夹的同步开关（`mailbox/synced` 后端已支持 JMAP）；JMAP 响应解析修复；
+- 依赖：`curve25519-dalek 5.1`、`pin-project-lite 0.2.19`、core 新增 `unicode-width`。
+
+本批已接出的协议面：
+
+- `account/settings` / `settingsSet`：`replyBelowQuote`；
+- `settings/get|set`：`messageView`、`plainTextFixedWidth`、`corners`；
+- `label/save`：`listVisibility`（show / showIfUnread / hide）。
+
+UI 对接（本批已完成）：
+
+| 项 | 上游入口 | 插件现状 | 批次 |
+| --- | --- | --- | --- |
+| 纯文本阅读器 / Reader 模式 | 阅读器显示方式（Original / Reader / PlainText）+ 等宽字体 | ✅ 阅读器显示选项四档（跟随设置/原始/阅读/纯文本）+ 等宽开关；非等宽纯文本按段渲染，引用行保留 | W6-A |
+| 回复位置 | 账户设置「回复置于引文之后」 | ✅ 撰写器打开回复时读取账户设置，签名与光标按引文前/后落位 | W6-A |
+| Gmail 标签可见性 | 标签菜单 Show/Hide label、侧栏 More 分组 | ✅ 右键三选项 + 侧栏「更多」折叠；`counts.labels` 已由 bootstrap 下发，`showIfUnread` 按未读数在列表/More 间切换 | W6-B |
+| JMAP 文件夹同步 | Folders 的 Sync 开关 | ✅ 现有开关对 JMAP 生效（后端 `set_folder_synced` 已支持），Graph 仍不显示 | W6-B |
+| 圆角设置 | 外观设置 Corners 五档 | ✅ 外观页五档选择，持久化并映射 `--corner-radius` | W6-C |
+| 签名保真 | 外部签名表格/图片/屏幕阅读器 | 🟨 引擎已变；签名编辑器/预览需用真实外部签名回归 | W6-C |
+
+验证口径：`scripts/vendor-flectar.sh --force` 可完整重放补丁；core
+`db::migrations` 含旧库 78→新版本用例；backend `cargo test` 445 项通过；
+`npm run check`（typecheck + manifest + backend tests）与 `npm run build`
+通过；`npm run engine-check` 通过。另用 `?demo=1` 在浏览器里实测了四档阅读
+模式与等宽、Gmail 标签三档 + More 分组（含 `showIfUnread` 按
+`counts.labels` 切换）、圆角五档与回复落点。core 全量 1737 通过，4 项环境
+失败（3 项缺 GnuPG、1 项要求上游 `.cargo/config.toml` 的
+`DEFAULT_PCACHE_INITSZ=0`）。

@@ -26,16 +26,20 @@ export type ReaderRemoteImages = 'block' | 'allow'
 export type ReaderDarkHtml = 'auto' | 'force' | 'off'
 /** 阅读字号（W4 V05） */
 export type ReaderFontSize = 'small' | 'medium' | 'large'
+/** 消息显示方式（上游 #544）：auto 跟随全局设置，其余为按设备覆盖 */
+export type ReaderMessageView = 'auto' | 'original' | 'reader' | 'plainText'
 
 export const READER_DEFAULT_EXPAND: ReaderDefaultExpand = 'latest'
 export const READER_REMOTE_IMAGES: ReaderRemoteImages = 'block'
 export const READER_DARK_HTML: ReaderDarkHtml = 'auto'
 export const READER_FONT_SIZE: ReaderFontSize = 'medium'
+export const READER_MESSAGE_VIEW: ReaderMessageView = 'auto'
 
 const DEFAULT_EXPAND_VALUES: readonly ReaderDefaultExpand[] = ['latest', 'all']
 const REMOTE_IMAGES_VALUES: readonly ReaderRemoteImages[] = ['block', 'allow']
 const DARK_HTML_VALUES: readonly ReaderDarkHtml[] = ['auto', 'force', 'off']
 const FONT_SIZE_VALUES: readonly ReaderFontSize[] = ['small', 'medium', 'large']
+const MESSAGE_VIEW_VALUES: readonly ReaderMessageView[] = ['auto', 'original', 'reader', 'plainText']
 
 /** 枚举值白名单校验：旧版本/损坏数据回默认值 */
 function pick<T extends string>(value: unknown, allowed: readonly T[], fallback: T): T {
@@ -49,6 +53,7 @@ interface PersistedPrefs {
   darkHtml: ReaderDarkHtml
   fontSize: ReaderFontSize
   plainText: boolean
+  messageView: ReaderMessageView
 }
 
 function clampZoom(value: number): number {
@@ -69,6 +74,12 @@ function loadPersisted(): Partial<PersistedPrefs> {
       darkHtml: pick(parsed.darkHtml, DARK_HTML_VALUES, READER_DARK_HTML),
       fontSize: pick(parsed.fontSize, FONT_SIZE_VALUES, READER_FONT_SIZE),
       plainText: parsed.plainText === true,
+      // 旧数据兼容：此前只有 plainText 布尔开关，开启即迁移为「纯文本」显示方式
+      messageView: pick(
+        parsed.messageView,
+        MESSAGE_VIEW_VALUES,
+        parsed.plainText === true ? 'plainText' : READER_MESSAGE_VIEW,
+      ),
     }
   } catch {
     return {}
@@ -101,9 +112,12 @@ interface ReaderPrefsState {
   /** 阅读字号（V05） */
   fontSize: ReaderFontSize
   setFontSize: (value: ReaderFontSize) => void
-  /** 纯文本优先（V05）：有文本正文时跳过 HTML 渲染 */
+  /** 纯文本优先（V05）：有文本正文时跳过 HTML 渲染（保留以兼容旧持久化数据） */
   plainText: boolean
   setPlainText: (value: boolean) => void
+  /** 消息显示方式（#544）：auto 跟随全局设置 */
+  messageView: ReaderMessageView
+  setMessageView: (value: ReaderMessageView) => void
 }
 
 function snapshot(state: ReaderPrefsState): PersistedPrefs {
@@ -114,6 +128,7 @@ function snapshot(state: ReaderPrefsState): PersistedPrefs {
     darkHtml: state.darkHtml,
     fontSize: state.fontSize,
     plainText: state.plainText,
+    messageView: state.messageView,
   }
 }
 
@@ -163,6 +178,15 @@ export const useReaderPrefs = create<ReaderPrefsState>((set, get) => ({
     set((state) => {
       persist({ ...snapshot(state), plainText: value })
       return { plainText: value }
+    })
+  },
+  messageView: persisted.messageView ?? READER_MESSAGE_VIEW,
+  setMessageView: (value) => {
+    set((state) => {
+      // 同时镜像旧 plainText 布尔，降级到老版本时仍保持「纯文本优先」语义
+      const plainText = value === 'plainText'
+      persist({ ...snapshot(state), messageView: value, plainText })
+      return { messageView: value, plainText }
     })
   },
 }))

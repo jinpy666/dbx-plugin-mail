@@ -23,6 +23,8 @@ export interface Counts {
   starred: number
   drafts: number
   outbox: number
+  /** 每标签未读数（label id → 未读数；无标签未读时缺省） */
+  labels?: Record<string, number>
 }
 
 export interface Bootstrap {

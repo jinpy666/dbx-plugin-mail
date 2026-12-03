@@ -2,8 +2,8 @@
 //!
 //! core 把这些设置放在每个账户的 `settings_json`（`AccountConfig.settings`）：
 //! 历史范围、预下载策略、检查间隔、服务器推送、已发送副本、订阅文件夹、
-//! 新邮件格式、纯文本回复与已读回执。legacy 引擎没有对应存储，dispatch
-//! 返回 `-32004`。
+//! 新邮件格式、纯文本回复、回复位置与已读回执。legacy 引擎没有对应存储，
+//! dispatch 返回 `-32004`。
 
 use std::sync::Arc;
 
@@ -39,6 +39,7 @@ fn view(settings: &flectar_mail_core::models::AccountSettings) -> Value {
         "subscribedFoldersOnly": settings.subscribed_folders_only,
         "messageFormat": settings.message_format.as_str(),
         "plainTextReplies": settings.plain_text_replies,
+        "replyBelowQuote": settings.reply_below_quote,
         "requestReadReceipts": settings.request_read_receipts,
     })
 }
@@ -101,6 +102,11 @@ pub fn set(app: &Arc<App>, handle: &EngineHandle, params: &Value) -> RpcResult {
                     .await
                     .map_err(|error| core_error("保存检查间隔失败", error))?;
             }
+        }
+        if let Some(value) = patch.get("replyBelowQuote").and_then(Value::as_bool) {
+            core.set_account_reply_below_quote(id, value)
+                .await
+                .map_err(|error| core_error("保存回复位置失败", error))?;
         }
         if let Some(value) = patch.get("push").and_then(Value::as_bool) {
             core.set_account_push(id, value)
@@ -185,6 +191,7 @@ mod tests {
             .expect("默认连接设置应可反序列化");
         settings.check_interval = CheckInterval::Minutes(15);
         settings.push = false;
+        settings.reply_below_quote = true;
         let value = view(&settings);
         assert_eq!(value["mailHistory"], "oneYear");
         assert_eq!(value["downloadPolicy"], "everything");
@@ -196,6 +203,7 @@ mod tests {
         // W6：纯文本回复进视图。serde 默认值是 true（上游语义：纯文本邮件
         // 的回复保持纯文本），本地账户同样在视图里出现该键。
         assert_eq!(value["plainTextReplies"], true);
+        assert_eq!(value["replyBelowQuote"], true);
         assert_eq!(value["requestReadReceipts"], true);
     }
 }

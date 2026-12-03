@@ -12,6 +12,8 @@ export function counts() {
     starred: allMessages.filter((message) => message.flagged).length,
     drafts: drafts.length,
     outbox: outbox.filter((item) => item.status === 'queued').length,
+    // 演示标签未读：工作 2、旅行 0（用于验证 showIfUnread 的显示/更多分组）
+    labels: { '1': 2, '2': 0, '3': 0 },
   }
 }
 

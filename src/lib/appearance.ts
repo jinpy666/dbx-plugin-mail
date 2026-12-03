@@ -13,13 +13,25 @@
  * （light/dark 各 primary/pageBackground/surface/text/border）。
  */
 
-import type { CustomThemeColors, CustomThemeSetting, InterfaceTextSize, ThemePreset } from './rpc'
+import type { Corners, CustomThemeColors, CustomThemeSetting, InterfaceTextSize, ThemePreset } from './rpc'
 
 /** 预设顺序即设置页展示顺序 */
 export const ACCENT_PRESETS: readonly ThemePreset[] = ['default', 'teal', 'green', 'purple', 'custom']
 
 /** 界面字号档位（小/中/大） */
 export const INTERFACE_TEXT_SIZES: readonly InterfaceTextSize[] = ['small', 'medium', 'large']
+
+/** 界面圆角档位（上游 #570；顺序即设置页展示顺序） */
+export const CORNERS: readonly Corners[] = ['square', 'small', 'default', 'large', 'larger']
+
+/** 圆角档位 → root CSS 变量 --corner-radius（供 styles/appearance.css 消费） */
+export const CORNER_RADIUS: Record<Corners, string> = {
+  square: '0px',
+  small: '4px',
+  default: '8px',
+  large: '12px',
+  larger: '16px',
+}
 
 /** 根字号缩放系数，与 core InterfaceTextSize::factor 对齐 */
 export const TEXT_SIZE_FACTOR: Record<InterfaceTextSize, number> = {
@@ -266,6 +278,11 @@ export function normalizeTextSize(value: unknown): InterfaceTextSize {
   return INTERFACE_TEXT_SIZES.includes(value as InterfaceTextSize) ? (value as InterfaceTextSize) : 'medium'
 }
 
+/** 圆角档位校验：旧持久化数据没有该字段时回落到 default */
+export function normalizeCorners(value: unknown): Corners {
+  return CORNERS.includes(value as Corners) ? (value as Corners) : 'default'
+}
+
 /* ---------------- W7：default 预设主色跟随宿主令牌 ---------------- */
 
 /**
@@ -339,9 +356,16 @@ function paletteVars(preset: ThemePreset, customTheme: CustomThemeSetting): [Rec
   return [deriveVars(colors.light, 'light'), deriveVars(colors.dark, 'dark')]
 }
 
-/** 生成外观覆盖样式（root 变量 + 根字号缩放） */
-export function buildAppearanceCss(preset: ThemePreset, customTheme: CustomThemeSetting, size: InterfaceTextSize): string {
-  const [light, dark] = paletteVars(preset, customTheme)
+/** 生成外观覆盖样式（root 变量 + 根字号缩放 + 全局圆角变量） */
+export function buildAppearanceCss(
+  preset: ThemePreset,
+  customTheme: CustomThemeSetting,
+  size: InterfaceTextSize,
+  corners: Corners = 'default',
+): string {
+  const [baseLight, dark] = paletteVars(preset, customTheme)
+  // 圆角是全局设计令牌，浅深两套主题共用，直接进 :root 块（复制一份，避免改到共享基线）
+  const light = { ...baseLight, '--corner-radius': CORNER_RADIUS[corners] ?? CORNER_RADIUS.default }
   const blocks = [varsToCss(':root', light), varsToCss('html[data-theme="dark"]', dark)]
   const factor = TEXT_SIZE_FACTOR[size] ?? 1
   if (factor !== 1) {
@@ -353,10 +377,23 @@ export function buildAppearanceCss(preset: ThemePreset, customTheme: CustomTheme
 const STYLE_ID = 'dbx-mail-appearance'
 let lastCss = ''
 
-/** 把外观样式注入/更新到 document root（幂等：内容不变则跳过） */
-export function applyAppearanceCss(preset: ThemePreset, customTheme: CustomThemeSetting, size: InterfaceTextSize): void {
+/**
+ * 把外观样式注入/更新到 document root（幂等：内容不变则跳过）。
+ * 圆角另写 documentElement 的 data-corners 与 --corner-radius，
+ * 供 styles/appearance.css 以低优先级选择器覆盖常见表面。
+ */
+export function applyAppearanceCss(
+  preset: ThemePreset,
+  customTheme: CustomThemeSetting,
+  size: InterfaceTextSize,
+  corners: Corners = 'default',
+): void {
   if (typeof document === 'undefined') return
-  const css = buildAppearanceCss(preset, customTheme, size)
+  const root = document.documentElement
+  const safeCorners = normalizeCorners(corners)
+  if (root.dataset.corners !== safeCorners) root.dataset.corners = safeCorners
+  root.style.setProperty('--corner-radius', CORNER_RADIUS[safeCorners])
+  const css = buildAppearanceCss(preset, customTheme, size, safeCorners)
   if (css === lastCss) return
   lastCss = css
   let style = document.getElementById(STYLE_ID) as HTMLStyleElement | null

@@ -10,8 +10,8 @@
 import { useState } from 'react'
 import { Plus, Trash2 } from 'lucide-react'
 import { t } from '../../lib/i18n'
-import { ACCENT_PRESETS, INTERFACE_TEXT_SIZES } from '../../lib/appearance'
-import type { CustomThemeColors, CustomThemeSetting, InterfaceTextSize, ThemePreset } from '../../lib/rpc'
+import { ACCENT_PRESETS, CORNERS, INTERFACE_TEXT_SIZES } from '../../lib/appearance'
+import type { Corners, CustomThemeColors, CustomThemeSetting, InterfaceTextSize, ThemePreset } from '../../lib/rpc'
 import { useMail } from '../../stores/mail'
 import { useUI } from '../../stores/ui'
 import { Toggle, useSaveSettings } from './shared'
@@ -32,12 +32,14 @@ export function AppearanceSection() {
   const accentPreset = useUI((state) => state.accentPreset)
   const customTheme = useUI((state) => state.customTheme)
   const interfaceTextSize = useUI((state) => state.interfaceTextSize)
+  const corners = useUI((state) => state.corners)
   const showAvatars = useUI((state) => state.showAvatars)
   const messageColors = useUI((state) => state.messageColors)
   const spellcheck = useUI((state) => state.spellcheck)
   const setAccentPreset = useUI((state) => state.setAccentPreset)
   const setCustomTheme = useUI((state) => state.setCustomTheme)
   const setInterfaceTextSize = useUI((state) => state.setInterfaceTextSize)
+  const setCorners = useUI((state) => state.setCorners)
   const setShowAvatars = useUI((state) => state.setShowAvatars)
   const setMessageColors = useUI((state) => state.setMessageColors)
   const setSpellcheck = useUI((state) => state.setSpellcheck)
@@ -62,6 +64,11 @@ export function AppearanceSection() {
   const chooseTextSize = (size: InterfaceTextSize) => {
     setInterfaceTextSize(size)
     void save({ interfaceTextSize: size })
+  }
+
+  const chooseCorners = (value: Corners) => {
+    setCorners(value)
+    void save({ corners: value })
   }
 
   /* 消息颜色：行是本地草稿，提交时过滤空邮箱写入 store 的 Record */
@@ -173,6 +180,27 @@ export function AppearanceSection() {
                 onClick={() => chooseTextSize(size)}
               >
                 {t(locale, `appearance.textSize.${size}`)}
+              </button>
+            ))}
+          </div>
+        </div>
+      </div>
+
+      <div className="setting-row">
+        <div className="setting-main">
+          <div className="setting-name">{t(locale, 'appearance.corners')}</div>
+          <div className="setting-desc">{t(locale, 'appearance.cornersHint')}</div>
+        </div>
+        <div className="setting-control">
+          <div className="seg" data-role="corners-seg">
+            {CORNERS.map((option) => (
+              <button
+                key={option}
+                data-corners={option}
+                className={`seg-btn ${corners === option ? 'active' : ''}`}
+                onClick={() => chooseCorners(option)}
+              >
+                {t(locale, `appearance.corners.${option}`)}
               </button>
             ))}
           </div>

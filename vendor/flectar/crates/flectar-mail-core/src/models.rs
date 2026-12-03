@@ -577,6 +577,10 @@ pub struct AccountSettings {
     /// when new messages start formatted.
     #[serde(default = "plain_text_replies_default")]
     pub plain_text_replies: bool,
+    /// Replies start below the original they quote, which goes into the
+    /// message as text to answer between its lines (#544).
+    #[serde(default)]
+    pub reply_below_quote: bool,
     /// New messages ask for a read receipt (RFC 8098), which each message
     /// can still change.
     #[serde(default)]
@@ -644,6 +648,7 @@ impl AccountSettings {
             keep_on_server: KeepOnServer::Always,
             message_format: MessageFormat::Formatted,
             plain_text_replies: plain_text_replies_default(),
+            reply_below_quote: false,
             request_read_receipts: false,
             subscribed_folders_only: false,
             check_interval: CheckInterval::App,
@@ -713,6 +718,13 @@ mod account_settings_tests {
         // Accounts from before the choice start formatted, with plain-text replies to plain text.
         assert_eq!(settings.message_format, MessageFormat::Formatted);
         assert!(settings.plain_text_replies);
+        // And replies above the original, until the account says otherwise.
+        assert!(!settings.reply_below_quote);
+        assert!(!AccountSettings::new(settings.connection.clone()).reply_below_quote);
+        settings.reply_below_quote = true;
+        let restored: AccountSettings =
+            serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
+        assert!(restored.reply_below_quote);
         let new = AccountSettings::new(settings.connection.clone());
         assert_eq!(
             (new.message_format, new.plain_text_replies),
@@ -1704,6 +1716,45 @@ pub struct Label {
     /// at sync time, never pushed to IMAP, not deletable.
     #[serde(default)]
     pub is_auto: bool,
+    /// How a Gmail label shows in the sidebar, as Gmail's own label list
+    /// shows it (#253). Every other label shows.
+    #[serde(default)]
+    pub list_visibility: LabelListVisibility,
+}
+
+/// Gmail's "Show in label list" choice for a label, its `labelListVisibility`
+/// (#253): a label that doesn't show sits under More, as in Gmail.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LabelListVisibility {
+    /// `labelShow`, which a label Gmail sends without a choice has too.
+    #[default]
+    Show,
+    /// `labelShowIfUnread`: it shows while it has unread mail.
+    ShowIfUnread,
+    /// `labelHide`.
+    Hide,
+}
+
+impl LabelListVisibility {
+    /// The value Gmail's API names it by.
+    pub const fn as_gmail(self) -> &'static str {
+        match self {
+            Self::Show => "labelShow",
+            Self::ShowIfUnread => "labelShowIfUnread",
+            Self::Hide => "labelHide",
+        }
+    }
+
+    /// The choice Gmail's API names `value`, and a label shown for one it
+    /// doesn't name.
+    pub fn from_gmail(value: Option<&str>) -> Self {
+        match value {
+            Some("labelShowIfUnread") => Self::ShowIfUnread,
+            Some("labelHide") => Self::Hide,
+            _ => Self::Show,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -3089,6 +3140,42 @@ impl ReadReceiptPolicy {
     }
 }
 
+/// How round the interface's corners are. Every corner follows one base
+/// size (ui/design-system.slint), which this picks.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Corners {
+    Square,
+    Small,
+    #[default]
+    Default,
+    Large,
+    Larger,
+}
+
+impl Corners {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Square => "square",
+            Self::Small => "small",
+            Self::Default => "default",
+            Self::Large => "large",
+            Self::Larger => "larger",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "square" => Some(Self::Square),
+            "small" => Some(Self::Small),
+            "default" => Some(Self::Default),
+            "large" => Some(Self::Large),
+            "larger" => Some(Self::Larger),
+            _ => None,
+        }
+    }
+}
+
 /// The interface's text size (#231), as a step on the system's own text size.
 /// Message zoom and the composer's text size stay separate.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -3278,6 +3365,45 @@ impl ListDensity {
 /// The most lines of a message's text the mail list shows.
 pub const MAX_PREVIEW_LINES: u8 = 3;
 
+/// How messages show when they open (#544). Each one can still switch.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum MessageView {
+    /// As the sender formatted them.
+    #[default]
+    Original,
+    /// In Reader mode, when they have HTML.
+    Reader,
+    /// As plain text: the text the sender wrote beside the HTML, or else the
+    /// HTML's text.
+    PlainText,
+}
+
+impl MessageView {
+    pub const ALL: [Self; 3] = [Self::Original, Self::Reader, Self::PlainText];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Original => "original",
+            Self::Reader => "reader",
+            Self::PlainText => "plainText",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|choice| choice.as_str() == value)
+    }
+}
+
+/// Whether plain-text mail shows in a fixed-width font unless the user says
+/// otherwise: on the desktop, where it keeps text laid out in columns as it
+/// was written, and not on phones, whose narrow screens fit fewer columns.
+pub fn default_plain_text_fixed_width() -> bool {
+    cfg!(desktop)
+}
+
 /// When an unread message the user opens counts as read.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -3340,6 +3466,9 @@ pub struct Settings {
     /// The interface's text size.
     #[serde(default)]
     pub interface_text_size: InterfaceTextSize,
+    /// How round the interface's corners are.
+    #[serde(default)]
+    pub corners: Corners,
     /// On a metered connection, such as a phone's mobile data, accounts
     /// check for mail but download messages only when they're opened
     /// (#253). Each device keeps its own.
@@ -3426,6 +3555,12 @@ pub struct Settings {
     /// window of their own instead of over the mail (#254).
     #[serde(default)]
     pub compose_in_window: bool,
+    /// The account new messages start from on this device (#571), or none
+    /// for the account the mail view shows. Replies and forwards answer
+    /// from the address the message reached either way. Account ids differ
+    /// between devices, so this never syncs.
+    #[serde(default)]
+    pub new_mail_account: Option<i64>,
     /// How many days a link to a file sent by link works, or 0 for as long as the file is
     /// kept. A server that limits links shortens it.
     #[serde(default = "default_link_expiry_days")]
@@ -3438,6 +3573,12 @@ pub struct Settings {
     /// When an unread message the user opens counts as read.
     #[serde(default)]
     pub mark_read: MarkRead,
+    /// How messages show when they open.
+    #[serde(default)]
+    pub message_view: MessageView,
+    /// Plain-text mail shows in a fixed-width font. Each device keeps its own.
+    #[serde(default = "default_plain_text_fixed_width")]
+    pub plain_text_fixed_width: bool,
     /// Directory desktop save dialogs open in. An empty value follows the
     /// platform default. The path is deliberately not validated when stored:
     /// a saved location can be unavailable later, such as an unmounted network
@@ -3849,6 +3990,7 @@ impl Default for Settings {
             message_appearance: MessageAppearance::default(),
             reduce_motion: ReduceMotion::default(),
             interface_text_size: InterfaceTextSize::default(),
+            corners: Corners::default(),
             pause_downloads_when_metered: false,
             read_receipts: ReadReceiptPolicy::default(),
             empty_trash_after_days: 0,
@@ -3874,10 +4016,13 @@ impl Default for Settings {
             compose_font: default_compose_font(),
             compose_text_size: default_compose_text_size(),
             compose_in_window: false,
+            new_mail_account: None,
             link_expiry_days: default_link_expiry_days(),
             link_password: false,
             load_remote_images: false,
             mark_read: MarkRead::Immediately,
+            message_view: MessageView::Original,
+            plain_text_fixed_width: default_plain_text_fixed_width(),
             download_directory: String::new(),
             google_client_id: String::new(),
             google_client_secret: String::new(),
@@ -4352,6 +4497,10 @@ mod tests {
             assert_eq!(MarkRead::parse(choice.as_str()), Some(choice));
             assert_eq!(serde_json::to_value(choice).unwrap(), choice.as_str());
         }
+        for choice in MessageView::ALL {
+            assert_eq!(MessageView::parse(choice.as_str()), Some(choice));
+            assert_eq!(serde_json::to_value(choice).unwrap(), choice.as_str());
+        }
         assert_eq!(MarkRead::parse("sometimes"), None);
         assert_eq!(MarkRead::Immediately.delay(), Some(Duration::ZERO));
         assert_eq!(
@@ -4395,6 +4544,16 @@ mod tests {
         ] {
             assert_eq!(InterfaceTextSize::parse(size.as_str()), Some(size));
         }
+        assert_eq!(s.corners, Corners::Default);
+        for corners in [
+            Corners::Square,
+            Corners::Small,
+            Corners::Default,
+            Corners::Large,
+            Corners::Larger,
+        ] {
+            assert_eq!(Corners::parse(corners.as_str()), Some(corners));
+        }
         // Settings saved before the choice existed take the safe default.
         assert_eq!(s.add_invitations, AddInvitations::Known);
         for adding in [
@@ -4417,6 +4576,8 @@ mod tests {
         assert!(s.conversation_view);
         // Messages are written over the mail until Settings says otherwise.
         assert!(!s.compose_in_window);
+        // New mail starts from the account the mail view shows.
+        assert_eq!(s.new_mail_account, None);
         // One message is open at a time until Settings says otherwise.
         assert!(!s.keep_messages_open);
         // New installs draw their own frame; a saved choice stays.

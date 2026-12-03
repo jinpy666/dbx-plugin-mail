@@ -138,6 +138,7 @@ interface MailState {
     name: string
     color?: string
     ownerAccountId?: number
+    listVisibility?: MailLabel['listVisibility']
   }) => Promise<MailLabel>
   deleteLabel: (id: number) => Promise<void>
   assignLabel: (threadIds: number[], labelId: number, assigned: boolean) => Promise<void>

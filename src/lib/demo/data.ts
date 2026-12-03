@@ -35,6 +35,9 @@ export const settings: Settings = {
   previewLines: 1,
   showAvatars: true,
   groupMailByDate: true,
+  messageView: 'original',
+  plainTextFixedWidth: true,
+  corners: 'default',
   networkProxy: {
     mode: 'system',
     manual: { kind: 'socks5', host: '', port: 1080, user: '', bypass: '' },

@@ -1,5 +1,6 @@
 /**
  * B7 阅读器外观域样式：会话内查找条 / 缩放 / 消息源码 / 附件预览层 / 打印。
+ * 末尾追加全局界面圆角（设置 → 外观 → 界面圆角，上游 #570）的令牌映射。
  *
  * 由 Reader.tsx 以 `import '../styles/appearance.css'` 引入（style.css 归
  * 其他批次所有，不经 @import 链）。全部只用本地主题变量，无外部资源。
@@ -309,4 +310,30 @@ mark.reader-find-current {
     background: transparent !important;
     color: inherit !important;
   }
+}
+
+/* ---------- 全局圆角（设置 → 外观 → 界面圆角，上游 #570） ---------- */
+/* --corner-radius 由 lib/appearance.ts 写到 document root（square=0 / small=4 /
+   default=8 / large=12 / larger=16）；这里按比例映射 base.css 的圆角令牌，
+   让按钮、卡片、输入框、菜单、对话框等常见面统一跟随。 */
+html[data-corners] {
+  --r-sm: calc(var(--corner-radius, 8px) * 0.75);
+  --r-btn: var(--corner-radius, 8px);
+  --r-card: calc(var(--corner-radius, 8px) * 1.25);
+  --r-surface: calc(var(--corner-radius, 8px) * 1.5);
+}
+
+/* 组件 CSS 里写死圆角的主要表面：窄范围覆盖，跟随 --corner-radius */
+html[data-corners] .thread-row,
+html[data-corners] .msg-head,
+html[data-corners] .menu button {
+  border-radius: var(--corner-radius, 8px);
+}
+
+html[data-corners] .msg {
+  border-radius: calc(var(--corner-radius, 8px) * 1.25);
+}
+
+html[data-corners] .reader-find-input {
+  border-radius: calc(var(--corner-radius, 8px) * 0.875);
 }
