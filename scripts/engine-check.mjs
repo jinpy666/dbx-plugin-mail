@@ -300,6 +300,14 @@ try {
   const reloaded = await call('settings/get')
   check('设置可读回', reloaded?.settings?.theme === 'dark' && reloaded?.settings?.syncInterval === 30)
 
+  // 回归：显式 dark → 跟随系统（system）必须能写进 core 并读回。以前 flectar
+  // 引擎把 system 当未知值忽略，设置「跟随系统」静默失败，插件会一直钉在
+  // 旧的 light/dark 上，宿主切明暗时界面不跟随。
+  const follow = await call('settings/set', { settings: { theme: 'system' } })
+  check('跟随系统主题可写入', follow?.settings?.theme === 'system', JSON.stringify(follow?.settings?.theme))
+  const followReload = await call('settings/get')
+  check('跟随系统主题可读回', followReload?.settings?.theme === 'system')
+
   // pageSize 是 v1 独有偏好：落插件侧 prefs.json，重启（重新 get）不能回默认。
   const paged = await call('settings/set', { settings: { pageSize: 120 } })
   check('pageSize 写入后立即回显', paged?.settings?.pageSize === 120, JSON.stringify(paged?.settings))

@@ -162,7 +162,10 @@ fn apply_custom_theme(theme: &mut CustomTheme, value: &Value) {
 /// 值忽略（保留原值），与原实现的「不认识就不改」一致。
 pub(crate) fn apply_patch(settings: &mut flectar_mail_core::models::Settings, patch: &Value) {
     if let Some(value) = patch.get("theme").and_then(Value::as_str) {
-        if matches!(value, "light" | "dark") {
+        // "system" 是 v1 的「跟随宿主/系统」哨兵（convert::settings 读回时保留），
+        // 不能当未知值忽略——否则用户选了跟随也存不进去，插件会一直钉在旧
+        // 的 light/dark 上（宿主切主题不跟随）。
+        if matches!(value, "light" | "dark" | "system") {
             settings.theme = value.to_string();
         }
     }
@@ -399,6 +402,20 @@ mod tests {
         assert_eq!(settings.message_view, MessageView::PlainText);
         assert!(settings.plain_text_fixed_width);
         assert_eq!(settings.corners, Corners::Large);
+    }
+
+    #[test]
+    fn patch_persists_follow_system_theme() {
+        // 回归：从显式 light/dark 切回「跟随系统」必须能存进 core，读回仍是
+        // system（前端据此跟随 DBX 宿主明暗），不能被当未知值忽略。
+        let mut settings = flectar_mail_core::models::Settings::default();
+        settings.theme = "dark".into();
+        apply_patch(&mut settings, &json!({ "theme": "system" }));
+        assert_eq!(settings.theme, "system");
+        assert_eq!(convert::settings(&settings).theme, "system");
+
+        apply_patch(&mut settings, &json!({ "theme": "light" }));
+        assert_eq!(settings.theme, "light");
     }
 
     #[test]
