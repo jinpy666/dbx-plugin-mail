@@ -258,6 +258,62 @@ pub(super) fn wait_for_folders(app: &Arc<App>, handle: &EngineHandle, account_id
     }
 }
 
+/// connect 之后的后台启动：等首次文件夹发现（上限 [`FOLDER_WAIT`]），再做首拉。
+///
+/// 只用于**快速重连**：宿主在 `connection/connect` 返回后才建工作台 tab
+/// （`openPluginConnection` 先 `ensureConnected` 再 `openPluginWorkbench`），
+/// 这条路上一旦等网络，tab 就晚出现。本地缓存里账户的文件夹已经在了，发现与
+/// 首拉完全可以晚一步；状态经 core 事件回流，tab 自己会补上。
+fn kick_after_connect(app: &Arc<App>, handle: &EngineHandle, account_id: i64) {
+    let app = Arc::clone(app);
+    let handle = handle.clone();
+    let core = handle.core().clone();
+    // 普通线程而非 `app.rt.spawn`：`wait_for_folders` 内部要 `block_on` 同一个
+    // 运行时，在运行时任务里再 block_on 会 panic。
+    std::thread::spawn(move || {
+        wait_for_folders(&app, &handle, account_id);
+        let _ = app.rt.block_on(core.sync_accounts(Some(&[account_id])));
+    });
+}
+
+/// 宿主重连 Graph 账户时，本轮请求是否仍读**同一个邮箱**、且账户确实是
+/// Graph 账户。只有两者都成立才允许跳过 core 的联网探测：换邮箱必须走
+/// `add_graph_app_account`（它拒绝把已有账户改指到另一个用户的邮箱），
+/// 同邮箱但换成密码账户则不能拿 Graph 注册去覆盖它的配置。
+fn graph_same_mailbox(
+    app: &Arc<App>,
+    core: &flectar_mail_core::Core,
+    account_id: i64,
+    args: &AddGraphAppAccountArgs,
+) -> bool {
+    let requested = requested_graph_mailbox(args);
+    let configs = match app.rt.block_on(core.list_account_configs()) {
+        Ok(configs) => configs,
+        // 读不到配置就按老路走：宁可慢一次，也不猜账户归属。
+        Err(_) => return false,
+    };
+    configs
+        .iter()
+        .find(|config| config.id == account_id)
+        .is_some_and(|config| graph_mailbox_matches(config.mail_protocol, &config.username, requested))
+}
+
+/// 本次请求要读的邮箱：`user_id` 留空按邮箱地址（core 同款兜底）。
+fn requested_graph_mailbox(args: &AddGraphAppAccountArgs) -> &str {
+    let mailbox = args.mailbox.trim();
+    if mailbox.is_empty() {
+        args.email.trim()
+    } else {
+        mailbox
+    }
+}
+
+/// 快速重连的纯判定：账户必须是 Graph，且配置里的 mailbox 与本次请求一致
+/// （忽略大小写）。同邮箱的 IMAP/POP3 账户不能被 Graph 注册覆盖成别的协议。
+fn graph_mailbox_matches(protocol: MailProtocol, current: &str, requested: &str) -> bool {
+    protocol == MailProtocol::Graph && current.trim().eq_ignore_ascii_case(requested)
+}
+
 /// 宿主连接参数 → core 的 Graph 纯后台建号参数。邮箱即 UPN 的常见形态兜底：
 /// `user_id` 留空时 `mailbox` 为空，由 core 按邮箱地址处理。
 fn graph_app_args(spec: &crate::hostconn::Spec) -> AddGraphAppAccountArgs {
@@ -290,12 +346,18 @@ fn graph_registration_json(args: &AddGraphAppAccountArgs) -> String {
 /// 宿主连接的 Graph 账户：只接纯后台（`auth_mode=app`，client credentials，
 /// 无浏览器交互）。流程与密码账户同构：
 ///
-/// 1. `add_graph_app_account` 幂等建号/重新登记（它会联网探测租户与邮箱，
-///    secret 错误或租户不可达在这里直接失败，不建「空壳」账户）；
-/// 2. client secret **从不落盘**：调用被包在 `graph_scope(true)`（只进内存）里，
+/// 1. 已有同邮箱账户、且本次仍读同一个邮箱时走**快速重连**：注册只覆盖内存
+///    覆盖层，不联网探测，connect 立刻返回。宿主必须等 connect 返回才建工作台
+///    tab，所以这里省下的 1-2 秒直接变成 tab 的打开速度；凭据/租户是否仍然
+///    可用交给 core 的同步 worker，失败以账户状态（`syncError`）在 tab 里呈现；
+/// 2. 首次建号或改了读取的邮箱时 `add_graph_app_account` 幂等建号/重新登记
+///    （它会联网探测租户与邮箱，secret 错误或租户不可达在这里直接失败，
+///    不建「空壳」账户）；
+/// 3. client secret **从不落盘**：调用被包在 `graph_scope(true)`（只进内存）里，
 ///    core 对 `Slot::GraphApp` 的 `store` 只写内存覆盖层，持久化保管里不会出现
 ///    宿主的注册信息——不存在「先落盘、事后删除」的窗口，进程被杀也不留副本；
-/// 3. 会话表 + 绑定 + 等文件夹发现 + 后台首拉。
+/// 4. 会话表 + 绑定；快速重连接着就返回（文件夹发现与首拉交给后台），
+///    新账户仍先等文件夹出现再返回。
 ///
 /// 复用向导/迁移账户（同邮箱已有账户、持久化保管里本来就有它自己的注册）时，
 /// 宿主的 secret 只覆盖在内存层，用户自己持久化的那份原样保留；`disconnect`
@@ -319,41 +381,62 @@ fn connect_graph(app: &Arc<App>, handle: &EngineHandle, spec: &crate::hostconn::
         .block_on(core.list_accounts())
         .map_err(|error| core_error("读取账户失败", error))?;
     let existing = match_account(&accounts, &spec.account.email);
-    // 重新登记前的内存覆盖项：登记失败时还原，不让失败的尝试改动现有状态。
-    let previous_overlay = existing.and_then(|id| handle.credentials().overlay_get(id, Slot::GraphApp));
 
     let args = graph_app_args(spec);
     let registration = graph_registration_json(&args);
-    let added = {
-        // 作用域只包住 core 调用（探测 + 登记），返回即释放闸门。
-        let _scope = handle.credentials().graph_scope(true);
-        app.rt.block_on(core.add_graph_app_account(args))
-    };
-    let account = match added {
-        Ok(account) => account,
-        Err(error) => {
-            if let Some(id) = existing {
+    // 快速重连判定必须赶在 `args` 被移动前算完（要读 core 的账户配置）。
+    let reconnect = existing.filter(|id| graph_same_mailbox(app, core, *id, &args));
+
+    let account_id = match reconnect {
+        Some(account_id) => {
+            // 宿主重新打开已有连接：注册只进内存覆盖层，不联网探测——宿主在
+            // connect 返回后才建 tab，这一步的联网成本会原样变成 tab 延迟。
+            handle
+                .credentials()
+                .adopt_host(account_id, Slot::GraphApp, &registration, false);
+            // 断开时被切到「仅手动检查」；重连恢复自动同步。
+            let _ = app
+                .rt
+                .block_on(core.set_account_check_interval(account_id, CheckInterval::App));
+            account_id
+        }
+        None => {
+            // 重新登记前的内存覆盖项：登记失败时还原，不让失败的尝试改动现有状态。
+            let previous_overlay =
+                existing.and_then(|id| handle.credentials().overlay_get(id, Slot::GraphApp));
+            let added = {
+                // 作用域只包住 core 调用（探测 + 登记），返回即释放闸门。
+                let _scope = handle.credentials().graph_scope(true);
+                app.rt.block_on(core.add_graph_app_account(args))
+            };
+            let account = match added {
+                Ok(account) => account,
+                Err(error) => {
+                    if let Some(id) = existing {
+                        handle
+                            .credentials()
+                            .restore_overlay(id, Slot::GraphApp, previous_overlay);
+                    }
+                    return Err(super::add_error("连接失败", error));
+                }
+            };
+            let account_id = account.id;
+            // 正常情况下 core 的 store 已经把注册放进了覆盖层；万一没有（core 改了
+            // 存储时机），兜底放一份——只进内存，不删也不写持久化。
+            if !handle.credentials().has_overlay(account_id, Slot::GraphApp) {
                 handle
                     .credentials()
-                    .restore_overlay(id, Slot::GraphApp, previous_overlay);
+                    .adopt_host(account_id, Slot::GraphApp, &registration, false);
             }
-            return Err(super::add_error("连接失败", error));
+            if existing.is_some() {
+                // 断开时被切到「仅手动检查」；重连恢复自动同步。
+                let _ = app
+                    .rt
+                    .block_on(core.set_account_check_interval(account_id, CheckInterval::App));
+            }
+            account_id
         }
     };
-    let account_id = account.id;
-    // 正常情况下 core 的 store 已经把注册放进了覆盖层；万一没有（core 改了
-    // 存储时机），兜底放一份——只进内存，不删也不写持久化。
-    if !handle.credentials().has_overlay(account_id, Slot::GraphApp) {
-        handle
-            .credentials()
-            .adopt_host(account_id, Slot::GraphApp, &registration, false);
-    }
-    if existing.is_some() {
-        // 断开时被切到「仅手动检查」；重连恢复自动同步。
-        let _ = app
-            .rt
-            .block_on(core.set_account_check_interval(account_id, CheckInterval::App));
-    }
 
     {
         let mut sessions = app
@@ -373,11 +456,14 @@ fn connect_graph(app: &Arc<App>, handle: &EngineHandle, spec: &crate::hostconn::
         );
     }
     link_account(app, &spec.connection_id, account_id);
-    wait_for_folders(app, handle, account_id);
-
-    // 后台首拉：不阻塞 connect 返回；core 的 actor 负责后续轮询。
-    {
-        let core = core.clone();
+    if reconnect.is_some() {
+        // 快速重连：本地已有文件夹，发现与首拉都交给后台，connect 不等网络。
+        kick_after_connect(app, handle, account_id);
+    } else {
+        // 新账户：先等文件夹落地再返回，tab 一打开就能看到收件箱结构。
+        wait_for_folders(app, handle, account_id);
+        // 后台首拉：不阻塞 connect 返回；core 的 actor 负责后续轮询。
+        let core = handle.core().clone();
         app.rt.spawn(async move {
             let _ = core.sync_accounts(Some(&[account_id])).await;
         });
@@ -615,7 +701,7 @@ pub fn connect(app: &Arc<App>, handle: &EngineHandle, params: &Value) -> RpcResu
 
     // 后台首拉：不阻塞 connect 返回；core 的 actor 负责后续轮询/IDLE。
     {
-        let core = core.clone();
+        let core = handle.core().clone();
         app.rt.spawn(async move {
             let _ = core.sync_accounts(Some(&[account_id])).await;
         });
@@ -904,6 +990,46 @@ mod tests {
         };
         assert_eq!(lookup("alice@example.com"), Some(7));
         assert_eq!(lookup("bob@example.com"), None);
+    }
+
+    #[test]
+    fn graph_reconnect_fast_path_needs_graph_and_the_same_mailbox() {
+        let account = "Owner.Mailbox";
+        // 大小写不同的同一邮箱算同一个邮箱（宿主表单不保证大小写一致）
+        assert!(graph_mailbox_matches(
+            MailProtocol::Graph,
+            account,
+            "owner.mailbox"
+        ));
+        // 换了邮箱：必须走 add（core 会拦下指向另一个用户的邮箱）
+        assert!(!graph_mailbox_matches(
+            MailProtocol::Graph,
+            account,
+            "another.mailbox"
+        ));
+        // 同邮箱的 IMAP 账户不能被 Graph 注册覆盖
+        assert!(!graph_mailbox_matches(
+            MailProtocol::Imap,
+            account,
+            "owner.mailbox"
+        ));
+    }
+
+    #[test]
+    fn requested_graph_mailbox_falls_back_to_the_email() {
+        let address = "owner.mailbox";
+        let mut args = AddGraphAppAccountArgs {
+            email: address.into(),
+            display_name: None,
+            mailbox: String::new(),
+            tenant_id: "common".into(),
+            client_id: "client".into(),
+            client_secret: "secret".into(),
+        };
+        assert_eq!(requested_graph_mailbox(&args), address);
+        // 填了 mailbox 就按它（去掉两侧空白）
+        args.mailbox = "  shared.mailbox  ".into();
+        assert_eq!(requested_graph_mailbox(&args), "shared.mailbox");
     }
 
     #[test]

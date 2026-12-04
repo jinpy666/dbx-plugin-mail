@@ -125,11 +125,15 @@
 在 **DBX 宿主连接管理器**里也能创建、测试、连接、断开邮件账户
 （`connection-provider` 贡献点，表单字段与插件内 `account/add` 参数对齐）：
 
-- **账户类型 `kind`**：`imap`（IMAP/SMTP 服务器，含 host/port/加密/用户名/密码）。
-  `graph` 需要浏览器授权，宿主生命周期没有交互界面，`connection/connect` 会明确
-  返回 `-32004` 并提示在插件向导里添加。
+- **账户类型 `kind`**：`imap`（IMAP/SMTP 服务器，含 host/port/加密/用户名/密码）、
+  `pop3`、`jmap`、`graph`。`graph` 只接纯后台（`auth_mode=app`，Azure 应用的
+  client credentials）；浏览器授权在插件向导里完成，宿主生命周期遇到
+  `auth_mode=browser` 会返回 `-32004` 并提示改授权方式。
 - **生命周期**：`connection/test` 做 IMAP/SMTP 探测（与引擎无关）；`connection/connect`
-  以邮箱幂等建号（同邮箱复用 core 账户，只刷新凭据），等待文件夹出现后后台首拉；
+  以邮箱幂等建号（同邮箱复用 core 账户，只刷新凭据）。**connect 不等网络**：宿主必须等
+  connect 返回才建工作台 tab，因此已有账户的重连只把凭据/注册放进内存覆盖层就返回，
+  凭据校验、文件夹发现与首拉都在后台跑（失败以账户状态 `syncError` 在 tab 里呈现）；
+  只有首次建号或改了读取的邮箱才在 connect 里联网探测（首次建号仍等文件夹落地后返回）。
   `connection/disconnect` 解除绑定并把账户切到「仅手动检查」，账户与本地缓存保留。
 - **绑定表**：`connectionId → core accountId` 存在
   `<plugin-data>/engine/host-links.json`（不含凭据），`account/byConnection` 与

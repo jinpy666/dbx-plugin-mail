@@ -275,7 +275,9 @@ export const useMail = create<MailState>((set, get) => ({
       void get().loadSavedSearches()
       // B2：稍后处理三区块徽标（legacy 无此接口时静默为 0）
       void get().loadLaterCounts()
-      await get().loadList(true)
+      // 列表在 ready 之后拉：工作台骨架先出来，列表到自己就位再填
+      // （loadingList 自带骨架态），别让首屏等一次列表查询。
+      void get().loadList(true)
     } catch (error) {
       set({ ready: true, error: error instanceof Error ? error.message : String(error) })
     }

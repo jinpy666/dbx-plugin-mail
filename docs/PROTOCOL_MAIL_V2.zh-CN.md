@@ -451,7 +451,7 @@ manifest `io.dbx.mail.connection` 的表单契约（字段 key 全部向后兼�
 | `account/exportMail\|importPreview\|import` | core `export_account_mail`（仅 POP3/本地）、`mail_import::scan_folder`+`import_mail`（Thunderbird/Apple/Outlook/mbox/备份，两阶段）、`import_account_configs` |
 | `calendar/*`（19 方法） | connections 三源（CalDAV 同步；Google/Microsoft/Teams 复用 oauth begin/poll 形状）、list/save/default、events（core 已展开重复实例）、eventSave/Delete、rsvp/invitationAdd/invitation、sync、settings（邀请策略）；重复规则/事件提醒/日历改名删除为显式降级 |
 | `contact/*`（17 方法） | CardDAV 同步（google 两段式 pending+connectStatus）、list/save/delete、suggest/autocomplete、photo、vCard importPreview/import/export、resolve（revision 乐观锁）、addressbooks、clearSuggestions |
-| `ai/*` | AI 生成由 **DBX 内置 AI** 完成（前端 `host.ai.listModels` / `host.ai.generateText`，清单权限 `host.ai`）；sidecar 不再保存地址/密钥、不再外发。保留 `ai/status {available,privacy}`、`ai/privacySet {allow}`；生成拆两步：`ai/prepare {kind,...}` → `{prompt,state}`（kind = summarize/quickReplies/draft/rewrite/answer/signature/learnVoice/command/ask/planAutomation），`ai/complete {kind,raw,state}` → 旧 `ai/*` 同形结果。隐私开关为插件侧布尔（`ai-privacy.json`，默认关），关闭时以 `AI_PRIVACY_DISABLED` 前缀 -32000；无模型由前端以 `AI_NOT_CONFIGURED` 提示。`ask` 为单轮 RAG（保留种子检索与引用，不再多轮工具检索）；`usage` 移除（宿主不返回 token）；翻译的 `model` 服务随直连 AI 移除，保留 DeepL / LibreTranslate |
+| `ai/*` | AI 生成由 **DBX 内置 AI** 完成（前端 `host.ai.listModels` / `host.ai.generateText`，清单权限 `host.ai`）；sidecar 不再保存地址/密钥、不再外发。保留 `ai/status {available,privacy}`、`ai/privacySet {allow}`；生成拆两步：`ai/prepare {kind,...}` → `{prompt,state}`（kind = summarize/quickReplies/draft/rewrite/answer/signature/learnVoice/command/ask/planAutomation），`ai/complete {kind,raw,state}` → 旧 `ai/*` 同形结果（`draft` 额外返回 `subject/to/cc/bcc`，其中地址只保留本地候选白名单内的收件人；`prepare` 接受前端解析后的 `locale`，摘要/起草等生成语言跟随界面语言）。隐私开关为插件侧布尔（`ai-privacy.json`，默认关），关闭时以 `AI_PRIVACY_DISABLED` 前缀 -32000；无模型由前端以 `AI_NOT_CONFIGURED` 提示。`ask` 为单轮 RAG（保留种子检索与引用，不再多轮工具检索）；`usage` 移除（宿主不返回 token）；翻译的 `model` 服务随直连 AI 移除，保留 DeepL / LibreTranslate |
 | `translation/*`（6 方法） | 独立翻译域：settings/key（deepl/libretranslate，密钥只写不读；`model` 服务已随直连 AI 移除，设置时返回 -32602）/targets/offer（本地检测零外发）/translate（core 净化管线 HTML） |
 | `files/*`（8 方法） | JMAP/WebDAV 存储域（core FilesService）：capabilities/list/search（附件 FTS）/download/upload/offlineSet；-32006 过大、-32007 无链接服务；legacy -32004 |
 | `link/*`（3 方法） | core `links`：list/add（Nextcloud 应用密码直连）/remove/share（≤5GB） |
@@ -520,13 +520,19 @@ W4-E 新增工具（均默认引擎专属，legacy 返回 `-32004`）：
   「发信未测试（未配置 SMTP）」；SMTP 独立凭据（`smtp_username` config /
   `smtp_password` secret）非空时用独立凭据探测发信。POP3/JMAP 没有
   IMAP 探测通道，返回引导文案（凭据校验在 `connection/connect` 建号时完成）。
-- `connection/connect` 的 Graph 分支：`auth_mode=app`（纯后台）走 core
-  `add_graph_app_account`（幂等：同邮箱 Graph 账户原地重新登记，保留缓存与已读状态；
+- `connection/connect` 的 Graph 分支：`auth_mode=app`（纯后台）默认走**快速重连**——
+  同邮箱已有 Graph 账户且本次读的还是同一个邮箱时，注册只覆盖内存覆盖层并立刻返回，
+  联网校验与文件夹发现交给后台（宿主必须等 connect 返回才建工作台 tab，探测会让 tab
+  晚 1-2 秒出现；凭据失效以 `account/state` 的 `syncError` 在 tab 里呈现）。首次建号、
+  改了读取的邮箱（core 会拒绝指向另一个用户的邮箱）、或同邮箱账户不是 Graph 时才走
+  core `add_graph_app_account`（幂等：同邮箱 Graph 账户原地重新登记，保留缓存与已读状态；
   联网探测，secret 错误直接失败且不建账户），client secret 只放内存覆盖层
   （`Slot::GraphApp` 注册 JSON；core 调用被包在「只进内存」写入作用域里，宿主的
   注册信息从不落盘，崩溃/被杀也无副本；复用向导/迁移账户时它们自己持久化的注册
   原样保留，断开后账户回落到自己的注册，所以断开对这类账户**不等于撤销访问**，
-  `connection/disconnect` 的响应会带说明）；
+  `connection/disconnect` 的响应会带说明）。
+  快速重连不等文件夹发现：`connect` 返回后由后台线程等首轮文件夹（上限 10s）再触发
+  首拉；首次建号仍等文件夹落地后才返回。
   `auth_mode=browser` 返回 `-32004`——宿主连接生命周期里没有浏览器交互，授权在
   插件工作台里用 `account/oauthBegin` 完成。
 
