@@ -129,8 +129,10 @@ pub fn parse(raw: &[u8], ctx: &ParseContext) -> Option<Parsed> {
         // 内嵌图片转 data URL，供 HTML 内的 cid: 引用
         if is_image && !cid.is_empty() && contents.len() <= INLINE_PART_LIMIT && inline_budget >= contents.len() {
             let encoded = base64::engine::general_purpose::STANDARD.encode(contents);
-            cid_images.push((cid.clone(), format!("data:{mime};base64,{encoded}")));
-            inline_budget -= contents.len();
+            if let Some(data_url) = image_data_url(&mime, &encoded) {
+                cid_images.push((cid.clone(), data_url));
+                inline_budget -= contents.len();
+            }
         }
 
         attachments.push(Attachment {
@@ -358,6 +360,28 @@ fn fallback_name(mime: &str, index: usize) -> String {
     format!("附件-{}.{ext}", index + 1)
 }
 
+/// 合成内嵌图片的 data URL。类型会原样写进 HTML 属性，所以只接受纯
+/// media type（`image/<token>`，无引号/尖括号/参数）：发件人的
+/// `Content-Type: image/png"><svg onload=…` 之类不能借这里拼出标记。
+/// 不合法就返回 None，该部件退回普通附件，不进正文。
+fn image_data_url(mime: &str, encoded: &str) -> Option<String> {
+    let mime = mime.trim().to_ascii_lowercase();
+    let (ty, sub) = mime.split_once('/')?;
+    if ty != "image" || sub.is_empty() || !sub.bytes().all(is_media_token_byte) {
+        return None;
+    }
+    Some(format!("data:{mime};base64,{encoded}"))
+}
+
+/// RFC 2045 token 的字节集（可见 ASCII 去掉分隔符）。
+fn is_media_token_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric()
+        || matches!(
+            byte,
+            b'!' | b'#' | b'$' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'
+        )
+}
+
 /// 把 HTML 里的 cid: 引用替换成 data URL
 fn inline_cid(html: &str, images: &[(String, String)]) -> String {
     let mut output = String::with_capacity(html.len());
@@ -549,6 +573,62 @@ Message-ID: <m1@example.com>\r\n\
         assert_eq!(name, "report.pdf");
         assert_eq!(mime, "application/pdf");
         assert!(!bytes.is_empty());
+    }
+
+    #[test]
+    fn inline_image_data_url_keeps_only_plain_image_types() {
+        assert_eq!(
+            image_data_url("IMAGE/PNG", "AA==").as_deref(),
+            Some("data:image/png;base64,AA==")
+        );
+        assert!(image_data_url("image/svg+xml", "AA==").is_some());
+        assert!(image_data_url("image/x-icon", "AA==").is_some());
+        for crafted in [
+            "image/png\"><svg onload=alert(1)>",
+            "image/png\" onerror=\"x",
+            "image/png; charset=utf-8",
+            "image/png/more",
+            "image/",
+            "text/html",
+        ] {
+            assert!(image_data_url(crafted, "AA==").is_none(), "{crafted}");
+        }
+    }
+
+    #[test]
+    fn crafted_content_type_never_reaches_the_inlined_body() {
+        // 发件人把标记塞进 Content-Type 的 subtype；不能借 data: URL 拼进正文。
+        let raw = b"From: attacker@example.com\r\n\
+To: bob@example.com\r\n\
+Subject: x\r\n\
+Content-Type: multipart/related; boundary=\"r1\"\r\n\
+\r\n\
+--r1\r\n\
+Content-Type: text/html; charset=utf-8\r\n\
+\r\n\
+<img src=\"cid:img1\">\r\n\
+--r1\r\n\
+Content-Type: image/png\"><svg onload=alert(1)>\r\n\
+Content-ID: <img1>\r\n\
+Content-Transfer-Encoding: base64\r\n\
+\r\n\
+iVBORw0KGgo=\r\n\
+--r1--\r\n";
+        let parsed = parse(raw, &context()).expect("邮件应可解析");
+        let img = parsed
+            .attachments
+            .iter()
+            .find(|item| item.content_id == "img1")
+            .expect("内嵌图片应列为附件");
+        // mail-parser 把 subtype 截成 `>`（`image/>`）：不是合法 token，
+        // 所以不内联，正文保留 cid 引用，绝不会出现 data: 形式的注入面。
+        assert!(
+            image_data_url(&img.mime, "AA==").is_none(),
+            "{:?}",
+            img.mime
+        );
+        assert!(!parsed.html.contains("data:image"), "{}", parsed.html);
+        assert!(parsed.html.contains("cid:img1"), "{}", parsed.html);
     }
 
     #[test]

@@ -8,6 +8,7 @@
 | --- | --- |
 | `0001-resume-account-public.patch` | `Core::resume_account` 提升为 `pub`，旧库账户迁移后清 `needs_reauth` 并启动同步（上游无公开等价 API） |
 | `0002-find-by-mailbox-null-email.patch` | 「本地邮件」账户行 email 为 NULL；`find_by_mailbox` 读 `Option<String>`，避免该行在场时 `add_account_password` 永久失败（W9-K1，dbx-mail#K1） |
+| `0005-safe-attachment-filename.patch` | 回填上游 `9bfc88a0`/`2ddc302a`：`safe_filename` 套用 Windows 规则（`:` 盘符、保留设备名）、按字节截断，落盘前断言仍在附件目录内（pin 仍是 9d738e3） |
 
 ## 新增补丁的流程
 
@@ -61,6 +62,36 @@ IMAP + XOAUTH2（委派令牌），Exchange 的 IMAP/SMTP 不接受应用令牌�
    草稿）。不要去掉，也不要把服务器草稿的删除挪到 `finish_sent` 之后。
 5. **`search/server.rs`**：Graph 表达不了的搜索条件必须**放宽**（`Part::unsearchable`），
    不要为了精确而发 Graph KQL 不支持的属性（`$search` 对未列出的属性行为不定）。
+
+## 0005：安全回填（pin 保持 9d738e3）
+
+上游 `v0.1.0-beta.1`（`2e1f2305`）修了两个附件缓存文件名问题，我们只把这一块
+回填进 vendor，不整体升级（其余安全修复在它们的 Slint/blitz 渲染器和
+`sanitize_html` 里，我们的读者是浏览器 + DOMPurify，不适用）：
+
+- 原 `safe_filename` 只替换 `/ \ NUL`；Windows 上 `dir.join("C:x")` 会丢掉目录，
+  发件人可控的名字能写穿附件缓存（`Core::get_attachment` 的落盘路径，上游 high）。
+- 名称按 200 字符而非字节截断；CJK 长名在 APFS 255 字节上限下会 `ENAMETOOLONG`。
+
+现在按字节截断（保留 ≤16 字节扩展名）、去首尾点/空格、给 `CON`/`NUL`/`COM1` 等
+Windows 保留名加前缀，并在写盘前断言 `path.parent() == dir`（不满足就报错）。
+附上游同款 7 个单测（`safe_filename_tests`）。
+
+## 下次整体升级（→ 2e1f2305 / beta.1）的实测结论
+
+- 在 `2e1f2305` 上 `git apply --check`：`0001`/`0002`/`0004` 通过，**`0003` 三处冲突**
+  （`db/migrations.rs`、`lib.rs` 的 `graph_token_with_consent` 段——上游把它重构成
+  `graph_token_with_consents`、`sync/engine.rs:475`）。
+- **迁移号已撞车**：上游 `080_server_rule_mirrors.sql` 与我们 `080_graph_app_only.sql`
+  同为 080，正是上面第 1 条预警的情形。已安装库的 `user_version` 停在 80，重排方向应是
+  **保留我们的 Graph 迁移在 80、把上游的重命名成 `081_server_rule_mirrors.sql`**
+  并同步改 `include_str!` 与注册顺序、更新 `scripts/vendor-flectar.sh` 的守卫；
+  否则老库会跳过新迁移（或重复跑 Graph 重建）。
+- 上游新增公共 API 只有 `Core::allow_rules_on_server(account_id, open_url)`；它只在
+  `(Gmail, MailProtocol::Gmail)` 与 `(Microsoft, MailProtocol::Imap)` 生效，
+  我们 Gmail 走 IMAP、微软走 Graph，**暂无触发路径**，升级时可先只同步类型枚举
+  （`ServerRulesState::{Allow,Changed,Alongside}`、`RuleHereWhy::{Text,Address,Combined,Size,Order}`、
+  `ServerRulesAnswer::RunAlongside`）。
 
 补丁不碰的约束：`graphmail/endpoints.rs` 的端点覆盖仅在 debug 构建且显式设置
 `DBX_MAIL_TEST_ENDPOINTS=1` 时生效，release 构建永远只连微软固定端点——不要放宽。

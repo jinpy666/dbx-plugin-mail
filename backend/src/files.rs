@@ -354,24 +354,100 @@ fn unique_path(dir: &Path, name: &str) -> PathBuf {
     dir.join(format!("{stem}-{}{ext}", chrono::Utc::now().timestamp()))
 }
 
-/// 文件名净化：去掉路径分隔符与控制字符
+/// 单段文件名上限（字节）。ext4/APFS 单名 255 字节、NTFS 255 个 UTF-16 单元，
+/// 留出 `unique_path` 追加的 ` (12)` 后缀与点分扩展名的余量。
+const MAX_FILENAME_BYTES: usize = 200;
+
+/// 文件名净化：落盘前只留单段、去掉路径分隔符/控制字符/双向控制符，
+/// 按字节截断（保留 ≤16 字节的扩展名），并避开 Windows 保留设备名。
+///
+/// 发件人可控的名字会原样进 `dir.join(...)` 与 `Content-Disposition`，
+/// 所以这里同时在所有平台套用 Windows 规则（`:` 会让 Windows 上的
+/// `join("C:x")` 丢掉目录），这样才能保证落盘只发生在目标目录内。
 pub fn sanitize_filename(name: &str) -> String {
     let cleaned: String = name
         .chars()
         .map(|ch| {
-            if matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || ch.is_control() {
+            if matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+                || ch.is_control()
+                || is_bidi_control(ch)
+            {
                 '_'
             } else {
                 ch
             }
         })
         .collect();
-    let trimmed = cleaned.trim().trim_matches('.').to_string();
-    if trimmed.is_empty() {
-        "attachment.bin".into()
+    let base = trim_filename_edges(&cleaned);
+    // 截断可能重新暴露出结尾的点/空格，再修剪一次。
+    let base = trim_filename_edges(&truncate_filename(&base, MAX_FILENAME_BYTES));
+    if is_reserved_device_name(&base) {
+        format!("_{base}")
     } else {
-        trimmed.chars().take(140).collect()
+        base
     }
+}
+
+/// 双向控制符（U+202A–U+202E、U+2066–U+2069 及 U+200E/U+200F）：可让
+/// `invoice\u{202E}gnp.exe` 在界面上显示成 `invoiceexe.png`，一律替换掉。
+fn is_bidi_control(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
+/// 去首尾空白与点（Windows 会静默丢弃），空名回退到固定名字。
+fn trim_filename_edges(name: &str) -> String {
+    let trimmed = name.trim_matches(['.', ' ']);
+    if trimmed.is_empty() {
+        "attachment.bin".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// 按字符边界截到 `max` 字节内；扩展名（≤16 字节）尽量保留，文件名仍能
+/// 交给对应应用打开。
+fn truncate_filename(name: &str, max: usize) -> String {
+    if name.len() <= max {
+        return name.to_owned();
+    }
+    match name.rfind('.') {
+        Some(dot) if name.len() - dot <= 16 => {
+            let (stem, extension) = name.split_at(dot);
+            let stem = &stem[..stem.floor_char_boundary(max - extension.len())];
+            format!("{stem}{extension}")
+        }
+        _ => name[..name.floor_char_boundary(max)].to_owned(),
+    }
+}
+
+/// Windows 保留设备名（`CON`、`NUL`、`COM1`…）带扩展名也无法创建，加前缀。
+fn is_reserved_device_name(name: &str) -> bool {
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or(name)
+        .trim_end_matches(' ')
+        .to_ascii_uppercase();
+    if matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) {
+        return true;
+    }
+    let Some(port) = stem
+        .strip_prefix("COM")
+        .or_else(|| stem.strip_prefix("LPT"))
+    else {
+        return false;
+    };
+    let mut digits = port.chars();
+    matches!(
+        (digits.next(), digits.next()),
+        (Some('1'..='9' | '¹' | '²' | '³'), None)
+    )
 }
 
 /// 按扩展名猜 MIME
@@ -409,4 +485,45 @@ pub fn guess_mime(name: &str) -> String {
         _ => "application/octet-stream",
     }
     .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sanitize_filename;
+
+    #[test]
+    fn keeps_filenames_one_component() {
+        for name in ["../etc/passwd", "..\\..\\x.dll", "C:evil.exe", "a/b"] {
+            let safe = sanitize_filename(name);
+            assert!(!safe.contains(['/', '\\', ':']), "{name} -> {safe}");
+            assert!(!safe.starts_with(".."), "{name} -> {safe}");
+        }
+    }
+
+    #[test]
+    fn strips_bidi_controls_that_disguise_extensions() {
+        let safe = sanitize_filename("invoice\u{202E}gnp.exe");
+        assert!(!safe.contains('\u{202E}'), "{safe}");
+        assert!(safe.ends_with(".exe"), "{safe}");
+    }
+
+    #[test]
+    fn caps_bytes_and_keeps_the_extension() {
+        let safe = sanitize_filename(&format!("{}.pdf", "資料".repeat(100)));
+        assert!(safe.len() <= 200, "{safe} is {} bytes", safe.len());
+        assert!(safe.ends_with(".pdf"), "{safe}");
+    }
+
+    #[test]
+    fn defuses_windows_reserved_device_names() {
+        assert_eq!(sanitize_filename("NUL.pdf"), "_NUL.pdf");
+        assert_eq!(sanitize_filename("con"), "_con");
+    }
+
+    #[test]
+    fn ordinary_names_pass_through() {
+        assert_eq!(sanitize_filename(" report.pdf "), "report.pdf");
+        assert_eq!(sanitize_filename("..."), "attachment.bin");
+        assert_eq!(sanitize_filename(""), "attachment.bin");
+    }
 }

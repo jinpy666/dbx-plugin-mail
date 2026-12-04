@@ -12,5 +12,6 @@ scripts/vendor-patches/ 下的本地补丁（重新 vendoring 会按序重放；
 - `0002-find-by-mailbox-null-email.patch`：flectar-mail-core: find_by_mailbox tolerates the local-mail row (NULL email)
 - `0003-graph-app-only-protocol.patch`：flectar-mail-core: Microsoft Graph application (client_credentials) mail protocol — changes to upstream files
 - `0004-graph-app-only-new-files.patch`：flectar-mail-core: Microsoft Graph application mail — new files (REST client, sync actor, migration 078)
+- `0005-safe-attachment-filename.patch`：flectar-mail-core: attachment cache names stay one safe component（回填上游 9bfc88a0 / 2ddc302a）
 
 补丁细节与「核对过但无需补丁」的路径见 `scripts/vendor-patches/README.md`。
