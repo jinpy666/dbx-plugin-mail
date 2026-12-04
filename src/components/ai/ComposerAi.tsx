@@ -25,30 +25,70 @@ import {
   aiStatus,
   isAiUnavailable,
   REWRITE_MODES,
+  type AiDraftResult,
   type QuickReply,
 } from '../../lib/rpc/ai'
+
+/** 审查面板可回填到撰写器的字段（由 Composer 负责实际写入）。 */
+export interface ComposerDraftFields {
+  subject?: string
+  to?: string[]
+  cc?: string[]
+  bcc?: string[]
+  body?: string
+}
 
 export interface ComposerAiProps {
   locale: string
   /** 回复场景传会话 id：启用「快速回复」与草稿上下文 */
-  threadId?: number
+  threadId?: string
+  /** 草稿上下文：账户 / 发件身份 / 是否已有签名 */
+  accountId?: number
+  selfEmail?: string
+  senderName?: string
+  hasSignature?: boolean
+  /** 撰写器当前字段（用于判断草稿是否会覆盖已有内容） */
+  current: { subject: string; to: string; cc: string; bcc: string }
   /** 当前选中的正文文本（改写对象）；无选中时改写整段由集成者兜底 */
   getSelection: () => string
-  /** 把生成的文本插入正文末尾（起草/快速回复） */
+  /** 把生成的文本插入正文末尾（快速回复） */
   onInsert: (text: string) => void
   /** 用生成的文本替换选中文本（改写） */
   onReplaceSelection: (text: string) => void
+  /** 用户确认后把选中字段写回撰写器（正文由 Composer 插到顶部） */
+  onApplyDraft: (fields: ComposerDraftFields) => void
 }
 
-type Panel = 'none' | 'draft' | 'rewrite' | 'quick'
+type Panel = 'none' | 'draft' | 'review' | 'rewrite' | 'quick'
+type DraftField = 'subject' | 'to' | 'cc' | 'bcc' | 'body'
 
-export function ComposerAi({ locale, threadId, getSelection, onInsert, onReplaceSelection }: ComposerAiProps) {
+export function ComposerAi({
+  locale,
+  threadId,
+  accountId,
+  selfEmail,
+  senderName,
+  hasSignature,
+  current,
+  getSelection,
+  onInsert,
+  onReplaceSelection,
+  onApplyDraft,
+}: ComposerAiProps) {
   const [open, setOpen] = useState(false)
   const [panel, setPanel] = useState<Panel>('none')
   const [prompt, setPrompt] = useState('')
   const [busy, setBusy] = useState(false)
   const [enabled, setEnabled] = useState<boolean | null>(null)
   const [replies, setReplies] = useState<QuickReply[]>([])
+  const [review, setReview] = useState<AiDraftResult | null>(null)
+  const [selected, setSelected] = useState<Record<DraftField, boolean>>({
+    subject: false,
+    to: false,
+    cc: false,
+    bcc: false,
+    body: false,
+  })
   const rootRef = useRef<HTMLDivElement | null>(null)
 
   useEffect(() => {
@@ -94,11 +134,24 @@ export function ComposerAi({ locale, threadId, getSelection, onInsert, onReplace
     run(async () => {
       const wanted = prompt.trim()
       if (!wanted) return
-      const result = await aiDraft({ prompt: wanted, threadId })
-      onInsert(result.text)
-      setPrompt('')
-      setOpen(false)
-      setPanel('none')
+      const result = await aiDraft({
+        prompt: wanted,
+        threadId,
+        accountId,
+        selfEmail,
+        senderName,
+        hasSignature,
+      })
+      // 生成后先给用户确认：不直接插入，默认勾选撰写器里还空着的字段。
+      setReview(result)
+      setSelected({
+        subject: result.subject.trim() !== '' && !current.subject.trim(),
+        to: result.to.length > 0 && !current.to.trim(),
+        cc: result.cc.length > 0 && !current.cc.trim(),
+        bcc: result.bcc.length > 0 && !current.bcc.trim(),
+        body: result.text.trim() !== '',
+      })
+      setPanel('review')
     })
 
   const rewrite = (mode: (typeof REWRITE_MODES)[number]) =>
@@ -118,6 +171,77 @@ export function ComposerAi({ locale, threadId, getSelection, onInsert, onReplace
       setReplies(result.items)
       setPanel('quick')
     })
+
+  // 审查行：空字段显示为禁用行；已有内容的字段默认不勾选并提示会被覆盖。
+  const previewValue = (value: string): string => {
+    const flat = value.replace(/\s+/g, ' ').trim()
+    return flat.length > 90 ? `${flat.slice(0, 90)}…` : flat
+  }
+  const rows: Array<{ field: DraftField; label: string; value: string; empty: boolean; overwrite: boolean }> = review
+    ? [
+        {
+          field: 'subject',
+          label: t(locale, 'ai.draft.fieldSubject'),
+          value: review.subject,
+          empty: !review.subject.trim(),
+          overwrite: current.subject.trim() !== '',
+        },
+        {
+          field: 'to',
+          label: t(locale, 'ai.draft.fieldTo'),
+          value: review.to.join(', '),
+          empty: review.to.length === 0,
+          overwrite: current.to.trim() !== '',
+        },
+        {
+          field: 'cc',
+          label: t(locale, 'ai.draft.ccLabel'),
+          value: review.cc.join(', '),
+          empty: review.cc.length === 0,
+          overwrite: current.cc.trim() !== '',
+        },
+        {
+          field: 'bcc',
+          label: t(locale, 'ai.draft.bccLabel'),
+          value: review.bcc.join(', '),
+          empty: review.bcc.length === 0,
+          overwrite: current.bcc.trim() !== '',
+        },
+        {
+          field: 'body',
+          label: t(locale, 'ai.draft.bodyLabel'),
+          value: review.text,
+          empty: !review.text.trim(),
+          overwrite: false,
+        },
+      ]
+    : []
+  const anySelected = rows.some((row) => !row.empty && selected[row.field])
+
+  const applyReview = () => {
+    if (!review) return
+    const fields: ComposerDraftFields = {}
+    if (selected.subject && review.subject.trim()) fields.subject = review.subject.trim()
+    if (selected.to && review.to.length > 0) fields.to = review.to
+    if (selected.cc && review.cc.length > 0) fields.cc = review.cc
+    if (selected.bcc && review.bcc.length > 0) fields.bcc = review.bcc
+    if (selected.body && review.text.trim()) fields.body = review.text
+    if (Object.keys(fields).length === 0) {
+      toast.error(t(locale, 'ai.draft.nothingSelected'))
+      return
+    }
+    onApplyDraft(fields)
+    toast.success(t(locale, 'ai.draft.applied'))
+    setReview(null)
+    setPrompt('')
+    setOpen(false)
+    setPanel('none')
+  }
+
+  const cancelReview = () => {
+    setReview(null)
+    setPanel('none')
+  }
 
   const disabled = enabled === false
 
@@ -170,6 +294,43 @@ export function ComposerAi({ locale, threadId, getSelection, onInsert, onReplace
               <button className="btn btn-primary" disabled={!prompt.trim() || busy} onClick={() => void draft()}>
                 {t(locale, 'ai.draft')}
               </button>
+            </div>
+          ) : null}
+
+          {panel === 'review' && review ? (
+            <div className="ai-draft-review" data-test="ai-draft-review">
+              <div className="ai-draft-review-title">{t(locale, 'ai.draft.review')}</div>
+              <div className="ai-draft-review-list">
+                {rows.map((row) => (
+                  <label
+                    key={row.field}
+                    className={`ai-draft-review-row${row.empty ? ' is-empty' : ''}`}
+                    title={row.value}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={!row.empty && selected[row.field]}
+                      disabled={row.empty || busy}
+                      onChange={(event) =>
+                        setSelected((prev) => ({ ...prev, [row.field]: event.target.checked }))
+                      }
+                    />
+                    <span className="ai-draft-review-label">{row.label}</span>
+                    <span className="ai-draft-review-value">{row.empty ? '—' : previewValue(row.value)}</span>
+                    {!row.empty && row.overwrite ? (
+                      <span className="ai-draft-review-warn">{t(locale, 'ai.draft.overwrite')}</span>
+                    ) : null}
+                  </label>
+                ))}
+              </div>
+              <div className="ai-draft-review-actions">
+                <button className="btn btn-sm btn-primary" disabled={!anySelected || busy} onClick={applyReview}>
+                  {t(locale, 'ai.draft.applySelected')}
+                </button>
+                <button className="btn btn-sm btn-ghost" disabled={busy} onClick={cancelReview}>
+                  {t(locale, 'ai.draft.cancel')}
+                </button>
+              </div>
             </div>
           ) : null}
 

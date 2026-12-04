@@ -340,3 +340,62 @@
   max-height: 220px;
   overflow: auto;
 }
+
+/* ---------- 起草结果确认 ---------- */
+
+.ai-draft-review {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 300px;
+  max-width: 380px;
+}
+
+.ai-draft-review-title {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.ai-draft-review-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 260px;
+  overflow: auto;
+}
+
+.ai-draft-review-row {
+  display: grid;
+  grid-template-columns: auto 64px minmax(0, 1fr);
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.ai-draft-review-row.is-empty {
+  opacity: 0.55;
+}
+
+.ai-draft-review-label {
+  color: var(--ink-2, inherit);
+  white-space: nowrap;
+}
+
+.ai-draft-review-value {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ai-draft-review-warn {
+  grid-column: 2 / -1;
+  font-size: 11px;
+  color: var(--warning, #b26a00);
+}
+
+.ai-draft-review-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+}

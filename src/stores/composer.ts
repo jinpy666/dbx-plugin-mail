@@ -27,6 +27,8 @@ export interface Composer {
   subject: string
   html: string
   attachments: DraftAttachment[]
+  /** 来源会话 id（回复/转发时带上，供 AI 读取上下文）；新邮件为空 */
+  threadId?: string
   inReplyTo: string
   references: string[]
   draftId: number
@@ -264,6 +266,7 @@ export function openReply(detail: MessageDetail, all = false): string {
     showCc: cc.length > 0,
     subject: withPrefix(detail.subject, 'Re: '),
     html: quoteBlock(detail, locale) + signatureHtml(accountId),
+    threadId: String(detail.threadId),
     inReplyTo: detail.messageId,
     references,
   })
@@ -287,6 +290,7 @@ export function openForward(detail: MessageDetail): string {
     accountId,
     subject: withPrefix(detail.subject, 'Fwd: '),
     html: `${header}${body}${signatureHtml(accountId)}`,
+    threadId: detail.threadId ? String(detail.threadId) : undefined,
     attachments,
   })
 }

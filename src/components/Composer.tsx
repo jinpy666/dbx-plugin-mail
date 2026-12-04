@@ -159,6 +159,14 @@ function ComposerWindow({ composer, stacked }: { composer: Composer; stacked: bo
   })
   const [snippets, setSnippets] = useState<Snippet[]>([])
   const [snippetsOpen, setSnippetsOpen] = useState(false)
+  // AI 起草上下文：当前发件身份与账户信息（账号 / 签名）。
+  const activeAccount = accounts.find((item) => item.id === composer.accountId)
+  const activeIdentity = identities.find(
+    (item) => item.email.toLowerCase() === (selectedIdentity || composer.fromEmail || '').toLowerCase(),
+  )
+  const aiSelfEmail = activeIdentity?.email || composer.fromEmail || activeAccount?.email || ''
+  const aiSenderName = displayName(activeIdentity?.displayName || activeAccount?.displayName || '', aiSelfEmail)
+  const aiHasSignature = (activeAccount?.signature ?? '').trim() !== ''
   // 回复/转发的默认签名只注入一次（签名列表加载完成后再尝试）。
   const replySignatureDone = useRef(false)
   const sigListFailed = useRef(false)
@@ -1126,7 +1134,17 @@ function ComposerWindow({ composer, stacked }: { composer: Composer; stacked: bo
               </span>
               <ComposerAi
                 locale={locale}
-                threadId={composer.inReplyTo ? undefined : undefined}
+                threadId={composer.threadId}
+                accountId={composer.accountId}
+                selfEmail={aiSelfEmail}
+                senderName={aiSenderName}
+                hasSignature={aiHasSignature}
+                current={{
+                  subject: composer.subject,
+                  to: composer.to,
+                  cc: composer.cc,
+                  bcc: composer.bcc,
+                }}
                 getSelection={() => {
                   const sel = window.getSelection()
                   return sel && bodyRef.current?.contains(sel.anchorNode) ? String(sel) : ''
@@ -1137,6 +1155,27 @@ function ComposerWindow({ composer, stacked }: { composer: Composer; stacked: bo
                     element.insertAdjacentHTML('beforeend', `<p>${text.replaceAll('\n', '<br>')}</p>`)
                     patch(composer.key, { html: element.innerHTML })
                   }
+                }}
+                onApplyDraft={(fields) => {
+                  const next: Partial<Composer> = {}
+                  if (fields.subject !== undefined) next.subject = fields.subject
+                  if (fields.to !== undefined) next.to = fields.to.join(', ')
+                  if (fields.cc !== undefined) next.cc = fields.cc.join(', ')
+                  if (fields.bcc !== undefined) next.bcc = fields.bcc.join(', ')
+                  if (fields.cc !== undefined || fields.bcc !== undefined) next.showCc = true
+                  if (fields.body) {
+                    const element = bodyRef.current
+                    if (element) {
+                      // 插到正文最前：落在引文与签名之前，符合草稿从上往下写的阅读顺序。
+                      const html = fields.body
+                        .split(/\n{2,}/)
+                        .map((paragraph) => `<p>${escapeHtml(paragraph).replaceAll('\n', '<br>')}</p>`)
+                        .join('')
+                      element.insertAdjacentHTML('afterbegin', html)
+                      next.html = element.innerHTML
+                    }
+                  }
+                  patch(composer.key, next)
                 }}
                 onReplaceSelection={(text) => {
                   const element = bodyRef.current

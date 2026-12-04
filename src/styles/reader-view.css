@@ -86,3 +86,101 @@
 .reader-pane.w4-font-large .mail-text-prose {
   font-size: 16.5px;
 }
+
+/* ---- 双语对照（段落对照）：原文保留，译文逐段跟随 ---- */
+
+/* 正文上方的紧凑分段控件：状态在左，原文/双语在右 */
+.reader-bilingual-bar {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  margin: 0 0 8px;
+  font-size: 12px;
+  color: var(--ink-dim);
+}
+
+.reader-bilingual-seg {
+  display: inline-flex;
+  padding: 2px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--pill);
+}
+
+.reader-bilingual-seg button {
+  border: none;
+  background: transparent;
+  color: var(--ink-dim);
+  font: inherit;
+  font-size: 12px;
+  line-height: 1;
+  padding: 4px 10px;
+  border-radius: 999px;
+  cursor: pointer;
+}
+
+.reader-bilingual-seg button.active {
+  background: var(--view);
+  color: var(--ink);
+}
+
+.reader-bilingual-seg button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.reader-bilingual-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--ink-dim);
+}
+
+.reader-bilingual-error {
+  color: var(--destructive);
+}
+
+.reader-bilingual-retry {
+  border: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  padding: 0;
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+/* 译文块：左侧竖线 + 弱化颜色，紧跟原文，字号/行高与正文一致 */
+.mail-bilingual-block {
+  color: var(--ink-dim);
+  border-left: 2px solid var(--border);
+  padding-left: 10px;
+  margin: 4px 0 12px;
+  font-size: inherit;
+  line-height: inherit;
+}
+
+/* 纯文本路径里 .mail-text-prose p 的间距规则更具体，这里显式覆盖 */
+.mail-text-prose .mail-bilingual-block {
+  margin: 4px 0 12px;
+}
+
+/* 配对失败时的整段译文：顶部细分隔线，与原文拉开距离 */
+.mail-bilingual-full {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+  color: var(--ink-dim);
+}
+
+/* RTL 语言：竖线换到右侧，块内右对齐 */
+.mail-bilingual-block[dir='rtl'],
+.mail-bilingual-full[dir='rtl'] {
+  border-left: none;
+  border-right: 2px solid var(--border);
+  padding-left: 0;
+  padding-right: 10px;
+  text-align: right;
+}
+

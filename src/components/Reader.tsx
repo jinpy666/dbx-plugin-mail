@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { MouseEvent } from 'react'
 import {
   Archive,
@@ -36,7 +36,15 @@ import {
   ZoomOut,
 } from 'lucide-react'
 import { toast } from 'sonner'
-import type { Attachment, MessageDetail, MessageSummary, UnsubscribeOffer } from '../lib/rpc'
+import type {
+  Attachment,
+  MessageDetail,
+  MessageSummary,
+  MessageTranslation,
+  TranslationOffer,
+  TranslationSettings,
+  UnsubscribeOffer,
+} from '../lib/rpc'
 import { bridge } from '../lib/bridge'
 import * as api from '../lib/rpc'
 import { answerReadReceipt, receiptStatus } from '../lib/rpc/feedback'
@@ -63,9 +71,22 @@ import type { ReaderAction } from './reader/extraActions'
 import { FindBar } from './reader/FindBar'
 import { SourceModal } from './reader/SourceModal'
 import { PreviewLayer, classifyPreviewKind } from './reader/PreviewLayer'
+import { BilingualBody } from './reader/BilingualBody'
 import './reader/reader-w4.css'
 import '../styles/reader-view.css'
 import '../styles/appearance.css'
+
+/* 翻译设置一次读取，多封邮件共享；失败后允许下次重试。 */
+let translationSettingsPromise: Promise<{ settings: TranslationSettings }> | null = null
+function loadTranslationSettingsOnce() {
+  if (!translationSettingsPromise) {
+    translationSettingsPromise = api.translationGetSettings().catch((error: unknown) => {
+      translationSettingsPromise = null
+      throw error
+    })
+  }
+  return translationSettingsPromise
+}
 
 export function Reader() {
   const mail = useMail()
@@ -1220,6 +1241,110 @@ function MessageBody({ detail }: { detail: MessageDetail }) {
       })
   }
 
+  /* ---------- 双语对照（段落对照）：原文保留，译文逐段插入 ---------- */
+  const [bilingualMode, setBilingualMode] = useState<'off' | 'bilingual'>('off')
+  const [translation, setTranslation] = useState<MessageTranslation | null>(null)
+  const [translationLoading, setTranslationLoading] = useState(false)
+  const [translationError, setTranslationError] = useState<string | null>(null)
+  const [translationReady, setTranslationReady] = useState(false)
+  const [translationOfferInfo, setTranslationOfferInfo] = useState<TranslationOffer | null>(null)
+  const translationRunId = useRef(0)
+
+  const runTranslation = useCallback(
+    async (silent: boolean) => {
+      const runId = ++translationRunId.current
+      setTranslationLoading(true)
+      setTranslationError(null)
+      try {
+        const result = await api.translationTranslate(detail.id, { locales: [locale] })
+        if (runId !== translationRunId.current) return
+        setTranslation(result)
+        setBilingualMode('bilingual')
+      } catch (error) {
+        if (runId !== translationRunId.current) return
+        const reason = api.isAiUnavailable(error)
+        const message =
+          reason === 'notConfigured'
+            ? t(locale, 'translation.notConfigured')
+            : reason === 'privacyOff'
+              ? t(locale, 'ai.privacyOff')
+              : error instanceof Error
+                ? error.message
+                : String(error)
+        setTranslationError(message)
+        setBilingualMode('off')
+        // 自动翻译失败保持安静，只留内联重试；手动切换失败给 toast。
+        if (!silent) toast.error(message)
+      } finally {
+        if (runId === translationRunId.current) setTranslationLoading(false)
+      }
+    },
+    [detail.id, locale],
+  )
+  const runTranslationRef = useRef(runTranslation)
+  runTranslationRef.current = runTranslation
+
+  // 换消息：清空译文/模式，读一次翻译设置并探测语言；命中「始终翻译」则自动开始。
+  useEffect(() => {
+    translationRunId.current += 1
+    setBilingualMode('off')
+    setTranslation(null)
+    setTranslationError(null)
+    setTranslationLoading(false)
+    setTranslationOfferInfo(null)
+    let cancelled = false
+    void loadTranslationSettingsOnce()
+      .then(async ({ settings }) => {
+        if (cancelled) return
+        const configured = Boolean(settings.service)
+        setTranslationReady(configured)
+        if (!configured) return
+        try {
+          const offer = await api.translationOffer(detail.id, [locale])
+          if (cancelled) return
+          setTranslationOfferInfo(offer)
+          if (offer.automatic) {
+            setBilingualMode('bilingual')
+            void runTranslationRef.current(true)
+          }
+        } catch {
+          /* 语言探测是尽力而为；失败不影响手动翻译入口 */
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setTranslationReady(false)
+      })
+    return () => {
+      cancelled = true
+      translationRunId.current += 1
+    }
+  }, [detail.id, locale])
+
+  // 切回原文：同时作废进行中的翻译请求，避免结果回来后又被强制切回双语。
+  const showOriginal = () => {
+    translationRunId.current += 1
+    setTranslationLoading(false)
+    setBilingualMode('off')
+  }
+
+  const toggleBilingual = () => {
+    if (bilingualMode === 'bilingual') return
+    if (translation) {
+      setTranslationError(null)
+      setBilingualMode('bilingual')
+      return
+    }
+    setBilingualMode('bilingual')
+    void runTranslation(false)
+  }
+
+  const pgpShowingDecrypted = pgpState === 'done' && !pgpShowOriginal
+  const bilingualActive = bilingualMode === 'bilingual' && translation !== null
+  const showBilingualBar =
+    translationReady &&
+    !pgpShowingDecrypted &&
+    Boolean(translationOfferInfo?.offer || bilingualMode !== 'off' || translation || translationError)
+
   // 邮件自带的 CSS：以 textContent 写进 <style>，不经过 HTML 解析
   useEffect(() => {
     const element = bodyRef.current
@@ -1235,7 +1360,7 @@ function MessageBody({ detail }: { detail: MessageDetail }) {
       element.prepend(style)
     }
     style.textContent = body.css
-  }, [body.css, html])
+  }, [body.css, html, bilingualActive, translation])
 
   useEffect(() => {
     const element = bodyRef.current
@@ -1251,7 +1376,7 @@ function MessageBody({ detail }: { detail: MessageDetail }) {
     return () => {
       alive = false
     }
-  }, [html, allowImages, detail.id])
+  }, [html, allowImages, detail.id, bilingualActive, translation])
 
   // UX-6：附件卡点击即下载（复用 saveAttachment 的宿主优先流程），
   // 进行中/成功/失败均有反馈；进行中由 loading toast + 卡内 spinner 承担。
@@ -1426,10 +1551,78 @@ function MessageBody({ detail }: { detail: MessageDetail }) {
         </div>
       )}
 
+      {showBilingualBar && (
+        <div className="reader-bilingual-bar" data-role="bilingual-bar">
+          {translationLoading && (
+            <span className="reader-bilingual-status">
+              <Loader2 size={12} className="spin" />
+              {t(locale, 'translation.bilingual.loading')}
+            </span>
+          )}
+          {translationError && !translationLoading && (
+            <span className="reader-bilingual-status reader-bilingual-error" title={translationError}>
+              <TriangleAlert size={12} />
+              {t(locale, 'translation.bilingual.failed')}
+              <button
+                type="button"
+                className="reader-bilingual-retry"
+                onClick={() => void runTranslation(false)}
+              >
+                {t(locale, 'translation.bilingual.retry')}
+              </button>
+            </span>
+          )}
+          <div className="reader-bilingual-seg" role="group" aria-label={t(locale, 'translation.title')}>
+            <button
+              type="button"
+              className={bilingualMode === 'off' ? 'active' : undefined}
+              aria-pressed={bilingualMode === 'off'}
+              onClick={showOriginal}
+            >
+              {t(locale, 'translation.original')}
+            </button>
+            <button
+              type="button"
+              className={bilingualMode === 'bilingual' ? 'active' : undefined}
+              aria-pressed={bilingualMode === 'bilingual'}
+              disabled={translationLoading || (!translationOfferInfo?.offer && !translation)}
+              onClick={toggleBilingual}
+            >
+              {t(locale, 'translation.bilingual')}
+            </button>
+          </div>
+        </div>
+      )}
+
       {pgpState === 'done' && !pgpShowOriginal ? (
         <pre className="mail-text pgp-decrypted" data-role="pgp-decrypted-body">
           {pgpDecrypted}
         </pre>
+      ) : bilingualActive && translation && showHtml ? (
+        <BilingualBody
+          html={html}
+          text={detail.textBody}
+          translation={translation}
+          showHtml
+          isDark={isDark}
+          darkSafe={darkSafe}
+          target={translation.target || locale}
+          rightToLeft={translation.rightToLeft}
+          className={`mail-html${view === 'reader' ? ' mail-reader-mode' : ''}${darkSafe ? ' mail-html-dark-safe' : ''}`}
+          bodyRef={bodyRef}
+          onClickBody={onClickBody}
+        />
+      ) : bilingualActive && translation && detail.textBody ? (
+        <BilingualBody
+          html={html}
+          text={detail.textBody}
+          translation={translation}
+          showHtml={false}
+          isDark={isDark}
+          darkSafe={darkSafe}
+          target={translation.target || locale}
+          rightToLeft={translation.rightToLeft}
+        />
       ) : showHtml ? (
         <div
           className={`mail-html${view === 'reader' ? ' mail-reader-mode' : ''}${darkSafe ? ' mail-html-dark-safe' : ''}`}

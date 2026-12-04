@@ -119,6 +119,10 @@ export const aiHandlers: Record<string, (params: Record<string, unknown>) => Pro
     return delay(
       Promise.resolve({
         text: `您好，\n\n关于「${prompt || '此事'}」，我的想法如下：\n\n1. 本周四 16:00 可以参加；\n2. 意见会在周三前反馈；\n\n如有其他安排请随时告知。\n\n祝好`,
+        subject: prompt ? `Re: ${prompt}` : '评审安排确认',
+        to: ['安娜 <anna@example.com>'],
+        cc: ['评审组 <review@example.com>'],
+        bcc: [],
       }),
       600,
     )

@@ -18,6 +18,7 @@
 import { call, DEFAULT_TIMEOUT, NETWORK_TIMEOUT } from './common'
 import { demoEnabled } from '../demo'
 import { generateHostAiText, hostAiState } from '../hostAi'
+import { useUI } from '../../stores/ui'
 
 /* ---------------- 错误识别 ---------------- */
 
@@ -84,7 +85,9 @@ async function runAi<T>(
   if (demoEnabled) return call<T>(demoMethod, params, NETWORK_TIMEOUT)
   const prepared = await call<{ prompt: string; state: unknown }>(
     'ai/prepare',
-    { kind, ...params },
+    // 解析后的 UI 语言随 prepare 下发：sidecar 据此决定 AI 输出语言。
+    // 只在 prepare 上带（complete 只解析 raw，不需要语言）。
+    { kind, ...params, locale: useUI.getState().locale },
     NETWORK_TIMEOUT,
   )
   const raw = prepared.prompt ? await generateHostAiText(prepared.prompt) : ''
@@ -142,14 +145,25 @@ export function aiQuickReplies(threadId: DomainId): Promise<{ items: QuickReply[
   return runAi('quickReplies', { threadId }, 'ai/quickReplies')
 }
 
+/** ai/prepare kind=draft 的结构化结果（后端已做白名单校验）。 */
+export interface AiDraftResult {
+  text: string
+  subject: string
+  to: string[]
+  cc: string[]
+  bcc: string[]
+}
+
 export function aiDraft(input: {
   prompt: string
   threadId?: DomainId
   replyToMessageId?: DomainId
+  accountId?: number
+  selfEmail?: string
   senderName?: string
-  voice?: boolean
   hasSignature?: boolean
-}): Promise<{ text: string }> {
+  voice?: boolean
+}): Promise<AiDraftResult> {
   return runAi('draft', { ...input }, 'ai/draft')
 }
 
