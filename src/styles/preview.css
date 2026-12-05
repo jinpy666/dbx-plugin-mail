@@ -1,0 +1,345 @@
+/*
+ * preview.css — 多格式附件预览样式（参考 ssh/files SFTP 预览体系）
+ *
+ * 覆盖：最大化切换、骨架屏、大文件/错误提示、Markdown 渲染/源码切换、
+ * CodeMirror 6 宿主容器、@file-viewer/react 容器与十六进制转储。
+ */
+
+.preview-layer {
+  width: min(1040px, calc(100vw - 36px));
+  height: min(760px, calc(100vh - 40px));
+  transition: width 140ms ease, height 140ms ease, border-radius 140ms ease;
+}
+
+.preview-layer.maximized {
+  width: calc(100vw - 16px);
+  height: calc(100vh - 16px);
+  max-width: none;
+  max-height: none;
+  border-radius: 10px;
+}
+
+.preview-head {
+  gap: 8px;
+  padding: 10px 14px;
+}
+
+.preview-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
+
+.preview-md-toggle {
+  display: inline-flex;
+  padding: 2px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--pill);
+  flex: none;
+}
+
+.preview-md-toggle button {
+  border: none;
+  background: transparent;
+  color: var(--ink-dim);
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1;
+  padding: 4px 9px;
+  border-radius: 999px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.preview-md-toggle button.active {
+  background: var(--view);
+  color: var(--ink);
+  box-shadow: var(--shadow-card);
+}
+
+.preview-body {
+  overflow: hidden;
+}
+
+/* ---------- 骨架屏 / 状态提示 ---------- */
+
+.preview-skeleton {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 10px;
+  padding: 18px 20px;
+}
+
+.preview-skeleton-row {
+  display: block;
+  height: 12px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--ink-faint) 22%, var(--view));
+  animation: preview-pulse 1.2s ease-in-out infinite;
+}
+
+@keyframes preview-pulse {
+  0%,
+  100% {
+    opacity: 0.45;
+  }
+  50% {
+    opacity: 0.95;
+  }
+}
+
+.preview-notice {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  gap: 10px;
+  padding: 28px 24px;
+  color: var(--ink-dim);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.preview-notice-title {
+  color: var(--ink);
+  font-weight: 600;
+  max-width: 480px;
+}
+
+.preview-notice-error {
+  color: var(--destructive);
+}
+
+.preview-notice-hint {
+  font-size: 12px;
+  color: var(--ink-faint);
+  max-width: 440px;
+}
+
+.preview-notice-actions {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 4px;
+}
+
+/* ---------- 图片 ---------- */
+
+.preview-image-wrap {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  overflow: auto;
+}
+
+/* ---------- @file-viewer/react 容器 ---------- */
+
+.preview-viewer-wrap {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--view);
+}
+
+.preview-file-viewer {
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+}
+
+/* ---------- CodeMirror 6 文本/代码 ---------- */
+
+.preview-text-wrap,
+.preview-hex-wrap {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--view);
+}
+
+.preview-subbar {
+  flex: none;
+  padding: 6px 14px;
+  font-size: 11.5px;
+  color: var(--ink-dim);
+  background: color-mix(in srgb, var(--ink) 4%, var(--view));
+  border-bottom: 1px solid var(--hairline);
+}
+
+.preview-cm-host {
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.preview-cm-host .cm-editor {
+  height: 100%;
+}
+
+/* ---------- 十六进制转储 ---------- */
+
+.preview-hex {
+  flex: 1;
+  min-height: 0;
+  margin: 0;
+  padding: 14px 16px;
+  overflow: auto;
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--ink);
+  white-space: pre;
+  user-select: text;
+}
+
+/* ---------- Markdown 渲染视图 ---------- */
+
+.preview-md-render {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 18px 24px;
+  background: var(--view);
+}
+
+.preview-md-body {
+  max-width: 76ch;
+  margin: 0 auto;
+  font-size: 13.5px;
+  line-height: 1.7;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.preview-md-h {
+  margin: 0.9em 0 0.45em;
+  line-height: 1.32;
+  font-weight: 700;
+  color: var(--title);
+}
+
+h1.preview-md-h {
+  font-size: 1.5em;
+  padding-bottom: 0.25em;
+  border-bottom: 1px solid var(--hairline);
+}
+
+h2.preview-md-h {
+  font-size: 1.28em;
+}
+
+h3.preview-md-h {
+  font-size: 1.12em;
+}
+
+.preview-md-h:first-child {
+  margin-top: 0;
+}
+
+.preview-md-p {
+  margin: 0.5em 0;
+}
+
+.preview-md-list {
+  margin: 0.5em 0;
+  padding-left: 1.5em;
+}
+
+ul.preview-md-list {
+  list-style: disc;
+}
+
+ol.preview-md-list {
+  list-style: decimal;
+}
+
+.preview-md-quote {
+  margin: 0.6em 0;
+  padding: 0.25em 0.9em;
+  border-left: 3px solid var(--border);
+  color: var(--ink-dim);
+}
+
+.preview-md-hr {
+  border: none;
+  border-top: 1px solid var(--border);
+  margin: 1em 0;
+}
+
+.preview-md-link {
+  color: var(--accent);
+  text-decoration: underline;
+}
+
+.preview-md-code {
+  background: var(--sidebar);
+  border: 1px solid var(--hairline);
+  border-radius: 6px;
+  padding: 10px 12px;
+  overflow: auto;
+}
+
+.preview-md-code code {
+  font-family: var(--mono);
+  font-size: 12px;
+}
+
+.preview-md-code-inline {
+  background: var(--pill);
+  border-radius: 4px;
+  padding: 1px 5px;
+  font-family: var(--mono);
+  font-size: 12px;
+}
+
+/* ---------- 附件卡内嵌下载小按钮 ---------- */
+
+.attach-dl-btn {
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  display: grid;
+  place-items: center;
+  color: var(--ink-faint);
+  flex: none;
+  transition: background 120ms ease, color 120ms ease;
+}
+
+.attach-dl-btn:hover {
+  background: color-mix(in srgb, var(--ink) 8%, transparent);
+  color: var(--ink);
+}
+
+/* ---------- FilesPreview 最大化支持 ---------- */
+
+.fls-preview.maximized {
+  width: calc(100vw - 16px);
+  height: calc(100vh - 16px);
+  max-width: none;
+  max-height: none;
+}
+
+.fls-preview-body {
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}

@@ -1,23 +1,28 @@
 /**
- * 云端文件预览层（B11）：图片 data URL / PDF blob object URL / 文本解码。
- *
- * 复用 B7 PreviewLayer 的 `classifyPreviewKind`（不改该组件——它绑定
- * `mail/part` 的 messageId+index 取数，云端文件在 files/download 拿到
- * base64 后在本层渲染；语义与 B7 一致：不发起任何未授权网络请求）。
+ * 云端文件预览层（B11 + 多格式增强）：
+ * 与 Reader 附件预览共用 MultiFormatPreview（@file-viewer/react + CodeMirror 6 + Markdown + 图片 + Hex）。
  *
  * W7：下载走宿主 saveFile 优先（沙箱 iframe 里 <a download> 被静默拦截）；
  * 宿主失败时明确报错（F6：程序化锚点下载在沙箱里是死路，不再回退）。
  */
-import { useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import type { MouseEvent } from 'react'
-import { Download, Loader2, X } from 'lucide-react'
+import { Download, Loader2, Maximize2, Minimize2, X } from 'lucide-react'
 import { toast } from 'sonner'
 import { t } from '../../lib/i18n'
+import { readerT } from '../../lib/i18n/reader'
 import { formatBytes } from '../../lib/format'
-import { classifyPreviewKind } from '../reader/PreviewLayer'
 import { base64ToBytes, hasHostFileSave, saveBytesToHostPath } from '../../lib/fileSave'
 import type { CloudFileItem, FileDownload } from '../../lib/rpc/filesbox'
 import { useUI } from '../../stores/ui'
+import {
+  getSessionMarkdownView,
+  isMarkdownAttachment,
+  MultiFormatPreview,
+  setSessionMarkdownView,
+  type MarkdownViewMode,
+} from '../preview/MultiFormatPreview'
+import '../../styles/preview.css'
 
 export function FilesPreview({
   file,
@@ -29,90 +34,133 @@ export function FilesPreview({
   onClose: () => void
 }) {
   const locale = useUI((state) => state.locale)
+  const appearance = useUI((state) => state.appearance)
+  const theme: 'light' | 'dark' = appearance === 'dark' ? 'dark' : 'light'
+
+  const filename = data.name || file.name
   const mime = data.mime || file.mime || ''
-  const kind = classifyPreviewKind(mime, data.name || file.name)
-  const [text, setText] = useState('')
+  const bytes = useMemo(() => base64ToBytes(data.dataBase64), [data.dataBase64])
+  const [maximized, setMaximized] = useState(false)
+  const [mdView, setMdView] = useState<MarkdownViewMode>(() => getSessionMarkdownView())
 
   useEffect(() => {
-    if (kind === 'text') {
-      setText(new TextDecoder().decode(base64ToBytes(data.dataBase64)))
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.stopPropagation()
+        onClose()
+      }
     }
-  }, [kind, data.dataBase64])
+    document.addEventListener('keydown', onKey, true)
+    return () => document.removeEventListener('keydown', onKey, true)
+  }, [onClose])
 
-  /** PDF 走 blob object URL（与 B7 相同），关闭/重渲染时回收 */
-  const blobUrl = useMemo(() => {
-    if (kind !== 'pdf') return null
-    const blob = new Blob([base64ToBytes(data.dataBase64)], { type: mime || 'application/pdf' })
-    const url = URL.createObjectURL(blob)
-    return url
-  }, [kind, mime, data.dataBase64])
-
-  useEffect(() => () => {
-    if (blobUrl) URL.revokeObjectURL(blobUrl)
-  }, [blobUrl])
+  const updateMdView = useCallback((next: MarkdownViewMode) => {
+    setSessionMarkdownView(next)
+    setMdView(next)
+  }, [])
 
   const downloadHref = `data:${mime || 'application/octet-stream'};base64,${data.dataBase64}`
-  const sizeLabel = file.size ? formatBytes(file.size) : ''
+  const sizeLabel = file.size ? formatBytes(file.size) : formatBytes(bytes.byteLength)
 
-  /** W7：宿主 saveFile 优先的下载；取消不提示路径。F6：宿主失败时不再程序化
-   *  触发 <a download>——沙箱 iframe 里它被静默拦掉（死路），改为明确报错；
-   *  云盘文件字节只在插件侧（files/download），没有附件那样的后端落盘 RPC。 */
-  const handleDownload = async (event: MouseEvent<HTMLAnchorElement>, name: string) => {
-    if (!hasHostFileSave()) return /* 无能力：保持 <a download> 原行为 */
-    event.preventDefault()
-    const saved = await saveBytesToHostPath(name, base64ToBytes(data.dataBase64), mime || undefined)
-    if (saved.status === 'host') {
-      toast.success(t(locale, 'toast.savedTo', { path: saved.path ?? name }))
-    } else if (saved.status === null) {
-      toast.info(t(locale, 'toast.saveCancelled'))
-    } else {
-      toast.error(t(locale, 'files.preview.saveFailed', { name }))
+  const triggerDownload = useCallback(async () => {
+    if (hasHostFileSave()) {
+      const saved = await saveBytesToHostPath(filename, bytes, mime || undefined)
+      if (saved.status === 'host') {
+        toast.success(t(locale, 'toast.savedTo', { path: saved.path ?? filename }))
+      } else if (saved.status === null) {
+        toast.info(t(locale, 'toast.saveCancelled'))
+      } else {
+        toast.error(t(locale, 'files.preview.saveFailed', { name: filename }))
+      }
+      return
     }
+    const link = document.createElement('a')
+    link.href = downloadHref
+    link.download = filename
+    link.click()
+  }, [bytes, downloadHref, filename, locale, mime])
+
+  const handleDownloadLink = async (event: MouseEvent<HTMLAnchorElement>) => {
+    if (!hasHostFileSave()) return
+    event.preventDefault()
+    await triggerDownload()
   }
+
+  const showMdToggle = isMarkdownAttachment(mime, filename)
 
   return (
     <div className="fls-preview-backdrop" data-testid="files-preview" onClick={onClose}>
-      <div className="fls-preview" onClick={(event) => event.stopPropagation()}>
+      <div
+        className={`fls-preview${maximized ? ' maximized' : ''}`}
+        onClick={(event) => event.stopPropagation()}
+      >
         <div className="fls-preview-head">
-          <span className="fls-preview-name" title={file.name}>
-            {data.name || file.name}
+          <span className="fls-preview-name" title={filename}>
+            {filename}
           </span>
           {sizeLabel ? <span style={{ color: 'var(--ink-dim)' }}>{sizeLabel}</span> : null}
+          {showMdToggle && (
+            <div className="preview-md-toggle" role="group" data-test="md-toggle">
+              <button
+                type="button"
+                className={mdView === 'render' ? 'active' : undefined}
+                aria-pressed={mdView === 'render'}
+                onClick={() => updateMdView('render')}
+              >
+                {readerT(locale, 'reader.preview.mdRender')}
+              </button>
+              <button
+                type="button"
+                className={mdView === 'source' ? 'active' : undefined}
+                aria-pressed={mdView === 'source'}
+                onClick={() => updateMdView('source')}
+              >
+                {readerT(locale, 'reader.preview.mdSource')}
+              </button>
+            </div>
+          )}
           <a
             className="fls-btn"
             href={downloadHref}
-            download={data.name || file.name}
+            download={filename}
             title={t(locale, 'files.preview.downloadHint')}
-            onClick={(event) => void handleDownload(event, data.name || file.name)}
+            onClick={(event) => void handleDownloadLink(event)}
           >
             <Download size={14} />
             {t(locale, 'files.download')}
           </a>
-          <button className="fls-icon-btn" onClick={onClose} title={t(locale, 'files.preview.close')} data-testid="files-preview-close">
+          <button
+            type="button"
+            className="fls-icon-btn"
+            onClick={() => setMaximized((value) => !value)}
+            title={readerT(locale, maximized ? 'reader.preview.restore' : 'reader.preview.maximize')}
+          >
+            {maximized ? <Minimize2 size={15} /> : <Maximize2 size={15} />}
+          </button>
+          <button
+            type="button"
+            className="fls-icon-btn"
+            onClick={onClose}
+            title={t(locale, 'files.preview.close')}
+            data-testid="files-preview-close"
+          >
             <X size={16} />
           </button>
         </div>
         <div className="fls-preview-body">
-          {kind === 'image' ? (
-            <img src={`data:${mime};base64,${data.dataBase64}`} alt={file.name} />
-          ) : kind === 'pdf' && blobUrl ? (
-            <iframe src={blobUrl} title={file.name} />
-          ) : kind === 'text' ? (
-            <div className="fls-preview-text">{text}</div>
-          ) : (
-            <div className="fls-empty">
-              <p>{t(locale, 'files.preview.tooLarge')}</p>
-              <a
-                className="fls-btn"
-                href={downloadHref}
-                download={data.name || file.name}
-                onClick={(event) => void handleDownload(event, data.name || file.name)}
-              >
-                <Download size={14} />
-                {t(locale, 'files.preview.downloadHint')}
-              </a>
-            </div>
-          )}
+          <MultiFormatPreview
+            filename={filename}
+            mime={mime}
+            size={file.size || bytes.byteLength}
+            bytes={bytes}
+            loading={false}
+            error=""
+            theme={theme}
+            locale={locale}
+            mdView={mdView}
+            onMdViewChange={updateMdView}
+            onDownload={() => void triggerDownload()}
+          />
         </div>
       </div>
     </div>

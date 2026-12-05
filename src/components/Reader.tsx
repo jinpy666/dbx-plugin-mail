@@ -72,6 +72,8 @@ import { FindBar } from './reader/FindBar'
 import { SourceModal } from './reader/SourceModal'
 import { PreviewLayer, classifyPreviewKind } from './reader/PreviewLayer'
 import { BilingualBody } from './reader/BilingualBody'
+import { MessageRecipients } from './reader/MessageRecipients'
+import { ComposerAi } from './ai/ComposerAi'
 import './reader/reader-w4.css'
 import '../styles/reader-view.css'
 import '../styles/appearance.css'
@@ -243,6 +245,20 @@ export function Reader() {
       alive = false
     }
   }, [moreOpen])
+
+  const copyAddressText = useCallback(
+    async (text: string, successMessage: string): Promise<boolean> => {
+      try {
+        await copyText(text)
+        toast.success(successMessage)
+        return true
+      } catch {
+        toast.error(t(locale, 'action.copyFailed'))
+        return false
+      }
+    },
+    [locale],
+  )
 
   if (!thread) {
     return (
@@ -894,48 +910,98 @@ export function Reader() {
                 key={message.id}
                 data-mid={message.id}
               >
-                <button
-                  className="msg-head"
-                  onClick={() => {
-                    if (!expanded) openInThread(message.id)
-                  }}
-                >
-                  <span className="msg-avatar" style={{ background: avatarColor(message.fromAddr) }}>
-                    {initials(message.fromName, message.fromAddr)}
-                  </span>
-                  <span className="msg-meta">
-                    <span className="msg-line">
-                      <span className="msg-name">
-                        {displayName(message.fromName, message.fromAddr) || t(locale, 'misc.unknownSender')}
-                      </span>
-                      <span className="msg-addr">&lt;{message.fromAddr}&gt;</span>
-                      {isHighImportance(message) && (
-                        <span className="msg-importance" title={readerT(locale, 'reader.w4.importance')}>
-                          <TriangleAlert size={11} />
-                          {readerT(locale, 'reader.w4.importance')}
+                {expanded ? (
+                  <div className="msg-head msg-head-open">
+                    <span className="msg-avatar" style={{ background: avatarColor(message.fromAddr) }}>
+                      {initials(message.fromName, message.fromAddr)}
+                    </span>
+                    <div className="msg-meta">
+                      <div className="msg-line">
+                        <span className="msg-name">
+                          {displayName(message.fromName, message.fromAddr) || t(locale, 'misc.unknownSender')}
                         </span>
-                      )}
-                      <span className="msg-time">{formatFullTime(message.date, locale)}</span>
-                    </span>
-                    <span className="msg-to">
-                      {t(locale, 'reader.to')}: {message.toAddrs.join(', ') || '—'}
-                      {message.ccAddrs.length > 0 ? ` · ${t(locale, 'reader.cc')}: ${message.ccAddrs.join(', ')}` : ''}
-                    </span>
-                  </span>
-                  {!expanded && <ChevronDown size={15} style={{ color: 'var(--ink-faint)', marginTop: 8 }} />}
-                </button>
-
-                {expanded && (
+                        <span
+                          className="msg-addr msg-addr-copy"
+                          role="button"
+                          tabIndex={0}
+                          title={readerT(locale, 'reader.recipients.copyOne', { address: message.fromAddr })}
+                          onClick={() => {
+                            if (window.getSelection()?.toString()) return
+                            void copyAddressText(
+                              message.fromAddr,
+                              readerT(locale, 'reader.recipients.copiedOne', { address: message.fromAddr }),
+                            )
+                          }}
+                          onKeyDown={(event) => {
+                            if (event.key === 'Enter' || event.key === ' ') {
+                              event.preventDefault()
+                              void copyAddressText(
+                                message.fromAddr,
+                                readerT(locale, 'reader.recipients.copiedOne', { address: message.fromAddr }),
+                              )
+                            }
+                          }}
+                        >
+                          &lt;{message.fromAddr}&gt;
+                        </span>
+                        {isHighImportance(message) && (
+                          <span className="msg-importance" title={readerT(locale, 'reader.w4.importance')}>
+                            <TriangleAlert size={11} />
+                            {readerT(locale, 'reader.w4.importance')}
+                          </span>
+                        )}
+                        <span className="msg-time">{formatFullTime(message.date, locale)}</span>
+                        <button
+                          type="button"
+                          className="msg-collapse"
+                          title={readerT(locale, 'reader.w4.collapseMessage')}
+                          aria-label={readerT(locale, 'reader.w4.collapseMessage')}
+                          onClick={(event) => {
+                            event.stopPropagation()
+                            collapseMessage(message.id)
+                          }}
+                        >
+                          <ChevronUp size={15} />
+                        </button>
+                      </div>
+                      <MessageRecipients
+                        key={message.id}
+                        toAddrs={message.toAddrs}
+                        ccAddrs={message.ccAddrs}
+                        locale={locale}
+                        onCopy={copyAddressText}
+                      />
+                    </div>
+                  </div>
+                ) : (
                   <button
-                    className="msg-collapse"
-                    title={readerT(locale, 'reader.w4.collapseMessage')}
-                    aria-label={readerT(locale, 'reader.w4.collapseMessage')}
-                    onClick={(event) => {
-                      event.stopPropagation()
-                      collapseMessage(message.id)
-                    }}
+                    type="button"
+                    className="msg-head"
+                    onClick={() => openInThread(message.id)}
                   >
-                    <ChevronUp size={15} />
+                    <span className="msg-avatar" style={{ background: avatarColor(message.fromAddr) }}>
+                      {initials(message.fromName, message.fromAddr)}
+                    </span>
+                    <span className="msg-meta">
+                      <span className="msg-line">
+                        <span className="msg-name">
+                          {displayName(message.fromName, message.fromAddr) || t(locale, 'misc.unknownSender')}
+                        </span>
+                        <span className="msg-addr">&lt;{message.fromAddr}&gt;</span>
+                        {isHighImportance(message) && (
+                          <span className="msg-importance" title={readerT(locale, 'reader.w4.importance')}>
+                            <TriangleAlert size={11} />
+                            {readerT(locale, 'reader.w4.importance')}
+                          </span>
+                        )}
+                        <span className="msg-time">{formatFullTime(message.date, locale)}</span>
+                      </span>
+                      <span className="msg-to">
+                        {t(locale, 'reader.to')}: {message.toAddrs.join(', ') || '—'}
+                        {message.ccAddrs.length > 0 ? ` · ${t(locale, 'reader.cc')}: ${message.ccAddrs.join(', ')}` : ''}
+                      </span>
+                    </span>
+                    <ChevronDown size={15} style={{ color: 'var(--ink-faint)', marginTop: 8, flex: 'none' }} />
                   </button>
                 )}
 
@@ -975,7 +1041,7 @@ export function Reader() {
             )
           })}
 
-          {detail && <QuickReply detail={detail} />}
+          {detail && <QuickReply key={detail.threadId} detail={detail} />}
         </div>
       </div>
 
@@ -1077,7 +1143,24 @@ async function copyText(text: string): Promise<void> {
     await host.copy(text)
     return
   }
-  await navigator.clipboard?.writeText(text)
+  if (navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text)
+      return
+    } catch {
+      /* 沙箱 iframe 或非焦点态可能拒绝 clipboard API，退回 execCommand */
+    }
+  }
+  const textarea = document.createElement('textarea')
+  textarea.value = text
+  textarea.setAttribute('readonly', '')
+  textarea.style.position = 'fixed'
+  textarea.style.opacity = '0'
+  document.body.appendChild(textarea)
+  textarea.select()
+  const ok = document.execCommand('copy')
+  textarea.remove()
+  if (!ok) throw new Error('copy failed')
 }
 
 function mailboxName(mailbox: { role: string; name: string }, locale: string): string {
@@ -1118,6 +1201,7 @@ function DetailsBlock({ message, locale }: { message: MessageSummary; locale: st
         color: 'var(--ink-dim)',
         display: 'grid',
         gap: 4,
+        overflowWrap: 'anywhere',
       }}
     >
       <div>
@@ -1420,23 +1504,26 @@ function MessageBody({ detail }: { detail: MessageDetail }) {
     }
   }
 
-  // B7：附件点击 → 可预览类型走预览层（图片/PDF/文本，字节走 mail/part），
-  // 其余保持直接下载（UX-6：带进行中/成功/失败反馈，不再“点了没反应”）。
+  // B7 + 多格式预览：附件点击 → 可预览类型走多格式预览层（Office/PDF/图片/音视频/代码/Markdown/OFD/XMind，字节走 mail/part），
+  // 未知格式保持直接下载（UX-6：带进行中/成功/失败反馈，不再“点了没反应”）。
   const [previewFile, setPreviewFile] = useState<Attachment | null>(null)
+  const downloadAttachment = (file: Attachment) => {
+    if (savingIdx !== null) return
+    setSavingIdx(file.index)
+    const loadingId = toast.loading(t(locale, 'toast.savingAttachment'))
+    void saveAttachment(file)
+      .catch((cause) => {
+        toast.error(cause instanceof Error ? cause.message : String(cause), { id: loadingId })
+      })
+      .finally(() => {
+        // 成功/取消路径已在 saveAttachment 内各自提示；这里只收掉 loading 态
+        toast.dismiss(loadingId)
+        setSavingIdx(null)
+      })
+  }
   const openAttachment = (file: Attachment) => {
     if (classifyPreviewKind(file.mime, file.filename) === 'none') {
-      if (savingIdx !== null) return
-      setSavingIdx(file.index)
-      const loadingId = toast.loading(t(locale, 'toast.savingAttachment'))
-      void saveAttachment(file)
-        .catch((cause) => {
-          toast.error(cause instanceof Error ? cause.message : String(cause), { id: loadingId })
-        })
-        .finally(() => {
-          // 成功/取消路径已在 saveAttachment 内各自提示；这里只收掉 loading 态
-          toast.dismiss(loadingId)
-          setSavingIdx(null)
-        })
+      downloadAttachment(file)
       return
     }
     setPreviewFile(file)
@@ -1652,10 +1739,18 @@ function MessageBody({ detail }: { detail: MessageDetail }) {
           </div>
           <div className="attach-list">
             {visible.map((file) => (
-              <button
+              <div
                 key={file.index}
+                role="button"
+                tabIndex={0}
                 className="attach"
                 onClick={() => openAttachment(file)}
+                onKeyDown={(event) => {
+                  if (event.key === 'Enter' || event.key === ' ') {
+                    event.preventDefault()
+                    openAttachment(file)
+                  }
+                }}
                 title={file.mime || undefined}
               >
                 <span className="attach-icon">
@@ -1665,7 +1760,7 @@ function MessageBody({ detail }: { detail: MessageDetail }) {
                     <Paperclip size={13} />
                   )}
                 </span>
-                <span style={{ minWidth: 0 }}>
+                <span style={{ minWidth: 0, flex: 1 }}>
                   <span className="attach-name" style={{ display: 'block' }}>
                     {file.filename || t(locale, 'misc.attachment')}
                   </span>
@@ -1675,8 +1770,19 @@ function MessageBody({ detail }: { detail: MessageDetail }) {
                     {file.mime ? ` · ${file.mime}` : ''}
                   </span>
                 </span>
-                <Download size={13} style={{ color: 'var(--ink-faint)', flex: 'none' }} />
-              </button>
+                <button
+                  type="button"
+                  className="attach-dl-btn"
+                  title={t(locale, 'action.download')}
+                  aria-label={t(locale, 'action.download')}
+                  onClick={(event) => {
+                    event.stopPropagation()
+                    downloadAttachment(file)
+                  }}
+                >
+                  <Download size={13} />
+                </button>
+              </div>
             ))}
           </div>
         </>
@@ -1687,6 +1793,7 @@ function MessageBody({ detail }: { detail: MessageDetail }) {
           messageId={detail.id}
           file={previewFile}
           onClose={() => setPreviewFile(null)}
+          onDownload={downloadAttachment}
         />
       )}
     </>
@@ -1696,8 +1803,28 @@ function MessageBody({ detail }: { detail: MessageDetail }) {
 function QuickReply({ detail }: { detail: MessageDetail }) {
   const locale = useUI((state) => state.locale)
   const loadOutbox = useMail((state) => state.loadOutbox)
+  const accounts = useMail((state) => state.accounts)
   const [text, setText] = useState('')
   const [busy, setBusy] = useState(false)
+  const inputRef = useRef<HTMLTextAreaElement | null>(null)
+  const selectionRangeRef = useRef<{ start: number; end: number } | null>(null)
+
+  const activeAccount = accounts.find((item) => item.id === detail.accountId)
+  const aiSelfEmail = detail.accountEmail || activeAccount?.email || ''
+  const aiSenderName = displayName(detail.accountName || activeAccount?.displayName || '', aiSelfEmail)
+  const aiHasSignature = (detail.signature || activeAccount?.signature || '').trim() !== ''
+  const replySubject = /^re:/i.test(detail.subject) ? detail.subject : `Re: ${detail.subject}`
+
+  const focusInput = (cursorPos?: number) => {
+    window.requestAnimationFrame(() => {
+      const el = inputRef.current
+      if (!el) return
+      el.focus()
+      if (cursorPos !== undefined) {
+        el.setSelectionRange(cursorPos, cursorPos)
+      }
+    })
+  }
 
   const send = async () => {
     const body = text.trim()
@@ -1711,7 +1838,7 @@ function QuickReply({ detail }: { detail: MessageDetail }) {
         to: [detail.fromAddr],
         cc: [],
         bcc: [],
-        subject: /^re:/i.test(detail.subject) ? detail.subject : `Re: ${detail.subject}`,
+        subject: replySubject,
         html,
         attachments: [],
         inReplyTo: detail.messageId,
@@ -1737,6 +1864,7 @@ function QuickReply({ detail }: { detail: MessageDetail }) {
   return (
     <div className="reply-box">
       <textarea
+        ref={inputRef}
         className="reply-input"
         placeholder={t(locale, 'reader.replyHint', { name: detail.fromName || detail.fromAddr })}
         value={text}
@@ -1746,6 +1874,66 @@ function QuickReply({ detail }: { detail: MessageDetail }) {
         }}
       />
       <div className="reply-foot">
+        <ComposerAi
+          locale={locale}
+          threadId={detail.threadId}
+          replyToMessageId={detail.id}
+          accountId={detail.accountId}
+          selfEmail={aiSelfEmail}
+          senderName={aiSenderName}
+          hasSignature={aiHasSignature}
+          bodyOnly
+          size="sm"
+          canRewrite={text.trim().length > 0}
+          current={{
+            subject: replySubject,
+            to: detail.fromAddr,
+            cc: '',
+            bcc: '',
+          }}
+          getSelection={() => {
+            const el = inputRef.current
+            if (el && el.selectionStart !== el.selectionEnd) {
+              const start = Math.min(el.selectionStart, el.selectionEnd)
+              const end = Math.max(el.selectionStart, el.selectionEnd)
+              selectionRangeRef.current = { start, end }
+              return text.slice(start, end)
+            }
+            selectionRangeRef.current = null
+            return text.trim()
+          }}
+          onInsert={(inserted) => {
+            const trimmed = inserted.trim()
+            if (!trimmed) return
+            const next = text.trim() ? `${text}\n\n${trimmed}` : trimmed
+            setText(next)
+            focusInput(next.length)
+          }}
+          onReplaceSelection={(rewritten) => {
+            const range = selectionRangeRef.current
+            selectionRangeRef.current = null
+            if (range && range.start <= text.length && range.end <= text.length) {
+              const next = `${text.slice(0, range.start)}${rewritten}${text.slice(range.end)}`
+              setText(next)
+              window.requestAnimationFrame(() => {
+                const el = inputRef.current
+                if (!el) return
+                el.focus()
+                el.setSelectionRange(range.start, range.start + rewritten.length)
+              })
+              return
+            }
+            setText(rewritten)
+            focusInput(rewritten.length)
+          }}
+          onApplyDraft={(fields) => {
+            const body = fields.body?.trim()
+            if (!body) return
+            const next = text.trim() ? `${body}\n\n${text}` : body
+            setText(next)
+            focusInput(body.length)
+          }}
+        />
         <span className="grow" />
         <button className="btn btn-ghost btn-sm" onClick={() => openReply(detail, true)}>
           <ReplyAll size={13} /> {t(locale, 'action.replyAll')}

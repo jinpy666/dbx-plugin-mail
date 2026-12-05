@@ -25,26 +25,289 @@
   outline-color: color-mix(in srgb, var(--accent) 55%, transparent);
 }
 
-/* 展开卡右上角的收起箭头 */
+/* 展开卡行尾的收起箭头（随 .msg-line 排版，不遮挡右侧时间戳） */
 .msg-collapse {
-  position: absolute;
-  top: 7px;
-  right: 7px;
-  width: 26px;
-  height: 26px;
-  border-radius: 7px;
+  flex: none;
+  width: 24px;
+  height: 24px;
+  margin-right: -4px;
+  border-radius: 6px;
   display: grid;
   place-items: center;
   color: var(--ink-faint);
   background: transparent;
   border: none;
   cursor: pointer;
-  z-index: 1;
 }
 
 .msg-collapse:hover {
   background: color-mix(in srgb, var(--ink) 8%, transparent);
   color: var(--ink);
+}
+
+/* ---- 发件人/收件人查看与复制 ---- */
+
+.msg-addr-copy {
+  cursor: pointer;
+  border-radius: 5px;
+  padding: 1px 4px;
+  margin: -1px -4px;
+  user-select: text;
+  transition: background 120ms ease, color 120ms ease;
+}
+
+.msg-addr-copy:hover {
+  background: color-mix(in srgb, var(--ink) 6%, transparent);
+  color: var(--ink);
+}
+
+.msg-to-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+  font-size: 12px;
+  color: var(--ink-dim);
+}
+
+.msg-to-label {
+  flex: none;
+  color: var(--ink-dim);
+}
+
+.msg-to-summary {
+  flex: 1;
+  min-width: 0;
+  text-align: left;
+  font-size: 12px;
+  color: var(--ink-dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 1px 4px;
+  margin: -1px -4px;
+  border-radius: 5px;
+  transition: background 120ms ease, color 120ms ease;
+}
+
+.msg-to-summary:hover {
+  background: color-mix(in srgb, var(--ink) 5%, transparent);
+  color: var(--ink);
+}
+
+.msg-to-pill {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ink-dim);
+  background: var(--pill);
+  border: 1px solid var(--hairline);
+  white-space: nowrap;
+  transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+
+.msg-to-pill:hover {
+  background: var(--pill-hover);
+  color: var(--ink);
+  border-color: var(--border);
+}
+
+.msg-to-copy {
+  flex: none;
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  display: grid;
+  place-items: center;
+  color: var(--ink-faint);
+  transition: background 120ms ease, color 120ms ease;
+}
+
+.msg-to-copy:hover {
+  background: color-mix(in srgb, var(--ink) 7%, transparent);
+  color: var(--ink);
+}
+
+.msg-to-copy.copied,
+.msg-rcpt-action.copied {
+  color: var(--green);
+}
+
+.msg-rcpt-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  max-width: 100%;
+  padding: 1px 5px;
+  margin: -1px 0 -1px -4px;
+  border-radius: 6px;
+  cursor: pointer;
+  user-select: text;
+  transition: background 120ms ease, color 120ms ease;
+}
+
+.msg-rcpt-inline:hover {
+  background: color-mix(in srgb, var(--ink) 6%, transparent);
+  color: var(--ink);
+}
+
+.msg-rcpt-inline-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.msg-rcpt-inline .msg-rcpt-icon {
+  opacity: 0;
+  flex: none;
+  display: inline-flex;
+  color: var(--ink-faint);
+  transition: opacity 120ms ease, color 120ms ease;
+}
+
+.msg-rcpt-inline:hover .msg-rcpt-icon,
+.msg-rcpt-inline:focus-visible .msg-rcpt-icon,
+.msg-rcpt-inline.copied .msg-rcpt-icon {
+  opacity: 1;
+}
+
+.msg-rcpt-inline.copied .msg-rcpt-icon {
+  color: var(--green);
+}
+
+.msg-rcpt-panel {
+  margin-top: 4px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--ink) 3%, transparent);
+  border: 1px solid var(--hairline);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.msg-rcpt-group {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.msg-rcpt-group-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.msg-rcpt-group-label {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--ink-faint);
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+}
+
+.msg-rcpt-spacer {
+  flex: 1;
+}
+
+.msg-rcpt-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ink-dim);
+  white-space: nowrap;
+  transition: background 120ms ease, color 120ms ease;
+}
+
+.msg-rcpt-action:hover {
+  background: color-mix(in srgb, var(--ink) 7%, transparent);
+  color: var(--ink);
+}
+
+.msg-rcpt-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  max-height: 168px;
+  overflow-y: auto;
+  min-width: 0;
+}
+
+.msg-rcpt-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--ink);
+  background: var(--view);
+  border: 1px solid var(--border);
+  cursor: pointer;
+  user-select: text;
+  transition: border-color 120ms ease, background 120ms ease, color 120ms ease;
+}
+
+.msg-rcpt-chip:hover {
+  border-color: var(--accent);
+  background: var(--accent-tint);
+}
+
+.msg-rcpt-chip.copied {
+  border-color: color-mix(in srgb, var(--green) 55%, transparent);
+  background: color-mix(in srgb, var(--green) 10%, transparent);
+}
+
+.msg-rcpt-name {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.msg-rcpt-email {
+  color: var(--ink-dim);
+  overflow-wrap: anywhere;
+}
+
+.msg-rcpt-chip:hover .msg-rcpt-email {
+  color: var(--ink);
+}
+
+.msg-rcpt-chip .msg-rcpt-icon {
+  flex: none;
+  display: inline-flex;
+  color: var(--ink-faint);
+  opacity: 0.65;
+  transition: opacity 120ms ease, color 120ms ease;
+}
+
+.msg-rcpt-chip:hover .msg-rcpt-icon,
+.msg-rcpt-chip:focus-visible .msg-rcpt-icon,
+.msg-rcpt-chip.copied .msg-rcpt-icon {
+  opacity: 1;
+}
+
+.msg-rcpt-chip.copied .msg-rcpt-icon {
+  color: var(--green);
 }
 
 /* ---- R07：重要度徽标（与列表侧同一语义色 --destructive） ---- */

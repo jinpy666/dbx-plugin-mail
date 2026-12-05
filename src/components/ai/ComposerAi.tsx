@@ -14,7 +14,7 @@
  * 识别走 isAiUnavailable）。
  */
 import { useEffect, useRef, useState } from 'react'
-import { ChevronDown, Loader2, Sparkles, Wand2 } from 'lucide-react'
+import { ChevronDown, ChevronLeft, Loader2, Sparkles, Wand2 } from 'lucide-react'
 import { toast } from 'sonner'
 import '../../styles/ai.css'
 import { t } from '../../lib/i18n'
@@ -42,11 +42,19 @@ export interface ComposerAiProps {
   locale: string
   /** 回复场景传会话 id：启用「快速回复」与草稿上下文 */
   threadId?: string
+  /** 回复具体哪封消息（快速回复框/回复场景传 detail.id） */
+  replyToMessageId?: number | string
   /** 草稿上下文：账户 / 发件身份 / 是否已有签名 */
   accountId?: number
   selfEmail?: string
   senderName?: string
   hasSignature?: boolean
+  /** 仅正文场景（如阅读器底部快速回复框）：AI 起草直接填入回复正文，不展示主题/收件人勾选 */
+  bodyOnly?: boolean
+  /** 按钮尺寸：'sm' 对齐阅读器底部快速回复工具条 */
+  size?: 'sm' | 'md'
+  /** 是否有可改写文本；传入 false 时禁用改写入口并给出提示 */
+  canRewrite?: boolean
   /** 撰写器当前字段（用于判断草稿是否会覆盖已有内容） */
   current: { subject: string; to: string; cc: string; bcc: string }
   /** 当前选中的正文文本（改写对象）；无选中时改写整段由集成者兜底 */
@@ -65,10 +73,14 @@ type DraftField = 'subject' | 'to' | 'cc' | 'bcc' | 'body'
 export function ComposerAi({
   locale,
   threadId,
+  replyToMessageId,
   accountId,
   selfEmail,
   senderName,
   hasSignature,
+  bodyOnly = false,
+  size = 'md',
+  canRewrite,
   current,
   getSelection,
   onInsert,
@@ -80,6 +92,7 @@ export function ComposerAi({
   const [prompt, setPrompt] = useState('')
   const [busy, setBusy] = useState(false)
   const [enabled, setEnabled] = useState<boolean | null>(null)
+  const [disabledReason, setDisabledReason] = useState<'notConfigured' | 'privacyOff'>('notConfigured')
   const [replies, setReplies] = useState<QuickReply[]>([])
   const [review, setReview] = useState<AiDraftResult | null>(null)
   const [selected, setSelected] = useState<Record<DraftField, boolean>>({
@@ -92,28 +105,56 @@ export function ComposerAi({
   const rootRef = useRef<HTMLDivElement | null>(null)
 
   useEffect(() => {
+    let alive = true
     void aiStatus()
-      .then((status) => setEnabled(status.configured && status.privacy))
-      .catch(() => setEnabled(false))
-  }, [])
+      .then((status) => {
+        if (!alive) return
+        setEnabled(status.configured && status.privacy)
+        if (!status.configured) setDisabledReason('notConfigured')
+        else if (!status.privacy) setDisabledReason('privacyOff')
+      })
+      .catch(() => {
+        if (!alive) return
+        setEnabled(false)
+        setDisabledReason('notConfigured')
+      })
+    return () => {
+      alive = false
+    }
+  }, [threadId])
 
   useEffect(() => {
     if (!open) return
     const onOutside = (event: MouseEvent) => {
-      if (rootRef.current && !rootRef.current.contains(event.target as Node)) setOpen(false)
+      if (rootRef.current && !rootRef.current.contains(event.target as Node)) {
+        setOpen(false)
+        setPanel('none')
+      }
+    }
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setOpen(false)
+        setPanel('none')
+      }
     }
     window.addEventListener('mousedown', onOutside)
-    return () => window.removeEventListener('mousedown', onOutside)
+    window.addEventListener('keydown', onKey)
+    return () => {
+      window.removeEventListener('mousedown', onOutside)
+      window.removeEventListener('keydown', onKey)
+    }
   }, [open])
 
   const guard = (error: unknown): string => {
     const unavailable = isAiUnavailable(error)
     if (unavailable === 'notConfigured') {
       setEnabled(false)
+      setDisabledReason('notConfigured')
       return t(locale, 'ai.notConfigured')
     }
     if (unavailable === 'privacyOff') {
       setEnabled(false)
+      setDisabledReason('privacyOff')
       return t(locale, 'ai.privacyOff')
     }
     return error instanceof Error ? error.message : String(error)
@@ -137,11 +178,22 @@ export function ComposerAi({
       const result = await aiDraft({
         prompt: wanted,
         threadId,
+        replyToMessageId,
         accountId,
         selfEmail,
         senderName,
         hasSignature,
       })
+      if (bodyOnly) {
+        if (result.text.trim()) {
+          onApplyDraft({ body: result.text })
+          toast.success(t(locale, 'ai.quickReply.applied'))
+        }
+        setPrompt('')
+        setOpen(false)
+        setPanel('none')
+        return
+      }
       // 生成后先给用户确认：不直接插入，默认勾选撰写器里还空着的字段。
       setReview(result)
       setSelected({
@@ -157,6 +209,10 @@ export function ComposerAi({
   const rewrite = (mode: (typeof REWRITE_MODES)[number]) =>
     run(async () => {
       const selection = getSelection()
+      if (!selection.trim()) {
+        toast.info(t(locale, 'ai.rewriteEmpty'))
+        return
+      }
       const result = await aiRewrite({ text: selection, mode })
       if (selection) onReplaceSelection(result.text)
       else onInsert(result.text)
@@ -244,15 +300,24 @@ export function ComposerAi({
   }
 
   const disabled = enabled === false
+  const disabledTitle = disabledReason === 'privacyOff' ? t(locale, 'ai.privacyOff') : t(locale, 'ai.notConfigured')
+  const rewriteDisabled = canRewrite === false
 
   return (
     <div className="ai-composer" ref={rootRef} data-test="ai-composer">
       <button
-        className="btn ai-composer-btn"
+        type="button"
+        className={`btn${size === 'sm' ? ' btn-sm' : ''} ai-composer-btn`}
         data-test="ai-composer-toggle"
         disabled={disabled || busy}
-        title={disabled ? t(locale, 'ai.notConfigured') : t(locale, 'ai.menu')}
-        onClick={() => setOpen((value) => !value)}
+        title={disabled ? disabledTitle : t(locale, 'ai.menu')}
+        onClick={() => {
+          setOpen((value) => {
+            const next = !value
+            if (!next) setPanel('none')
+            return next
+          })
+        }}
       >
         {busy ? <Loader2 size={13} className="ai-spin" /> : <Wand2 size={13} />}
         {t(locale, 'ai.menu')}
@@ -263,14 +328,29 @@ export function ComposerAi({
         <div className="ai-composer-menu" role="menu" data-test="ai-composer-menu">
           {panel === 'none' ? (
             <>
-              <button className="ai-menu-item" role="menuitem" data-test="ai-draft" onClick={() => setPanel('draft')}>
+              <button
+                type="button"
+                className="ai-menu-item"
+                role="menuitem"
+                data-test="ai-draft"
+                onClick={() => setPanel('draft')}
+              >
                 <Sparkles size={13} /> {t(locale, 'ai.draft')}
               </button>
-              <button className="ai-menu-item" role="menuitem" data-test="ai-rewrite" onClick={() => setPanel('rewrite')}>
+              <button
+                type="button"
+                className="ai-menu-item"
+                role="menuitem"
+                data-test="ai-rewrite"
+                disabled={rewriteDisabled}
+                title={rewriteDisabled ? t(locale, 'ai.rewriteEmpty') : undefined}
+                onClick={() => setPanel('rewrite')}
+              >
                 <Wand2 size={13} /> {t(locale, 'ai.rewrite')}
               </button>
               {threadId ? (
                 <button
+                  type="button"
                   className="ai-menu-item"
                   role="menuitem"
                   data-test="ai-quick"
@@ -284,14 +364,38 @@ export function ComposerAi({
 
           {panel === 'draft' ? (
             <div className="ai-draft-form">
+              <div className="ai-subpanel-head">
+                <button
+                  type="button"
+                  className="ai-subpanel-back"
+                  aria-label={t(locale, 'ai.back')}
+                  onClick={() => setPanel('none')}
+                >
+                  <ChevronLeft size={13} />
+                </button>
+                <span>{t(locale, 'ai.draft')}</span>
+              </div>
               <textarea
                 className="input"
                 data-test="ai-draft-prompt"
                 placeholder={t(locale, 'ai.draftPrompt')}
                 value={prompt}
+                autoFocus
                 onChange={(event) => setPrompt(event.target.value)}
+                onKeyDown={(event) => {
+                  if ((event.metaKey || event.ctrlKey) && event.key === 'Enter' && prompt.trim() && !busy) {
+                    event.preventDefault()
+                    void draft()
+                  }
+                }}
               />
-              <button className="btn btn-primary" disabled={!prompt.trim() || busy} onClick={() => void draft()}>
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                disabled={!prompt.trim() || busy}
+                onClick={() => void draft()}
+              >
+                {busy ? <Loader2 size={13} className="ai-spin" /> : <Sparkles size={13} />}
                 {t(locale, 'ai.draft')}
               </button>
             </div>
@@ -324,10 +428,15 @@ export function ComposerAi({
                 ))}
               </div>
               <div className="ai-draft-review-actions">
-                <button className="btn btn-sm btn-primary" disabled={!anySelected || busy} onClick={applyReview}>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-primary"
+                  disabled={!anySelected || busy}
+                  onClick={applyReview}
+                >
                   {t(locale, 'ai.draft.applySelected')}
                 </button>
-                <button className="btn btn-sm btn-ghost" disabled={busy} onClick={cancelReview}>
+                <button type="button" className="btn btn-sm btn-ghost" disabled={busy} onClick={cancelReview}>
                   {t(locale, 'ai.draft.cancel')}
                 </button>
               </div>
@@ -336,12 +445,25 @@ export function ComposerAi({
 
           {panel === 'rewrite' ? (
             <div className="ai-rewrite-modes">
+              <div className="ai-subpanel-head">
+                <button
+                  type="button"
+                  className="ai-subpanel-back"
+                  aria-label={t(locale, 'ai.back')}
+                  onClick={() => setPanel('none')}
+                >
+                  <ChevronLeft size={13} />
+                </button>
+                <span>{t(locale, 'ai.rewrite')}</span>
+              </div>
               {REWRITE_MODES.map((mode) => (
                 <button
                   key={mode}
+                  type="button"
                   className="ai-menu-item"
                   role="menuitem"
                   data-test={`ai-rewrite-${mode}`}
+                  disabled={busy}
                   onClick={() => void rewrite(mode)}
                 >
                   {t(locale, `ai.mode.${mode}`)}
@@ -352,10 +474,22 @@ export function ComposerAi({
 
           {panel === 'quick' ? (
             <div className="ai-quick-list" data-test="ai-quick-list">
+              <div className="ai-subpanel-head">
+                <button
+                  type="button"
+                  className="ai-subpanel-back"
+                  aria-label={t(locale, 'ai.back')}
+                  onClick={() => setPanel('none')}
+                >
+                  <ChevronLeft size={13} />
+                </button>
+                <span>{t(locale, 'ai.quickReplies')}</span>
+              </div>
               {replies.length ? (
                 replies.map((reply, index) => (
                   <button
                     key={index}
+                    type="button"
                     className="ai-menu-item"
                     role="menuitem"
                     onClick={() => {

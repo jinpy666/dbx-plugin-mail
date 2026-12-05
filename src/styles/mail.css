@@ -1095,10 +1095,11 @@
   padding: 10px 10px;
   border-radius: 8px;
   width: 100%;
+  min-width: 0;
   text-align: left;
 }
 
-.msg-head:hover {
+button.msg-head:hover {
   background: color-mix(in srgb, var(--ink) 3.5%, transparent);
 }
 
@@ -1115,13 +1116,16 @@
 }
 
 .msg-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
   flex: 1;
   min-width: 0;
 }
 
 .msg-line {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   gap: 8px;
   min-width: 0;
 }
@@ -1150,9 +1154,13 @@
   color: var(--ink-faint);
   font-variant-numeric: tabular-nums;
   flex: none;
+  white-space: nowrap;
 }
 
 .msg-to {
+  display: block;
+  min-width: 0;
+  max-width: 100%;
   font-size: 12px;
   color: var(--ink-dim);
   overflow: hidden;
