@@ -15,8 +15,8 @@ import { openAiPanel } from './panel'
 import { SummaryCard } from './SummaryCard'
 import { TranslateCard } from './TranslateCard'
 
-function panelFor(locale: string, title: string, content: ReactNode) {
-  openAiPanel({ title, locale, content: () => content })
+function panelFor(locale: string, title: string, content: (close: () => void) => ReactNode) {
+  openAiPanel({ title, locale, content })
 }
 
 extraReaderActions.push(
@@ -26,11 +26,15 @@ extraReaderActions.push(
     title: 'AI 摘要',
     icon: <Sparkles size={15} />,
     run: (ctx) => {
-      panelFor(
-        ctx.locale,
-        'AI 摘要',
-        <SummaryCard threadId={ctx.thread.threadId} locale={ctx.locale} />,
-      )
+      panelFor(ctx.locale, 'AI 摘要', (close) => (
+        <SummaryCard
+          threadId={ctx.thread.threadId}
+          locale={ctx.locale}
+          message={ctx.message}
+          messageId={ctx.messageIds[0]}
+          onClose={close}
+        />
+      ))
     },
   },
   {
@@ -41,11 +45,9 @@ extraReaderActions.push(
     run: (ctx) => {
       const messageId = ctx.messageIds[0]
       if (!messageId) return
-      panelFor(
-        ctx.locale,
-        '翻译',
-        <TranslateCard messageId={messageId} locale={ctx.locale} locales={[ctx.locale]} />,
-      )
+      panelFor(ctx.locale, '翻译', () => (
+        <TranslateCard messageId={messageId} locale={ctx.locale} locales={[ctx.locale]} />
+      ))
     },
   },
 )

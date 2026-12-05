@@ -6,22 +6,39 @@
  * 建议回复/日历建议；未配置或隐私关时给出引导而不是裸错误。
  * Reader 的「AI 摘要」入口（readerActions.tsx）在面板里挂它；集成者也可在
  * 阅读器正文下方直接挂 <SummaryCard threadId={...} locale={...} />。
+ *
+ * 建议回复是完整链路：点「用它回复」→ openReply 打开撰写器并预填正文（光标
+ * 落在建议文字末尾）→ 用户就地编辑 → 发送；缺少消息上下文时只保留「复制」退路。
  */
 import { useCallback, useEffect, useState } from 'react'
-import { CalendarPlus, Loader2, RefreshCw, Sparkles, TriangleAlert } from 'lucide-react'
+import { CalendarPlus, Copy, Loader2, RefreshCw, Reply, Sparkles, TriangleAlert } from 'lucide-react'
 import { toast } from 'sonner'
 import '../../styles/ai.css'
 import { t } from '../../lib/i18n'
+import { openMessage, type MessageDetail } from '../../lib/rpc'
+import { openReply } from '../../stores/composer'
 import {
   aiSummarize,
   isAiUnavailable,
   type AiSummary,
 } from '../../lib/rpc/ai'
 
-export function SummaryCard({ threadId, locale }: { threadId: number | string; locale: string }) {
+export interface SummaryCardProps {
+  threadId: number | string
+  locale: string
+  /** 当前激活的消息详情；有它才能「用它回复」（决定收件人与引用内容） */
+  message?: MessageDetail | null
+  /** message 尚未加载时按 id 兜底取详情 */
+  messageId?: number
+  /** 挂在面板里时传入：点「用它回复」后关闭面板，把视线交给撰写器 */
+  onClose?: () => void
+}
+
+export function SummaryCard({ threadId, locale, message, messageId, onClose }: SummaryCardProps) {
   const [summary, setSummary] = useState<AiSummary | null>(null)
   const [model, setModel] = useState('')
   const [loading, setLoading] = useState(false)
+  const [replying, setReplying] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
   const load = useCallback(async () => {
@@ -60,6 +77,38 @@ export function SummaryCard({ threadId, locale }: { threadId: number | string; l
     void navigator.clipboard
       ?.writeText(`${suggestion.title} @ ${suggestion.start}${suggestion.end ? ` → ${suggestion.end}` : ''}`)
       .catch(() => undefined)
+  }
+
+  const replyText = summary?.proposedReply?.trim() ?? ''
+  // 有 message 或 messageId 才可能拿到收件人与引用内容；否则只能复制
+  const canReply = Boolean(replyText) && (Boolean(message) || messageId != null)
+
+  const useReply = async () => {
+    if (!replyText || replying) return
+    let detail = message ?? null
+    if (!detail) {
+      if (messageId == null) return
+      setReplying(true)
+      try {
+        detail = await openMessage(messageId)
+      } catch (caught) {
+        toast.error(caught instanceof Error ? caught.message : String(caught))
+        return
+      } finally {
+        setReplying(false)
+      }
+    }
+    // 正文的转义与插入位置由 openReply 负责（模型输出不走 HTML 透传）
+    openReply(detail, false, replyText)
+    onClose?.()
+  }
+
+  const copyReply = () => {
+    if (!replyText) return
+    void navigator.clipboard?.writeText(replyText).then(
+      () => toast.success(t(locale, 'ai.summary.replyCopied')),
+      () => toast.error(t(locale, 'ai.summary.copyFailed')),
+    )
   }
 
   return (
@@ -129,6 +178,25 @@ export function SummaryCard({ threadId, locale }: { threadId: number | string; l
             <div className="ai-summary-section">
               <div className="ai-summary-label">{t(locale, 'ai.summary.proposedReply')}</div>
               <div className="ai-summary-quote">{summary.proposedReply}</div>
+              <div className="ai-summary-actions">
+                <button
+                  className="btn btn-primary btn-sm"
+                  data-test="ai-summary-use-reply"
+                  disabled={!canReply || replying}
+                  title={canReply ? undefined : t(locale, 'ai.summary.replyUnavailable')}
+                  onClick={() => void useReply()}
+                >
+                  {replying ? <Loader2 size={13} className="ai-spin" /> : <Reply size={13} />}
+                  {t(locale, 'ai.summary.useReply')}
+                </button>
+                <button
+                  className="btn btn-ghost btn-sm"
+                  data-test="ai-summary-copy-reply"
+                  onClick={copyReply}
+                >
+                  <Copy size={13} /> {t(locale, 'ai.summary.copyReply')}
+                </button>
+              </div>
             </div>
           ) : null}
 

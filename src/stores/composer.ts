@@ -36,6 +36,8 @@ export interface Composer {
   sending: boolean
   savedAt: number
   touched: boolean
+  /** 打开后把光标落到正文首段末尾（建议回复等预填正文场景） */
+  focusTop?: boolean
   error: string
 }
 
@@ -242,7 +244,14 @@ function withPrefix(subject: string, prefix: string): string {
   return new RegExp(`^${prefix}`, 'i').test(clean) ? clean : `${prefix}${clean}`
 }
 
-export function openReply(detail: MessageDetail, all = false): string {
+/**
+ * 打开回复撰写器。
+ *
+ * replyText：AI 建议回复等预填正文——由本函数负责转义并放在引用块之前，
+ * 调用方不要自己拼 HTML；`focusTop` 让撰写器打开后把光标落在正文首段末尾，
+ * 用户可以直接接着改。
+ */
+export function openReply(detail: MessageDetail, all = false, replyText = ''): string {
   // W7：settings.locale 可能是 'host' 哨兵——取 ui store 已解析的 locale
   const locale = useUI.getState().locale
   const own = detail.accountEmail.toLowerCase()
@@ -258,6 +267,10 @@ export function openReply(detail: MessageDetail, all = false): string {
   }
   const accountId = detail.accountId
   const references = [...detail.references, detail.messageId].filter(Boolean)
+  // 预填正文是模型输出：按纯文本转义，绝不透传 HTML
+  const preamble = replyText.trim()
+    ? `<p>${escapeHtml(replyText.trim()).replace(/\n/g, '<br>')}</p>`
+    : ''
   return useComposer.getState().open({
     mode: all ? 'replyAll' : 'reply',
     accountId,
@@ -265,10 +278,11 @@ export function openReply(detail: MessageDetail, all = false): string {
     cc: cc.join(', '),
     showCc: cc.length > 0,
     subject: withPrefix(detail.subject, 'Re: '),
-    html: quoteBlock(detail, locale) + signatureHtml(accountId),
+    html: preamble + quoteBlock(detail, locale) + signatureHtml(accountId),
     threadId: String(detail.threadId),
     inReplyTo: detail.messageId,
     references,
+    focusTop: Boolean(preamble),
   })
 }
 

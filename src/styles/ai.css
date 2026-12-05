@@ -260,6 +260,20 @@
   align-self: flex-start;
 }
 
+/* 建议回复动作行：主按钮进撰写器，次按钮复制 */
+.ai-summary-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.ai-summary-actions .btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
 /* ---------- 翻译卡 ---------- */
 
 .ai-target-select {

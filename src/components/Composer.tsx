@@ -318,6 +318,26 @@ function ComposerWindow({ composer, stacked }: { composer: Composer; stacked: bo
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [composer.key])
 
+  // 预填正文（AI 建议回复）打开时，把光标落到首段末尾：用户直接接着改、改完就发。
+  const focusTopDone = useRef('')
+  useEffect(() => {
+    if (!composer.focusTop || focusTopDone.current === composer.key) return
+    const element = bodyRef.current
+    if (!element) return
+    focusTopDone.current = composer.key
+    // 已经主动定位过，首次点击正文时不再被 placeReplyCaret 抢走
+    caretPlaced.current = true
+    element.focus()
+    const first = element.firstElementChild
+    if (!first) return
+    const range = document.createRange()
+    range.selectNodeContents(first)
+    range.collapse(false)
+    const selection = window.getSelection()
+    selection?.removeAllRanges()
+    selection?.addRange(range)
+  }, [composer.key, composer.focusTop])
+
   useEffect(() => {
     if (!composer.touched) return
     const timer = window.setTimeout(() => {
