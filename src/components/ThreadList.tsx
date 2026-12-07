@@ -31,6 +31,7 @@ import {
 } from 'lucide-react'
 import { t } from '../lib/i18n'
 import { avatarColor, displayName, formatListTime, initials } from '../lib/format'
+import { clearMailDrag, writeMailDrag } from '../lib/mailDnd'
 import {
   parseSearch,
   parseSearchQuery,
@@ -136,6 +137,7 @@ export function ThreadList() {
   const [confirmMarkAll, setConfirmMarkAll] = useState(false)
   const [routeMenuFor, setRouteMenuFor] = useState<string | null>(null)
   const [selMoreOpen, setSelMoreOpen] = useState(false)
+  const [draggingIds, setDraggingIds] = useState<number[]>([])
   const selectAllRef = useRef<HTMLInputElement | null>(null)
   const menuRef = useRef<HTMLDivElement | null>(null)
   const inputRef = useRef<HTMLInputElement | null>(null)
@@ -927,7 +929,38 @@ export function ThreadList() {
               return (
                 <button
                   key={`${thread.accountId}-${thread.threadId}`}
-                  className={`thread-row ${active ? 'active' : ''} ${checked ? 'selected' : ''} ${thread.unread > 0 ? 'unread' : ''}`}
+                  className={`thread-row ${active ? 'active' : ''} ${checked ? 'selected' : ''} ${draggingIds.includes(thread.latestId) ? 'drag-source' : ''} ${thread.unread > 0 ? 'unread' : ''}`}
+                  draggable
+                  onDragStart={(event) => {
+                    // 拖已勾选的行 = 拖全部勾选；拖未勾选的行 = 只拖这一行
+                    const ids =
+                      checked && mail.checked.length > 0 ? mail.checked : [thread.latestId]
+                    const items = ids.flatMap((id) => {
+                      const row = displayThreads.find((item) => item.latestId === id)
+                      return row
+                        ? [{ id: row.latestId, accountId: row.accountId, mailboxId: row.mailboxId }]
+                        : []
+                    })
+                    if (!items.length) {
+                      event.preventDefault()
+                      return
+                    }
+                    writeMailDrag(
+                      event.dataTransfer,
+                      {
+                        items,
+                        selectedIds: Array.from(new Set([...mail.checked, ...ids])),
+                      },
+                      t(locale, 'dnd.dragCount', { count: items.length }),
+                    )
+                    setDraggingIds(items.map((item) => item.id))
+                    document.body.classList.add('mail-dragging')
+                  }}
+                  onDragEnd={() => {
+                    setDraggingIds([])
+                    document.body.classList.remove('mail-dragging')
+                    clearMailDrag()
+                  }}
                   onClick={(event) => {
                     if (event.ctrlKey || event.metaKey) {
                       mail.toggleCheck(thread.latestId)

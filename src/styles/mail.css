@@ -338,6 +338,59 @@
   font-weight: 600;
 }
 
+/* 邮件拖拽经过可接收文件夹时的高亮 + 松开确认 */
+.nav-row.drop-target {
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
+  box-shadow: inset 0 0 0 2px var(--accent);
+}
+
+.nav-row.drop-target .nav-icon {
+  opacity: 1;
+}
+
+.nav-drop-hint {
+  flex: none;
+  margin-left: auto;
+  padding: 1px 7px;
+  border-radius: var(--r-pill);
+  background: var(--accent);
+  color: #fff;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 18px;
+  white-space: nowrap;
+}
+
+/* 拖拽时压暗未参与拖拽的列表行，突出多选集合 */
+body.mail-dragging .thread-row:not(.drag-source) {
+  opacity: 0.5;
+}
+
+body.mail-dragging .thread-row.drag-source {
+  opacity: 0.92;
+}
+
+/* 自定义拖拽浮层：比整行更小，并带上「移动 N 封」的数量 */
+.mail-drag-ghost {
+  position: fixed;
+  top: -200px;
+  left: -200px;
+  z-index: 9999;
+  display: inline-flex;
+  align-items: center;
+  padding: 8px 14px;
+  border-radius: var(--r-pill);
+  background: var(--accent);
+  color: #fff;
+  font-size: 12.5px;
+  font-weight: 700;
+  white-space: nowrap;
+  box-shadow: var(--shadow-pop);
+  pointer-events: none;
+}
+
 .nav-row .nav-icon {
   flex: none;
   opacity: 0.72;

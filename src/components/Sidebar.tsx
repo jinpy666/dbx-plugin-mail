@@ -1,5 +1,5 @@
 import { Fragment, useEffect, useRef, useState } from 'react'
-import type { CSSProperties } from 'react'
+import type { CSSProperties, DragEvent } from 'react'
 import {
   Archive,
   Check,
@@ -25,7 +25,9 @@ import { ChevronDown, ChevronUp } from 'lucide-react'
 import type { LucideIcon } from 'lucide-react'
 import { t } from '../lib/i18n'
 import * as api from '../lib/rpc'
+import type { Mailbox } from '../lib/rpc'
 import { isAppOnlyAccount } from '../lib/rpc/account'
+import { clearMailDrag, peekMailDrag, readMailDrag } from '../lib/mailDnd'
 import { moveSavedSearch } from '../lib/rpc/search'
 import { retainSavedCounts, useSavedCounts } from './search/useSavedCounts'
 import { viewsNavSections } from './nav/viewsSections'
@@ -125,6 +127,71 @@ export function Sidebar() {
     canRename: boolean
     canDelete: boolean
   } | null>(null)
+  const [dropFolderId, setDropFolderId] = useState<number | null>(null)
+  /** 松手后先确认再移动：ids 只含落点账户的邮件 */
+  const [pendingDrop, setPendingDrop] = useState<{
+    ids: number[]
+    selectedIds: number[]
+    mailbox: Mailbox
+    folderName: string
+  } | null>(null)
+
+  /** 只有可写文件夹接收邮件：不可选、草稿、已发送不接收；账户不匹配也不接收 */
+  const canAcceptMail = (mailbox: Mailbox): boolean => {
+    if (!mailbox.selectable || mailbox.role === 'drafts' || mailbox.role === 'sent') return false
+    const drag = peekMailDrag()
+    return !!drag && drag.items.some((item) => item.accountId === mailbox.accountId)
+  }
+
+  const folderDropProps = (mailbox: Mailbox, folderName: string = mailbox.name) => ({
+    onDragOver: (event: DragEvent<HTMLButtonElement>) => {
+      if (!canAcceptMail(mailbox)) return
+      event.preventDefault()
+      event.dataTransfer.dropEffect = 'move'
+      if (dropFolderId !== mailbox.id) setDropFolderId(mailbox.id)
+    },
+    onDragLeave: (event: DragEvent<HTMLButtonElement>) => {
+      if (event.currentTarget.contains(event.relatedTarget as Node | null)) return
+      if (dropFolderId === mailbox.id) setDropFolderId(null)
+    },
+    onDrop: (event: DragEvent<HTMLButtonElement>) => {
+      if (!canAcceptMail(mailbox)) return
+      event.preventDefault()
+      setDropFolderId(null)
+      const drag = readMailDrag(event.dataTransfer)
+      clearMailDrag()
+      if (!drag) return
+      // 一次只移动落点账户的邮件；松手后弹确认，确认前不改动数据
+      const ids = drag.items
+        .filter((item) => item.accountId === mailbox.accountId)
+        .map((item) => item.id)
+      if (!ids.length) return
+      setPendingDrop({ ids, selectedIds: drag.selectedIds, mailbox, folderName })
+    },
+  })
+
+  const confirmDrop = () => {
+    if (!pendingDrop) return
+    const { ids, selectedIds, mailbox } = pendingDrop
+    setPendingDrop(null)
+    void useMail
+      .getState()
+      .moveTo(ids, mailbox.id)
+      .then(() => {
+        // afterMove 清空勾选：恢复未移动的其它账户/行
+        for (const id of selectedIds) {
+          if (!ids.includes(id)) useMail.getState().toggleCheck(id)
+        }
+        toast.success(t(locale, 'toast.moved'))
+      })
+      .catch((error) =>
+        toast.error(
+          t(locale, 'toast.moveFailed', {
+            message: error instanceof Error ? error.message : String(error),
+          }),
+        ),
+      )
+  }
 
   const LABEL_COLORS = ['#3584e4', '#22a06b', '#f5b301', '#f59e0b', '#8b5cf6', '#d946ef', '#ff5b4d', '#64748b']
 
@@ -607,11 +674,17 @@ export function Sidebar() {
                   // 第一个仍用角色名，后面重复的用服务器上的名字区分
                   const sameRole = own.filter((item) => item.role === mailbox.role)
                   const duplicated = sameRole.findIndex((item) => item.id === mailbox.id) > 0
+                  const displayName = duplicated
+                    ? mailbox.name
+                    : ROLE_KEYS[mailbox.role]
+                      ? t(locale, ROLE_KEYS[mailbox.role])
+                      : mailbox.name
                   return (
                     <button
                       key={mailbox.id}
-                      className={`nav-row ${active ? 'active' : ''}`}
+                      className={`nav-row ${active ? 'active' : ''} ${dropFolderId === mailbox.id ? 'drop-target' : ''}`}
                       data-role={mailbox.role}
+                      {...folderDropProps(mailbox, displayName)}
                       onClick={() => setScope({ kind: 'mailbox', mailboxId: mailbox.id, accountId: account.id })}
                       onContextMenu={(event) => {
                         event.preventDefault()
@@ -629,14 +702,12 @@ export function Sidebar() {
                       <span className="nav-icon">
                         <Icon size={15} />
                       </span>
-                      <span className="nav-text">
-                        {duplicated
-                          ? mailbox.name
-                          : ROLE_KEYS[mailbox.role]
-                            ? t(locale, ROLE_KEYS[mailbox.role])
-                            : mailbox.name}
-                      </span>
-                      {unread > 0 && <span className="nav-count">{unread}</span>}
+                      <span className="nav-text">{displayName}</span>
+                      {dropFolderId === mailbox.id ? (
+                        <span className="nav-drop-hint">{t(locale, 'dnd.releaseToMove')}</span>
+                      ) : (
+                        unread > 0 && <span className="nav-count">{unread}</span>
+                      )}
                     </button>
                   )
                 })}
@@ -645,8 +716,9 @@ export function Sidebar() {
                 return (
                   <button
                     key={mailbox.id}
-                    className={`nav-row ${active ? 'active' : ''}`}
+                    className={`nav-row ${active ? 'active' : ''} ${dropFolderId === mailbox.id ? 'drop-target' : ''}`}
                     data-role="folder"
+                    {...folderDropProps(mailbox)}
                     onClick={() => setScope({ kind: 'mailbox', mailboxId: mailbox.id, accountId: account.id })}
                     onContextMenu={(event) => {
                       event.preventDefault()
@@ -666,7 +738,11 @@ export function Sidebar() {
                       <Folder size={15} />
                     </span>
                     <span className="nav-text">{mailbox.name}</span>
-                    {mailbox.unread > 0 && <span className="nav-count">{mailbox.unread}</span>}
+                    {dropFolderId === mailbox.id ? (
+                      <span className="nav-drop-hint">{t(locale, 'dnd.releaseToMove')}</span>
+                    ) : (
+                      mailbox.unread > 0 && <span className="nav-count">{mailbox.unread}</span>
+                    )}
                   </button>
                 )
               })}
@@ -855,6 +931,49 @@ export function Sidebar() {
               })()}
           </div>
         </>
+      )}
+
+      {pendingDrop && (
+        <div className="overlay" style={{ zIndex: 50 }} onClick={() => setPendingDrop(null)}>
+          <div
+            className="dialog sm"
+            role="dialog"
+            aria-modal="true"
+            data-testid="dnd-confirm-dialog"
+            onClick={(event) => event.stopPropagation()}
+          >
+            <div className="dialog-head">
+              <h2>{t(locale, 'dnd.confirmTitle')}</h2>
+              <button className="icon-btn" onClick={() => setPendingDrop(null)}>
+                <X size={16} />
+              </button>
+            </div>
+            <div className="dialog-body">
+              <p style={{ margin: 0, lineHeight: 1.6 }}>
+                {t(locale, 'dnd.confirmBody', {
+                  count: pendingDrop.ids.length,
+                  folder: pendingDrop.folderName,
+                })}
+              </p>
+            </div>
+            <div className="dialog-foot">
+              <button
+                className="btn"
+                data-testid="dnd-cancel"
+                onClick={() => setPendingDrop(null)}
+              >
+                {t(locale, 'action.cancel')}
+              </button>
+              <button
+                className="btn btn-primary"
+                data-testid="dnd-confirm"
+                onClick={confirmDrop}
+              >
+                {t(locale, 'dnd.confirmAction')}
+              </button>
+            </div>
+          </div>
+        </div>
       )}
 
       {labelDraft && (
