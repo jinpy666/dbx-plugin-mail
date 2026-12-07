@@ -314,6 +314,32 @@ fn graph_mailbox_matches(protocol: MailProtocol, current: &str, requested: &str)
     protocol == MailProtocol::Graph && current.trim().eq_ignore_ascii_case(requested)
 }
 
+/// 宿主送来的注册（tenant / client id / secret）是否换过。
+///
+/// 只比内存覆盖层里 core 上一次存下的那份：宿主来源的 secret 从不落盘，覆盖层
+/// 为空说明是进程重启后的重连（持久化里的注册属于向导/迁移账户），此时无法也
+/// 不该联网验证，仍走快速重连。同一进程内 secret 变了就必须联网探测——否则错误
+/// secret 被静默接受，宿主以为连上了，要等第一次同步才暴露。
+fn graph_registration_changed(
+    handle: &EngineHandle,
+    account_id: i64,
+    registration: &str,
+) -> bool {
+    registration_differs(
+        handle
+            .credentials()
+            .overlay_get(account_id, Slot::GraphApp)
+            .as_deref(),
+        registration,
+    )
+}
+
+/// 覆盖层里有旧注册且与本次不同才算「换了」；没有旧注册（进程刚重启，或账户
+/// 从来没有宿主注册）时无法判断，按未变处理，保持快速重连。
+fn registration_differs(current: Option<&str>, incoming: &str) -> bool {
+    current.is_some_and(|current| current != incoming)
+}
+
 /// 宿主连接参数 → core 的 Graph 纯后台建号参数。邮箱即 UPN 的常见形态兜底：
 /// `user_id` 留空时 `mailbox` 为空，由 core 按邮箱地址处理。
 fn graph_app_args(spec: &crate::hostconn::Spec) -> AddGraphAppAccountArgs {
@@ -346,13 +372,15 @@ fn graph_registration_json(args: &AddGraphAppAccountArgs) -> String {
 /// 宿主连接的 Graph 账户：只接纯后台（`auth_mode=app`，client credentials，
 /// 无浏览器交互）。流程与密码账户同构：
 ///
-/// 1. 已有同邮箱账户、且本次仍读同一个邮箱时走**快速重连**：注册只覆盖内存
-///    覆盖层，不联网探测，connect 立刻返回。宿主必须等 connect 返回才建工作台
-///    tab，所以这里省下的 1-2 秒直接变成 tab 的打开速度；凭据/租户是否仍然
-///    可用交给 core 的同步 worker，失败以账户状态（`syncError`）在 tab 里呈现；
-/// 2. 首次建号或改了读取的邮箱时 `add_graph_app_account` 幂等建号/重新登记
-///    （它会联网探测租户与邮箱，secret 错误或租户不可达在这里直接失败，
-///    不建「空壳」账户）；
+/// 1. 已有同邮箱账户、且本次仍读同一个邮箱**且 secret 没变**时走**快速重连**：
+///    注册只覆盖内存覆盖层，不联网探测，connect 立刻返回。宿主必须等 connect
+///    返回才建工作台 tab，所以这里省下的 1-2 秒直接变成 tab 的打开速度；凭据/
+///    租户是否仍然可用交给 core 的同步 worker，失败以账户状态（`syncError`）
+///    在 tab 里呈现；
+/// 2. 首次建号、换了读取的邮箱，或宿主送来了**不同的 secret**（编辑连接）时
+///    `add_graph_app_account` 幂等建号/重新登记（它会联网探测租户与邮箱，secret
+///    错误或租户不可达在这里直接失败，不建「空壳」账户）。换了 secret 必须联网：
+///    否则错误 secret 会被静默接受，宿主以为连上了，实际要等第一次同步才暴露；
 /// 3. client secret **从不落盘**：调用被包在 `graph_scope(true)`（只进内存）里，
 ///    core 对 `Slot::GraphApp` 的 `store` 只写内存覆盖层，持久化保管里不会出现
 ///    宿主的注册信息——不存在「先落盘、事后删除」的窗口，进程被杀也不留副本；
@@ -385,7 +413,12 @@ fn connect_graph(app: &Arc<App>, handle: &EngineHandle, spec: &crate::hostconn::
     let args = graph_app_args(spec);
     let registration = graph_registration_json(&args);
     // 快速重连判定必须赶在 `args` 被移动前算完（要读 core 的账户配置）。
-    let reconnect = existing.filter(|id| graph_same_mailbox(app, core, *id, &args));
+    // secret/租户/应用登记与内存里的不同（宿主编辑了连接）时不能走快速重连：
+    // 换过的错误 secret 必须由 core 联网探测当场拒掉，账户保持原样。
+    let reconnect = existing.filter(|id| {
+        graph_same_mailbox(app, core, *id, &args)
+            && !graph_registration_changed(handle, *id, &registration)
+    });
 
     let account_id = match reconnect {
         Some(account_id) => {
@@ -1105,6 +1138,29 @@ mod tests {
         // core 能原样解析回来（camelCase 契约）
         let parsed: GraphAppRegistration = serde_json::from_str(&json_text).unwrap();
         assert_eq!(parsed.client_secret, "s3cret-value");
+    }
+
+    /// 「换了 secret 就不再走快速重连」的纯判定：没有内存注册（进程重启）时保持
+    /// 快速重连；有权重时只有内容不同才算换过。
+    #[test]
+    fn registration_differs_only_when_a_previous_registration_is_replaced() {
+        let registration = graph_registration_json(&graph_app_args(
+            &crate::hostconn::spec_from_lifecycle(&graph_app_lifecycle("conn-g")).unwrap(),
+        ));
+        assert!(!registration_differs(None, &registration));
+        assert!(!registration_differs(Some(&registration), &registration));
+
+        let wrong = {
+            let mut payload = graph_app_lifecycle("conn-g");
+            payload["connection"]["connection_secrets"]["client_secret"] = json!("wrong-secret");
+            graph_registration_json(&graph_app_args(
+                &crate::hostconn::spec_from_lifecycle(&payload).unwrap(),
+            ))
+        };
+        assert!(registration_differs(Some(&registration), &wrong));
+        // 同一份注册换成另一个租户/应用同样要联网复核。
+        let other = registration.replace("tenant-1", "tenant-2");
+        assert!(registration_differs(Some(&registration), &other));
     }
 
     #[test]
