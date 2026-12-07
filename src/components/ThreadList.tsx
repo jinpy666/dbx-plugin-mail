@@ -12,6 +12,8 @@ import {
   Inbox,
   LayoutPanelLeft,
   ListFilter,
+  MailOpen,
+  MoreHorizontal,
   MoreVertical,
   PanelLeft,
   Loader2,
@@ -24,6 +26,7 @@ import {
   Settings2,
   Star,
   Trash2,
+  TriangleAlert,
   X,
 } from 'lucide-react'
 import { t } from '../lib/i18n'
@@ -46,6 +49,8 @@ import { openDraft } from '../stores/composer'
 import { cancelOutbox, deleteOutbox, retryOutbox } from '../lib/rpc'
 import { extraListActions } from './list/extraActions'
 import { extraListRuleActions } from './list/extraActions.rules'
+import { BatchLabelMenu } from './list/BatchLabelMenu'
+import { BatchMoveMenu } from './list/BatchMoveMenu'
 import { SearchHints, SearchHintsOpenButton } from './search/SearchHints'
 import { SortMenu } from './search/SortMenu'
 import { useServerSearch } from './search/useServerSearch'
@@ -130,6 +135,7 @@ export function ThreadList() {
   const [importantOnly, setImportantOnly] = useState(false)
   const [confirmMarkAll, setConfirmMarkAll] = useState(false)
   const [routeMenuFor, setRouteMenuFor] = useState<string | null>(null)
+  const [selMoreOpen, setSelMoreOpen] = useState(false)
   const selectAllRef = useRef<HTMLInputElement | null>(null)
   const menuRef = useRef<HTMLDivElement | null>(null)
   const inputRef = useRef<HTMLInputElement | null>(null)
@@ -293,6 +299,15 @@ export function ThreadList() {
     // W4-A「仅重要」：前端按 highImportance 过滤当前列表，不必后端支持
     return importantOnly ? base.filter((item) => item.highImportance) : base
   }, [displayThreads, searchOrder, importantOnly])
+
+  /** 勾选行的会话信息：批量移动/标签需要按账户分组，星标需要判断当前是否全星标 */
+  const checkedThreads = useMemo(
+    () => displayThreads.filter((thread) => mail.checked.includes(thread.latestId)),
+    [displayThreads, mail.checked],
+  )
+  const allStarred = checkedThreads.length > 0 && checkedThreads.every((thread) => thread.flagged)
+  /** 勾选全在垃圾邮件里时，垃圾按钮切换成「移出垃圾邮件」 */
+  const allJunk = checkedThreads.length > 0 && checkedThreads.every((thread) => thread.mailboxRole === 'junk')
 
   const groupedThreads = useMemo(() => {
     if (!mail.settings.groupMailByDate) {
@@ -741,24 +756,116 @@ export function ThreadList() {
           >
             <Trash2 size={15} />
           </button>
+          <BatchMoveMenu ids={mail.checked} threads={displayThreads} />
+          <BatchLabelMenu ids={mail.checked} threads={displayThreads} />
           <button
             className="icon-btn"
-            title={t(locale, 'action.export')}
+            title={t(locale, allStarred ? 'action.unflag' : 'action.flag')}
             style={{ color: 'inherit' }}
-            onClick={async () => {
-              const dir = await pickDirectory('', t(locale, 'dir.title'))
-              if (!dir) return
-              try {
-                const paths = await mail.exportEml(mail.checked, dir)
-                toast.success(t(locale, 'toast.exported', { count: paths.length }))
-                mail.clearCheck()
-              } catch (error) {
-                toast.error(error instanceof Error ? error.message : String(error))
-              }
-            }}
+            data-testid="sel-star"
+            onClick={() =>
+              void mail
+                .setMessageFlag(mail.checked, { flagged: !allStarred })
+                .catch((error) => toast.error(error instanceof Error ? error.message : String(error)))
+            }
           >
-            <Download size={15} />
+            <Star size={15} fill={allStarred ? 'currentColor' : 'none'} />
           </button>
+          <div style={{ position: 'relative' }}>
+            <button
+              className="icon-btn"
+              title={t(locale, 'action.more')}
+              style={{ color: 'inherit' }}
+              data-testid="sel-more"
+              onClick={() => setSelMoreOpen(!selMoreOpen)}
+            >
+              <MoreHorizontal size={15} />
+            </button>
+            {selMoreOpen && (
+              <>
+                <div
+                  style={{ position: 'fixed', inset: 0, zIndex: 30 }}
+                  onClick={() => setSelMoreOpen(false)}
+                />
+                <div className="menu" style={{ right: 0, top: 32 }}>
+                  <button
+                    onClick={() => {
+                      setSelMoreOpen(false)
+                      void (allJunk ? mail.notSpam(mail.checked) : mail.spam(mail.checked)).catch(
+                        (error) =>
+                          toast.error(
+                            t(locale, 'toast.moveFailed', {
+                              message: error instanceof Error ? error.message : String(error),
+                            }),
+                          ),
+                      )
+                    }}
+                  >
+                    {allJunk ? <Inbox size={14} /> : <TriangleAlert size={14} />}{' '}
+                    {t(locale, allJunk ? 'action.notSpam' : 'action.spam')}
+                  </button>
+                  <div className="sep" />
+                  <button
+                    onClick={() => {
+                      setSelMoreOpen(false)
+                      void mail
+                        .setMessageFlag(mail.checked, { seen: false })
+                        .then(() => toast.success(t(locale, 'toast.markedUnread')))
+                        .catch((error) =>
+                          toast.error(error instanceof Error ? error.message : String(error)),
+                        )
+                    }}
+                  >
+                    <Mail size={14} /> {t(locale, 'action.markUnread')}
+                  </button>
+                  <button
+                    onClick={() => {
+                      setSelMoreOpen(false)
+                      void mail
+                        .setMessageFlag(mail.checked, { seen: true })
+                        .then(() => toast.success(t(locale, 'toast.markedRead')))
+                        .catch((error) =>
+                          toast.error(error instanceof Error ? error.message : String(error)),
+                        )
+                    }}
+                  >
+                    <MailOpen size={14} /> {t(locale, 'action.markRead')}
+                  </button>
+                  <button
+                    onClick={async () => {
+                      setSelMoreOpen(false)
+                      const dir = await pickDirectory('', t(locale, 'dir.title'))
+                      if (!dir) return
+                      try {
+                        const paths = await mail.exportEml(mail.checked, dir)
+                        toast.success(t(locale, 'toast.exported', { count: paths.length }))
+                        mail.clearCheck()
+                      } catch (error) {
+                        toast.error(error instanceof Error ? error.message : String(error))
+                      }
+                    }}
+                  >
+                    <Download size={14} /> {t(locale, 'action.export')}
+                  </button>
+                  {/* B0 插槽：扩展批量动作（稍后处理/规则等）收进「更多」，窄列表不挤占工具条 */}
+                  {[...extraListActions, ...extraListRuleActions].map((action) => (
+                    <button
+                      key={action.id}
+                      onClick={() => {
+                        setSelMoreOpen(false)
+                        action.run({
+                          threadIds: mail.checked,
+                          clearSelection: () => mail.clearCheck(),
+                        })
+                      }}
+                    >
+                      {action.icon} {action.title}
+                    </button>
+                  ))}
+                </div>
+              </>
+            )}
+          </div>
           <button
             className="icon-btn"
             title={t(locale, 'action.clearSelection')}
@@ -767,18 +874,6 @@ export function ThreadList() {
           >
             <X size={15} />
           </button>
-          {/* B0 插槽：后续批次在 extraListActions 注册批量动作，不直接改本文件 */}
-          {[...extraListActions, ...extraListRuleActions].map((action) => (
-            <button
-              key={action.id}
-              className="icon-btn"
-              title={action.title}
-              style={{ color: 'inherit' }}
-              onClick={() => action.run({ threadIds: mail.checked, clearSelection: () => mail.clearCheck() })}
-            >
-              {action.icon}
-            </button>
-          ))}
         </div>
       )}
 
@@ -832,8 +927,7 @@ export function ThreadList() {
               return (
                 <button
                   key={`${thread.accountId}-${thread.threadId}`}
-                  className={`thread-row ${active ? 'active' : ''} ${thread.unread > 0 ? 'unread' : ''}`}
-                  style={checked ? { boxShadow: 'inset 0 0 0 2px var(--accent)' } : undefined}
+                  className={`thread-row ${active ? 'active' : ''} ${checked ? 'selected' : ''} ${thread.unread > 0 ? 'unread' : ''}`}
                   onClick={(event) => {
                     if (event.ctrlKey || event.metaKey) {
                       mail.toggleCheck(thread.latestId)

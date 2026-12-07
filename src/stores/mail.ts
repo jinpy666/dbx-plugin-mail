@@ -170,6 +170,10 @@ interface MailState {
   setMessageFlag: (ids: number[], patch: { seen?: boolean; flagged?: boolean; answered?: boolean }) => Promise<void>
   archive: (ids: number[]) => Promise<void>
   trash: (ids: number[]) => Promise<void>
+  /** 批量标记垃圾邮件：按角色让后端解析各账户的 junk 文件夹 */
+  spam: (ids: number[]) => Promise<void>
+  /** 批量移出垃圾邮件：回到各账户的收件箱 */
+  notSpam: (ids: number[]) => Promise<void>
   moveTo: (ids: number[], mailboxId: number) => Promise<void>
   toggleCheck: (id: number) => void
   clearCheck: () => void
@@ -702,6 +706,20 @@ export const useMail = create<MailState>((set, get) => ({
     await api.moveMessages(ids, { kind: 'trash' })
     afterMove(set, get, ids)
     useUndo.getState().recordUndo(t(useUI.getState().locale, 'undo.kind.trash'), Promise.resolve())
+  },
+
+  spam: async (ids) => {
+    if (!ids.length) return
+    await api.moveMessages(ids, { kind: 'junk' })
+    afterMove(set, get, ids)
+    useUndo.getState().recordUndo(t(useUI.getState().locale, 'undo.kind.spam'), Promise.resolve())
+  },
+
+  notSpam: async (ids) => {
+    if (!ids.length) return
+    await api.moveMessages(ids, { kind: 'notjunk' })
+    afterMove(set, get, ids)
+    useUndo.getState().recordUndo(t(useUI.getState().locale, 'undo.kind.not_spam'), Promise.resolve())
   },
 
   moveTo: async (ids, mailboxId) => {

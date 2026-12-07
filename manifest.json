@@ -3,7 +3,7 @@
   "manifest_version": 1,
   "id": "io.dbx.mail",
   "name": "Mail",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "publisher": "jinpy",
   "description": "One local-first mail workbench for DBX: IMAP/SMTP, Microsoft 365 (Graph), JMAP, POP3 and local mail; a split inbox with bulk actions and importance badges; snooze, reminders and scheduled send with undo; rules and server-side Sieve; identities, signatures and OpenPGP; calendar and contacts with invitations and sync; AI summary and translate behind a privacy gate; a files view; and 20 permission-gated MCP tools for AI automation. Mail copies stay on your machine — offline reading and sending included.",
   "icon": "assets/plugin.svg",

@@ -398,10 +398,12 @@ export function demoMailMove(params: Record<string, unknown>): Promise<unknown> 
     const message = messageById.get(id)
     if (!message) continue
     const accountBoxes = mailboxes.filter((item) => item.accountId === message.accountId)
+    // notjunk 在演示数据里没有独立角色：放回收件箱，与后端 NotSpam 语义一致
+    const role = destination.kind === 'notjunk' ? 'inbox' : destination.kind
     const target =
       destination.kind === 'mailbox'
         ? accountBoxes.find((item) => item.id === destination.mailboxId)
-        : accountBoxes.find((item) => item.role === (destination.kind === 'trash' ? 'trash' : destination.kind))
+        : accountBoxes.find((item) => item.role === role)
     if (target) {
       message.mailboxId = target.id
       message.mailboxRole = target.role

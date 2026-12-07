@@ -343,7 +343,7 @@ export function setFlags(
 
 export function moveMessages(
   ids: number[],
-  destination: { kind: 'archive' | 'trash' | 'junk' | 'mailbox'; mailboxId?: number },
+  destination: { kind: 'archive' | 'trash' | 'junk' | 'notjunk' | 'mailbox'; mailboxId?: number },
 ): Promise<{ ok: boolean }> {
   return call('mail/move', { ids, destination }, NETWORK_TIMEOUT)
 }

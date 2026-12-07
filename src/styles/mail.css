@@ -694,6 +694,12 @@
   background: var(--selected-row);
 }
 
+/* 多选选中：用背景色而不是描边，相邻选中行不会出现重叠边框 */
+.thread-row.selected,
+.thread-row.selected:hover {
+  background: var(--accent-tint);
+}
+
 .thread-row .row-avatar {
   width: 38px;
   height: 38px;
@@ -1887,8 +1893,9 @@ html[data-theme="dark"] .mail-html {
 .selection-bar {
   display: flex;
   align-items: center;
-  gap: 6px;
-  padding: 7px 12px;
+  flex-wrap: nowrap;
+  gap: 4px;
+  padding: 6px 10px;
   margin: 0 10px 8px;
   border-radius: var(--r-pill);
   background: var(--accent-tint-strong);
@@ -1896,10 +1903,34 @@ html[data-theme="dark"] .mail-html {
   font-size: 12.5px;
   font-weight: 700;
   animation: pop 120ms ease-out;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.selection-bar::-webkit-scrollbar {
+  display: none;
 }
 
 .selection-bar .grow {
-  flex: 1;
+  flex: 1 1 auto;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* 窄列表列里保持单行：按钮收紧，低频动作收进「更多」 */
+.selection-bar .icon-btn {
+  width: 26px;
+  height: 26px;
+}
+
+/* 多选操作弹层里的账户分组标题（跨账户移动文件夹时） */
+.selection-menu-title {
+  padding: 6px 10px 3px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--muted);
 }
 
 .empty-list {

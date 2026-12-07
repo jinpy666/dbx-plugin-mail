@@ -14,6 +14,7 @@ import {
   FileCode2,
   Forward,
   ImageOff,
+  Inbox,
   Info,
   KeyRound,
   Loader2,
@@ -414,22 +415,39 @@ export function Reader() {
             <Trash2 size={15} />
           </button>
           <span className="cap-sep" />
-          <button
-            className="cap-btn"
-            title={t(locale, 'action.spam')}
-            disabled={!junkMailbox}
-            onClick={() => {
-              if (!junkMailbox) return
-              void mail
-                .moveTo(ids, junkMailbox.id)
-                .then(() => toast.success(t(locale, 'toast.spam')))
-                .catch((error) =>
-                  toast.error(t(locale, 'toast.moveFailed', { message: String(error) })),
-                )
-            }}
-          >
-            <TriangleAlert size={15} />
-          </button>
+          {thread.mailboxRole === 'junk' ? (
+            <button
+              className="cap-btn"
+              title={t(locale, 'action.notSpam')}
+              onClick={() => {
+                void mail
+                  .notSpam(ids)
+                  .then(() => toast.success(t(locale, 'undo.kind.not_spam')))
+                  .catch((error) =>
+                    toast.error(t(locale, 'toast.moveFailed', { message: String(error) })),
+                  )
+              }}
+            >
+              <Inbox size={15} />
+            </button>
+          ) : (
+            <button
+              className="cap-btn"
+              title={t(locale, 'action.spam')}
+              disabled={!junkMailbox}
+              onClick={() => {
+                if (!junkMailbox) return
+                void mail
+                  .moveTo(ids, junkMailbox.id)
+                  .then(() => toast.success(t(locale, 'toast.spam')))
+                  .catch((error) =>
+                    toast.error(t(locale, 'toast.moveFailed', { message: String(error) })),
+                  )
+              }}
+            >
+              <TriangleAlert size={15} />
+            </button>
+          )}
           <div style={{ position: 'relative' }}>
             <button
               className={`cap-btn ${moveOpen ? 'active' : ''}`}
