@@ -1,0 +1,5 @@
+# 上游迁移编号 -> 本地编号：<原名> <新名>
+# 本地 080 槽位属于 0004 的 080_graph_app_only.sql（已发布库 user_version 80），
+# scripts/vendor-flectar.sh 在叠补丁后按本表改名，并把 db/migrations.rs 的
+# include_str! 指向新名字（见 0003 补丁）。
+080_server_rule_mirrors.sql 081_server_rule_mirrors.sql

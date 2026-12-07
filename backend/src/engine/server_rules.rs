@@ -42,6 +42,7 @@ fn answer_from(params: &Value) -> Result<Option<ServerRulesAnswer>, RpcError> {
         return match kind {
             "replaceChanges" => Ok(Some(ServerRulesAnswer::ReplaceChanges)),
             "replaceOthers" => Ok(Some(ServerRulesAnswer::ReplaceOthers)),
+            "runAlongside" => Ok(Some(ServerRulesAnswer::RunAlongside)),
             _ => Err(RpcError::invalid("服务器规则回答无效")),
         };
     }
@@ -49,6 +50,8 @@ fn answer_from(params: &Value) -> Result<Option<ServerRulesAnswer>, RpcError> {
     match kind {
         "replaceChanges" => Ok(Some(ServerRulesAnswer::ReplaceChanges)),
         "replaceOthers" => Ok(Some(ServerRulesAnswer::ReplaceOthers)),
+        // Gmail/Outlook：允许应用改账户邮件设置（或在用户自有过滤器旁并行）。
+        "runAlongside" => Ok(Some(ServerRulesAnswer::RunAlongside)),
         "runBefore" => {
             let name = value
                 .get("name")

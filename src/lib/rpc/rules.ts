@@ -112,6 +112,11 @@ export type RuleHereWhy =
   | 'label'
   | 'unsupported'
   | 'after'
+  | 'text'
+  | 'address'
+  | 'combined'
+  | 'size'
+  | 'order'
 
 /** 一条只能在应用内跑的规则及原因（core RuleHere） */
 export interface RuleHere {
@@ -126,6 +131,12 @@ export type ServerRulesState =
   | { kind: 'others' }
   | { kind: 'runBefore'; detail: string }
   | { kind: 'edited' }
+  /** Gmail/Outlook：允许应用改邮件设置后才在服务器上跑 */
+  | { kind: 'allow' }
+  /** Gmail/Outlook：应用放上去的过滤器在别处被改过 */
+  | { kind: 'changed' }
+  /** Gmail/Outlook：用户自有过滤器会归档邮件，规则可与它们并行 */
+  | { kind: 'alongside' }
   | { kind: 'failed'; detail: string }
 
 /** 一个账户服务器规则的上次检查状态（core ServerRules） */
@@ -140,11 +151,12 @@ export interface ServerRulesStatus {
   checkedAt: number | null
 }
 
-/** 对服务器脚本问题的回答（core ServerRulesAnswer：RunBefore(String)/ReplaceChanges/ReplaceOthers） */
+/** 对服务器脚本问题的回答（core ServerRulesAnswer：RunBefore(String)/ReplaceChanges/ReplaceOthers/RunAlongside） */
 export type ServerRulesAnswer =
   | { kind: 'runBefore'; name: string }
   | { kind: 'replaceChanges' }
   | { kind: 'replaceOthers' }
+  | { kind: 'runAlongside' }
 
 /** `rules/serverStatus` `{accountId?}`：不传 accountId 时返回全部已检查账户 */
 export function serverRulesStatus(params: { accountId?: number } = {}): Promise<{ items: ServerRulesStatus[] }> {

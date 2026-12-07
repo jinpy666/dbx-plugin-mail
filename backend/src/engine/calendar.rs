@@ -523,6 +523,13 @@ pub fn event_save(app: &Arc<App>, handle: &EngineHandle, params: &Value) -> RpcR
             all_day: patch.all_day,
             attendees: patch.attendees,
             notify: patch.notify,
+            // 单次事件改写（上游 calendar/edit.rs）：「只改这一次 / 改整个系列」
+            // 的参数原样透传；前端暂未提供入口，缺省即整条事件更新。
+            occurrence: event.get("occurrence").and_then(Value::as_i64),
+            series: event
+                .get("series")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
         };
         app.rt
             .block_on(core.update_event(args))

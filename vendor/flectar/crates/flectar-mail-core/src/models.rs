@@ -1056,7 +1056,7 @@ pub fn clean_account_name(name: &str) -> Option<String> {
     (!name.is_empty()).then_some(name)
 }
 
-/// Mail imported into folders that exist only on this device. It belongs to
+/// Mail kept in folders that exist only on this device. It belongs to
 /// an account of protocol [`MailProtocol::Local`], which account lists leave
 /// out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -2168,6 +2168,17 @@ pub enum ServerRulesState {
     /// Flectar Mail's script on the server was changed elsewhere. Rules run
     /// there again once the user lets the app replace those changes.
     Edited,
+    /// Gmail or Microsoft can run some of the rules once the user lets the
+    /// app change the account's mail settings.
+    Allow,
+    /// The filters or inbox rules the app put on Gmail or Microsoft's server
+    /// were changed there or by another device. Rules run there again once
+    /// the user lets the app replace them.
+    Changed,
+    /// The user's own Gmail filters or Outlook rules move mail out of the
+    /// Inbox and leave the app's rules to run on it too, though the app
+    /// never sees that mail. Rules run there once the user lets them.
+    Alongside,
     /// The server can't take the rules, for this reason.
     Failed(String),
 }
@@ -2200,6 +2211,18 @@ pub enum RuleHereWhy {
     Unsupported,
     /// A rule before it runs in the app, and server rules run first.
     After,
+    /// It compares text, which the server doesn't compare as the app does.
+    Text,
+    /// It compares part of an address, or a name, where the server compares
+    /// whole addresses only.
+    Address,
+    /// It combines conditions, which the server can't do as the app does.
+    Combined,
+    /// It compares sizes, which the server measures another way.
+    Size,
+    /// A rule before it files mail away or stops the rules, which the
+    /// server can't do in order.
+    Order,
 }
 
 /// The user's go-ahead for a [`ServerRulesState`] that waits for one.
@@ -2211,6 +2234,9 @@ pub enum ServerRulesAnswer {
     ReplaceChanges,
     /// Replace the rules another device put on the server.
     ReplaceOthers,
+    /// Run the rules on Gmail or Microsoft's server beside the user's own
+    /// filters there, which file some mail away.
+    RunAlongside,
 }
 
 /// How the user can leave a mailing list, for the confirmation shown before
@@ -2493,6 +2519,25 @@ impl ActionKind {
             ActionKind::Send => "send",
         }
     }
+    /// Whether it moves mail to another mailbox. A draft that waits to be
+    /// sent stays where it is, as its send files it.
+    pub fn moves_mail(&self) -> bool {
+        matches!(
+            self,
+            ActionKind::Archive
+                | ActionKind::Unarchive
+                | ActionKind::Trash
+                | ActionKind::Spam
+                | ActionKind::NotSpam
+                | ActionKind::Move
+        )
+    }
+    /// Whether mail that waits to be sent stays out of it: a move, since the
+    /// send files the draft, and a permanent deletion, since a send of mail
+    /// that is gone would fail, or go out from another device.
+    pub fn keeps_waiting_mail_out(&self) -> bool {
+        self.moves_mail() || *self == ActionKind::DeletePermanently
+    }
     pub fn parse(s: &str) -> Option<Self> {
         Some(match s {
             "mark_read" => ActionKind::MarkRead,
@@ -2674,6 +2719,22 @@ pub enum CancelledSend {
     /// still send it: it holds the send, may be sending it right now, or
     /// can't hear of the cancel yet.
     MayStillGoOut,
+}
+
+/// The drafts a move or permanent deletion leaves where they are because they
+/// wait to be sent, of the mail it was asked to act on (see
+/// `Core::kept_for_sending`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KeptForSending {
+    /// Drafts that wait for a time the user chose. Cancel send stops them.
+    pub scheduled: Vec<i64>,
+    /// Drafts on their way out: being sent, in their undo-send window, or
+    /// taken by their mail server.
+    pub sending: Vec<i64>,
+    /// Whether the move moves, or the deletion deletes, other mail in every
+    /// conversation it keeps a draft of. Where it would act on nothing else,
+    /// it is refused.
+    pub moves_other_mail: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -3618,9 +3679,22 @@ pub struct Settings {
     /// When the voice profile was last learned (ms epoch; 0 = never).
     #[serde(default)]
     pub voice_learned_at: i64,
-    /// Minutes before a meeting to fire a desktop reminder; 0 disables.
-    #[serde(default = "default_notify_lead")]
-    pub meeting_notify_lead_minutes: i64,
+    /// Remind of events before they start, on this device.
+    #[serde(default = "default_true")]
+    pub event_reminders: bool,
+    /// How many minutes before they start the events kept here remind of
+    /// them when they have no reminders of their own: the ones made here
+    /// and the invitations answered from mail. 0 reminds as one starts.
+    /// All-day events get none, as in other calendars.
+    #[serde(default = "default_event_reminder_minutes")]
+    pub default_reminders: Vec<i64>,
+    /// How many minutes a snoozed reminder waits to show again.
+    #[serde(default = "default_reminder_snooze_minutes")]
+    pub reminder_snooze_minutes: i64,
+    /// The sound reminders play: empty for the system's reminder sound, or
+    /// "none".
+    #[serde(default)]
+    pub reminder_sound: String,
     /// Which invitations found in mail join the calendar before an answer.
     #[serde(default)]
     pub add_invitations: AddInvitations,
@@ -3900,8 +3974,13 @@ fn default_true() -> bool {
     true
 }
 
-fn default_notify_lead() -> i64 {
-    10
+/// Fifteen minutes, as in most calendars.
+fn default_event_reminder_minutes() -> Vec<i64> {
+    vec![15]
+}
+
+fn default_reminder_snooze_minutes() -> i64 {
+    5
 }
 
 fn default_sync_interval_minutes() -> i64 {
@@ -4033,7 +4112,10 @@ impl Default for Settings {
             voice_drafting: false,
             voice_profile: String::new(),
             voice_learned_at: 0,
-            meeting_notify_lead_minutes: 10,
+            event_reminders: true,
+            default_reminders: default_event_reminder_minutes(),
+            reminder_snooze_minutes: default_reminder_snooze_minutes(),
+            reminder_sound: String::new(),
             add_invitations: AddInvitations::default(),
             notifications_enabled: true,
             sync_interval_minutes: default_sync_interval_minutes(),
@@ -4132,6 +4214,8 @@ pub struct CalendarEvent {
     pub description: Option<String>,
     pub attendees: Vec<EventAttendee>,
     pub join_url: Option<String>,
+    /// The event's web page (its URL property), when it has one.
+    pub url: Option<String>,
     /// Our response to the invite: ACCEPTED | TENTATIVE | DECLINED.
     pub rsvp_status: Option<String>,
     /// Created in Flectar Mail (vs. parsed from an incoming invite).
@@ -4234,6 +4318,14 @@ pub struct EventAttendee {
     /// (its DTSTAMP), so an older answer read later doesn't replace it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answered_at: Option<i64>,
+    /// How they are invited, when not as a required guest: OPT-PARTICIPANT,
+    /// NON-PARTICIPANT or CHAIR (RFC 5545 ROLE).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    /// What they are, when not a person: GROUP, RESOURCE, ROOM or UNKNOWN
+    /// (RFC 5545 CUTYPE).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cutype: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -4361,6 +4453,18 @@ pub struct UpdateEventArgs {
     /// Email an updated REQUEST ICS to attendees (organizer only).
     #[serde(default = "default_true")]
     pub notify: bool,
+    /// Edit one occurrence of a repeating event, the one with this
+    /// RECURRENCE-ID (ms since the epoch, UTC), with the fields above as
+    /// that occurrence is to read. Its guests hear of it from the calendar
+    /// server, which schedules (RFC 6638), as the answers to one occurrence
+    /// go.
+    #[serde(default)]
+    pub occurrence: Option<i64>,
+    /// With `occurrence`, edit every event of the series as that one was
+    /// edited: the series moves as far as it did and takes the fields that
+    /// changed, and events changed on their own keep their own changes.
+    #[serde(default)]
+    pub series: bool,
 }
 
 // Deliberately no `Debug`: it would print the CalDAV app password.

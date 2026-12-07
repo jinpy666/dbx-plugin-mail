@@ -17,7 +17,7 @@
 set -euo pipefail
 
 UPSTREAM_URL="https://github.com/flectar/mail"
-UPSTREAM_COMMIT="9d738e3910f7531994179f05dc54e84c53260548"
+UPSTREAM_COMMIT="1977d5f28ce660934e279de92c9eedd1c15e0322"
 JMAP_CLIENT_VERSION="0.4.2"
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -118,19 +118,33 @@ cp "$src/THIRD_PARTY_NOTICES.md" "$VENDOR_DIR/THIRD_PARTY_NOTICES.md"
 cp "$src/crates/jmap-client/LICENSE-APACHE" "$VENDOR_DIR/jmap-client-LICENSE-APACHE"
 cp "$src/crates/jmap-client/LICENSE-MIT" "$VENDOR_DIR/jmap-client-LICENSE-MIT"
 
-# 迁移号守卫：本地补丁新增了 db/migrations/080_graph_app_only.sql（Graph 纯后台
-# 账户：重建 accounts 表放开协议约束 + folders/messages 的 Graph 列），迁移按
-# 数组顺序、序号即 user_version。Graph 迁移始终排在本地列表末尾；上游一旦自己也
-# 有了 >= 080 的迁移，两条线会在同一个 user_version 上分叉（已按旧号建过库的用户
-# 会被跳过或重放），必须把 Graph 后移并更新这里的守卫——所以在叠补丁之前先拦住。
+# 迁移号：本地补丁新增的 db/migrations/080_graph_app_only.sql（Graph 纯后台账户：
+# 重建 accounts 表放开协议约束 + folders/messages 的 Graph 列）已随发布的库走到
+# user_version 80，**80 这个槽位永远属于我们**。上游自己也出现 >= 080 的迁移时，
+# 上游编号整体后移一位，映射写在 scripts/vendor-patches/migrations-shift.txt；
+# 叠补丁之前先核对上游每个 >= 080 的迁移都在映射里（漏登记就报错，不猜）。
 GRAPH_MIGRATION=80
-upstream_max_migration="$(
-  ls "$VENDOR_DIR/crates/flectar-mail-core/src/db/migrations/" \
-    | sed -n 's/^\([0-9][0-9]*\)_.*\.sql$/\1/p' | sort -n | tail -n1
-)"
-if [ -n "$upstream_max_migration" ] && [ "$((10#$upstream_max_migration))" -ge "$GRAPH_MIGRATION" ]; then
-  echo "ERROR: 上游已有迁移 ${upstream_max_migration}（>= $GRAPH_MIGRATION）；本地补丁的 080_graph_app_only.sql 需要后移" >&2
-  echo "       （同时改 db/migrations.rs 里的注册顺序与各处对 user_version 的假设），再更新 scripts/vendor-patches/。" >&2
+shift_file="$ROOT/scripts/vendor-patches/migrations-shift.txt"
+migrations_dir="$VENDOR_DIR/crates/flectar-mail-core/src/db/migrations"
+if [ ! -f "$shift_file" ]; then
+  echo "ERROR: 缺少 $shift_file（上游 >= $GRAPH_MIGRATION 的迁移如何改名）" >&2
+  exit 1
+fi
+unmapped=""
+for file in $(ls "$migrations_dir"); do
+  case "$file" in
+    [0-9][0-9][0-9]_*.sql) ;;
+    *) continue ;;
+  esac
+  number="${file%%_*}"
+  if [ "$((10#$number))" -ge "$GRAPH_MIGRATION" ] \
+    && ! grep -qE "^${file}[[:space:]]" "$shift_file"; then
+    unmapped="$unmapped $file"
+  fi
+done
+if [ -n "$unmapped" ]; then
+  echo "ERROR: 上游迁移未在 $shift_file 登记改名：$unmapped" >&2
+  echo "       本地 080 槽位已发布；给每个上游 >= $GRAPH_MIGRATION 的迁移加一行「原名 后移一位的名字」。" >&2
   exit 1
 fi
 
@@ -152,6 +166,29 @@ for patch in "$patch_dir"/*.patch; do
   applied_patches+=("$name")
   echo "==> vendor: 已应用 $name"
 done
+
+# 迁移后移：数组顺序就是 user_version，上游 >= 080 的迁移改名到 081 起，
+# db/migrations.rs 里的 include_str! 由 0003 补丁按新名字写入。
+while read -r from to; do
+  case "$from" in ''|'#'*) continue ;; esac
+  if [ ! -f "$migrations_dir/$from" ]; then
+    echo "ERROR: migrations-shift.txt 里的 $from 在上游不存在" >&2
+    exit 1
+  fi
+  if [ -e "$migrations_dir/$to" ]; then
+    echo "ERROR: 迁移改名目标 $to 已存在（上游自己用过这个号？）" >&2
+    exit 1
+  fi
+  mv "$migrations_dir/$from" "$migrations_dir/$to"
+  echo "==> vendor: 迁移 $from -> $to"
+done < "$shift_file"
+duplicate_migrations="$(
+  ls "$migrations_dir" | sed -n 's/^\([0-9][0-9]*\)_.*\.sql$/\1/p' | sort -n | uniq -d
+)"
+if [ -n "$duplicate_migrations" ]; then
+  echo "ERROR: 迁移编号重复：$duplicate_migrations（user_version 会冲突）" >&2
+  exit 1
+fi
 
 # vendor 子树的 workspace 根。上游其它 [patch]（blitz / slint / vello 等 UI
 # crate）一律不搬：我们不依赖也不检出那些 crate。
@@ -186,6 +223,9 @@ done
     subject="$(sed -n 's/^Subject:[[:space:]]*//p' "$patch_dir/$name" | head -n1)"
     echo "- \`$name\`：${subject:-（无 Subject）}"
   done
+  echo
+  echo "迁移编号：上游 >= ${GRAPH_MIGRATION} 的迁移按 \`scripts/vendor-patches/migrations-shift.txt\`"
+  echo "后移一位（本地 080 槽位属于 0004 的 080_graph_app_only.sql，已发布库停在 user_version 80）。"
   echo
   echo "补丁细节与「核对过但无需补丁」的路径见 \`scripts/vendor-patches/README.md\`。"
 } > "$UPSTREAM_MD"

@@ -1,7 +1,7 @@
 # 邮件协议 v2（引擎对齐版）
 
 状态：**P0 冻结草案**（2026-11-28）
-上游基线：`flectar/mail` @ `9d738e3910f7531994179f05dc54e84c53260548`，
+上游基线：`flectar/mail` @ `1977d5f28ce660934e279de92c9eedd1c15e0322`，
 `flectar-mail-core 0.2.29` + 本地补丁 crate `crates/jmap-client 0.4.2`。
 适用插件：`io.dbx.mail`（dbx-mail）。
 
@@ -34,7 +34,7 @@
   "engine": {
     "name": "flectar-mail-core",
     "version": "0.2.29",
-    "commit": "9d738e3910f7531994179f05dc54e84c53260548",
+    "commit": "1977d5f28ce660934e279de92c9eedd1c15e0322",
     "backend": "flectar|legacy"
   },
   "domains": {

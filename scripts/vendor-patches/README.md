@@ -7,8 +7,8 @@
 | 补丁 | 作用 |
 | --- | --- |
 | `0001-resume-account-public.patch` | `Core::resume_account` 提升为 `pub`，旧库账户迁移后清 `needs_reauth` 并启动同步（上游无公开等价 API） |
-| `0002-find-by-mailbox-null-email.patch` | 「本地邮件」账户行 email 为 NULL；`find_by_mailbox` 读 `Option<String>`，避免该行在场时 `add_account_password` 永久失败（W9-K1，dbx-mail#K1） |
-| `0005-safe-attachment-filename.patch` | 回填上游 `9bfc88a0`/`2ddc302a`：`safe_filename` 套用 Windows 规则（`:` 盘符、保留设备名）、按字节截断，落盘前断言仍在附件目录内（pin 仍是 9d738e3） |
+| `0003-graph-app-only-protocol.patch` | Graph 纯后台协议：对**上游已有文件**的改动（19 个文件） |
+| `0004-graph-app-only-new-files.patch` | Graph 纯后台协议：**纯新增文件**（`graphmail/`、`sync/graph/`、迁移 `080_graph_app_only.sql`） |
 
 ## 新增补丁的流程
 
@@ -17,11 +17,22 @@
    顶部写 `Subject:` 与理由。
 3. 用 `scripts/vendor-flectar.sh --force` 在临时副本里重放，`diff -r` 应与工作树一致。
 
-## 核对过、无需补丁的路径
+## 迁移编号：本地 080 槽位属于我们
 
-- 建号校验：`check_imap_smtp`（lib.rs:2542）登录后已 `SELECT INBOX` 并传播失败（W9-K4 评审要求的行为上游已有）。
-- POP3 `probe` 在 CAPA 未宣告时也已发 `unique_ids()`。
-- `account_from_row` / `config_from_row` 等其余 getter 只服务带 `mail_protocol <> 'local'` 过滤的查询，不受 NULL 影响。
+`0004` 的 `080_graph_app_only.sql` 已随发布版本走到 `user_version = 80`，**80 这个槽位
+永远属于我们**。上游自己也出现 >= 080 的迁移时，把上游文件整体后移一位，映射写在
+`scripts/vendor-patches/migrations-shift.txt`：
+
+```
+080_server_rule_mirrors.sql 081_server_rule_mirrors.sql
+```
+
+脚本的顺序是：clone → 核对上游每个 >= 080 的迁移都在映射里（漏登记直接报错）→
+叠补丁 → 按映射改名 → 检查编号无重复。`0003` 里的 `include_str!` 写的是**新名字**
+（`081_server_rule_mirrors.sql`），所以改名必须发生在补丁之后、编译之前。
+
+下次上游再加迁移（例如 081）时：加一行 `081_xxx.sql 082_xxx.sql`，把 `0003` 里新增
+迁移的注册行从 081 改成 082，重新生成 `0003`，覆盖 `vendor/flectar` 后重跑验证。
 
 ## 0003 / 0004：Microsoft Graph 纯后台（client_credentials）邮件协议
 
@@ -40,14 +51,10 @@ IMAP + XOAUTH2（委派令牌），Exchange 的 IMAP/SMTP 不接受应用令牌�
 
 重新 vendoring 时最可能冲突、需要人工复核的位置（按风险排序）：
 
-1. **迁移号 080**（`db/migrations.rs` 注册 + `080_graph_app_only.sql`）：迁移按数组顺序、
-   序号即 `user_version`。Graph 迁移始终排在本地列表末尾；上游一旦自己有 ≥080 的迁移，
-   两条线会在同一个版本号上分叉，`scripts/vendor-flectar.sh` 在叠补丁**之前**检查并直接
-   报错，需要把 Graph 后移并更新守卫。迁移用 `GraphAppOnly` 应用：`accounts` 已含
-   `graph` 协议时只推进 `user_version`、不重建。这让按旧号 078 跑过 Graph 的
-   `user_version=78` 旧库，在补跑上游 078/079 后能安全跳过重复重建。
-   080 重建了 `accounts` 表（放开 `mail_protocol`/`provider` 约束）：上游以后若再改
-   `accounts` 的列或约束，要把新列补进 080 的重建语句。
+1. **迁移号**：见上一节。080 重建 `accounts` 表（放开 `mail_protocol`/`provider` 约束）：
+   上游以后若再改 `accounts` 的列或约束，要把新列补进 `080_graph_app_only.sql` 的重建语句。
+   `GraphAppOnly` 应用时若库已含 `graph` 协议只推进 `user_version`、不重建（兼容按旧号
+   078 跑过 Graph 的旧库）。
 2. **`MailProtocol` 的穷尽 `match`**（`lib.rs` 约 20 处，另有 `agents`、`db/repo/*`、
    `mail_import`、`network`、`queue`、`sender_identities`、`sync/*`、`transfer`、
    `mark_all_read`）：上游新增任何按协议分支的代码，编译器会在这些位置报
@@ -63,39 +70,50 @@ IMAP + XOAUTH2（委派令牌），Exchange 的 IMAP/SMTP 不接受应用令牌�
 5. **`search/server.rs`**：Graph 表达不了的搜索条件必须**放宽**（`Part::unsearchable`），
    不要为了精确而发 Graph KQL 不支持的属性（`$search` 对未列出的属性行为不定）。
 
-## 0005：安全回填（pin 保持 9d738e3）
-
-上游 `v0.1.0-beta.1`（`2e1f2305`）修了两个附件缓存文件名问题，我们只把这一块
-回填进 vendor，不整体升级（其余安全修复在它们的 Slint/blitz 渲染器和
-`sanitize_html` 里，我们的读者是浏览器 + DOMPurify，不适用）：
-
-- 原 `safe_filename` 只替换 `/ \ NUL`；Windows 上 `dir.join("C:x")` 会丢掉目录，
-  发件人可控的名字能写穿附件缓存（`Core::get_attachment` 的落盘路径，上游 high）。
-- 名称按 200 字符而非字节截断；CJK 长名在 APFS 255 字节上限下会 `ENAMETOOLONG`。
-
-现在按字节截断（保留 ≤16 字节扩展名）、去首尾点/空格、给 `CON`/`NUL`/`COM1` 等
-Windows 保留名加前缀，并在写盘前断言 `path.parent() == dir`（不满足就报错）。
-附上游同款 7 个单测（`safe_filename_tests`）。
-
-## 下次整体升级（→ 2e1f2305 / beta.1）的实测结论
-
-- 在 `2e1f2305` 上 `git apply --check`：`0001`/`0002`/`0004` 通过，**`0003` 三处冲突**
-  （`db/migrations.rs`、`lib.rs` 的 `graph_token_with_consent` 段——上游把它重构成
-  `graph_token_with_consents`、`sync/engine.rs:475`）。
-- **迁移号已撞车**：上游 `080_server_rule_mirrors.sql` 与我们 `080_graph_app_only.sql`
-  同为 080，正是上面第 1 条预警的情形。已安装库的 `user_version` 停在 80，重排方向应是
-  **保留我们的 Graph 迁移在 80、把上游的重命名成 `081_server_rule_mirrors.sql`**
-  并同步改 `include_str!` 与注册顺序、更新 `scripts/vendor-flectar.sh` 的守卫；
-  否则老库会跳过新迁移（或重复跑 Graph 重建）。
-- 上游新增公共 API 只有 `Core::allow_rules_on_server(account_id, open_url)`；它只在
-  `(Gmail, MailProtocol::Gmail)` 与 `(Microsoft, MailProtocol::Imap)` 生效，
-  我们 Gmail 走 IMAP、微软走 Graph，**暂无触发路径**，升级时可先只同步类型枚举
-  （`ServerRulesState::{Allow,Changed,Alongside}`、`RuleHereWhy::{Text,Address,Combined,Size,Order}`、
-  `ServerRulesAnswer::RunAlongside`）。
-
 补丁不碰的约束：`graphmail/endpoints.rs` 的端点覆盖仅在 debug 构建且显式设置
 `DBX_MAIL_TEST_ENDPOINTS=1` 时生效，release 构建永远只连微软固定端点——不要放宽。
 
 验证补丁完整性的方法（不碰真实目录）：把 `scripts/` 拷到临时目录跑
 `vendor-flectar.sh --force`，再 `diff -r` 与 `vendor/flectar`，除 `UPSTREAM.md`
-的生成日期外应逐字节一致。
+的生成日期外应逐字节一致。网络拉不动 GitHub 时，可按同样方式手工重放：
+干净的上游树 → `0001` → `0003` → `0004` → 按 `migrations-shift.txt` 改名，再 `diff -r`。
+
+## 上游已自行吸收的补丁（本次升级删除）
+
+`9d738e3 → 1977d5f2` 之间上游把两个补丁的修复做进了自己的代码，因此删除：
+
+- `0002-find-by-mailbox-null-email.patch`：上游改为
+  `SELECT id, email FROM accounts WHERE mail_protocol <> 'local'`，本地邮件行不再进入
+  邮箱查找，NULL email 的毒行问题从根上消失（等价行为）。
+- `0005-safe-attachment-filename.patch`：上游 `safe_filename` 与我们的回填逐字一致
+  （Windows 保留字符/设备名、按字节截断、落盘前 `path.parent()` 断言），
+  `safe_filename_tests` 也在上游。
+
+## 本次升级（`9d738e3` → `1977d5f2`）实测结论
+
+- pin 前进 4 天，259 个提交里绝大部分是 ohos / l10n / Slint-blitz UI 噪音；core 实际
+  差异 63 改 / 23 增 / 0 删，逐文件按 blob 哈希复核过。
+- 补丁冲突只有 4 处，均已手工合并进 `0003`：
+  1. `db/migrations.rs`：上游新增自己的 080 → 改为 081（见上节）；
+  2. `sync/engine.rs`：上游把 Gmail 拆出（`server_rules::watch`）、JMAP 多一个
+     `folder_checks` 参数，Graph 臂并列放在两者之间；
+  3. `sync/mod.rs`：上游把 Pop3/Local 草稿规则改成 `Ok(!creating()?)`，Graph 并入同一臂；
+  4. `lib.rs`：`graph_token_with_consent` 被上游重构成 `graph_token_with_consents`，
+     「应用令牌没有浏览器授权」的守卫挪进新函数（**别让它落进 `delete_event`**：
+     旧补丁的上下文会被模糊匹配到那里，编译失败）。
+- 上游新公共枚举（Gmail/Outlook 服务端规则）：`ServerRulesState::{Allow,Changed,Alongside}`、
+  `RuleHereWhy::{Text,Address,Combined,Size,Order}`、`ServerRulesAnswer::RunAlongside`。
+  我们这边已同步 backend `answer_from`、前端 TS union、`RulesPanel` 徽标/确认流程与七语文案。
+  这些状态只对 `(Gmail, MailProtocol::Gmail)` / `(Microsoft, MailProtocol::Imap)` 产生；
+  我们 Gmail 走 IMAP、微软走 Graph 纯后台，**暂无触发路径**，`Core::allow_rules_on_server`
+  未接 RPC（接了也只会返回「该服务器的规则不需要询问」）。
+- 其它会真实到达用户的上游变化：日历提醒（`calendar_{007..011}` 迁移、提醒 snooze/dismiss
+  跨设备）、单次事件改写（`UpdateEventArgs::{occurrence,series}`，已按参数原样透传）、
+  本地邮件首个文件夹与建文件夹、草稿/垃圾箱与定时发送的排队修正、mime 嵌套引用剥离样式表。
+- 验证：backend `cargo test` 465 通过；core lib 1939 通过、4 项环境失败（3 项缺 GnuPG、
+  1 项要求上游 `.cargo/config.toml` 的 `DEFAULT_PCACHE_INITSZ=0`，与上一批相同）；
+  `npm run check`（typecheck + manifest + backend tests）、`npm run build`、
+  `sanitize-check` 通过；引擎冒烟全绿（`engine-check`、`graph-app-check` 88/88、
+  `graph-app-followups` 33/33、`graph-app-edge-actions` 25/25、`graph-app-edge-sync` 42/42、
+  `sidecar-check`）。这些脚本需要 `DBX_MAIL_SECRET_FILE=1`：否则第二个账户的密码写入
+  会触发 macOS 钥匙串授权弹窗，无人值守时表现为 `account/add` 超时（环境问题，不是回归）。

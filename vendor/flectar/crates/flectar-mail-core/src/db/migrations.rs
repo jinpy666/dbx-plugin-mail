@@ -104,7 +104,12 @@ const MIGRATIONS: &[Migration] = &[
     Migration::Plain(include_str!(
         "migrations/079_gmail_label_list_visibility.sql"
     )),
+    // dbx-mail: Microsoft Graph application (client_credentials) mail protocol.
+    // Kept at slot 080: shipped databases already hold user_version 80 for it,
+    // so upstream migrations numbered >= 080 are shifted by one here (see
+    // scripts/vendor-patches/migrations-shift.txt).
     Migration::GraphAppOnly(include_str!("migrations/080_graph_app_only.sql")),
+    Migration::Plain(include_str!("migrations/081_server_rule_mirrors.sql")),
 ];
 pub const LATEST_VERSION: i64 = MIGRATIONS.len() as i64;
 
@@ -493,6 +498,7 @@ mod tests {
             "returned_receipts",
             "route_cache",
             "sender_identities",
+            "server_rule_mirrors",
             "server_rules",
             "sign_in_arrivals",
             "sign_in_holds",

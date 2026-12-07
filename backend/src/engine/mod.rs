@@ -81,7 +81,7 @@ use crate::secrets::SecretStore;
 use crate::RpcError;
 
 /// vendor 的上游基线（与 `vendor/flectar/UPSTREAM.md`、P0 报告一致）。
-pub const UPSTREAM_COMMIT: &str = "9d738e3910f7531994179f05dc54e84c53260548";
+pub const UPSTREAM_COMMIT: &str = "1977d5f28ce660934e279de92c9eedd1c15e0322";
 /// `flectar-mail-core` 的 crate 版本（vendor 子树里的 Cargo.toml）。
 pub const CORE_VERSION: &str = "0.2.29";
 /// 协议 v2 版本号（`capabilities/get` 的 `protocol` 字段）。

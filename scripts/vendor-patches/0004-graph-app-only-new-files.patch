@@ -1,4 +1,4 @@
-Subject: flectar-mail-core: Microsoft Graph application mail — new files (REST client, sync actor, migration 078)
+Subject: flectar-mail-core: Microsoft Graph application mail — new files (REST client, sync actor, migration 080)
 
 纯新增文件，见 0003 的说明：
 - db/migrations/080_graph_app_only.sql：重建 accounts 放开 mail_protocol/provider 约束，

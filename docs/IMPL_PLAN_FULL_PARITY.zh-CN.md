@@ -1,8 +1,8 @@
 # 实施计划：完整对标 flectar/mail（差距矩阵与并发批次）
 
-日期：2026-12-03（上游同步）
-分支基线：`upgrade/flectar-9d738e3`
-上游：`flectar/mail @ 9d738e3910f7531994179f05dc54e84c53260548`（与 `vendor/flectar/UPSTREAM.md` 一致；本文早期版本写的 `f62d700…` 在上游不存在，已更正）
+日期：2026-12-07（上游同步）
+分支基线：`upgrade/flectar-1977d5f`
+上游：`flectar/mail @ 1977d5f28ce660934e279de92c9eedd1c15e0322`（与 `vendor/flectar/UPSTREAM.md` 一致；上一批基线是 `9d738e3`，再往前的 `f62d700…` 在上游不存在，已更正）
 核心：`flectar-mail-core 0.2.29`（+ 补丁 `jmap-client 0.4.2`）
 
 对标证据：
@@ -913,3 +913,58 @@ UI 对接（本批已完成）：
 `counts.labels` 切换）、圆角五档与回复落点。core 全量 1737 通过，4 项环境
 失败（3 项缺 GnuPG、1 项要求上游 `.cargo/config.toml` 的
 `DEFAULT_PCACHE_INITSZ=0`）。
+
+## 14. 2026-12-07 上游同步（`9d738e3` → `1977d5f`）
+
+pin 前进到上游 main `1977d5f2`（259 个提交，绝大多数是 ohos / l10n / Slint-blitz UI，
+不进入我们的执行路径）。core 实际差异 63 改 / 23 增 / 0 删，按 blob 哈希逐文件核对。
+
+补丁与迁移：
+
+- 0002（`find_by_mailbox` NULL email）与 0005（安全附件名）**删除**：上游已把两处修复
+  做进自己的代码（前者改为 `WHERE mail_protocol <> 'local'`，后者逐字一致）。
+- 0003 重放冲突 4 处，已手工合并：`db/migrations.rs`（上游 080 让位成 081）、
+  `sync/engine.rs`（Gmail 拆出 + JMAP 多参数）、`sync/mod.rs`（Pop3/Local 草稿规则改写）、
+  `lib.rs`（`graph_token_with_consents` 重构，守卫位置随之移动）。
+- 迁移编号：本地 Graph 迁移继续占 080（已发布库 `user_version=80`），上游
+  `080_server_rule_mirrors.sql` 由 `scripts/vendor-patches/migrations-shift.txt` 改名为
+  081 并注册在 Graph 之后；`vendor-flectar.sh` 增加「上游 >= 080 迁移必须登记改名」的守卫。
+
+已随引擎自动生效（无需 UI 改动）：
+
+- 草稿/垃圾箱与定时发送的排队修正（IMAP/JMAP/Gmail 各路径的「草稿只在本机 / 服务器副本」
+  判定、移动与取消发送的先后顺序）；
+- 本地邮件账户首个文件夹、从 Move to / New folder 建文件夹、文件夹操作的结果提示；
+- mime 嵌套引用剥离样式表；`serde_json 1.0.157`（含上游同批依赖更新）。
+
+本批接出的协议面 / 类型面：
+
+- `ServerRulesState::{Allow,Changed,Alongside}`、`RuleHereWhy::{Text,Address,Combined,Size,Order}`、
+  `ServerRulesAnswer::RunAlongside`：backend `answer_from`、TS union、`RulesPanel`
+  徽标与确认流程、七语文案全部补齐。这些状态只对 Gmail REST / 微软 IMAP 生效，
+  我们暂无触发路径，`Core::allow_rules_on_server` 未暴露成 RPC。
+- 日历单次事件改写：`calendar/eventSave` 透传 `event.occurrence` / `event.series`。
+  目前**没有可达的 UI 入口**：编辑器只允许编辑本地事件（服务器同步事件只读），而
+  core 的 `CreateEventArgs` 没有重复规则字段（新建的本地事件不落 rrule）——能出现在
+  列表里的重复事件都来自服务器，所以「只改这一次 / 整个系列」暂时用不上；等支持
+  编辑服务器事件时再接。
+
+顺带修掉的既有缺陷（与本批 vendor 无关）：
+
+- `connection/connect` 对**已连接的 Graph 账户**换 secret 重连时，`d8f4784` 的快速
+  重连路径不联网探测，错误 secret 被静默接受（宿主以为连上，实际要等首次同步才暴露）。
+  现在只有「内存里的注册与本次完全一致」才走快速重连；tenant / client id / secret
+  任一变化都回到 `add_graph_app_account` 的联网探测，失败保留原账户。
+  `graph-app-check` 的「已连接时错误 secret 重连失败，账户保留」自 `d8f4784` 起一直
+  是红的，本次恢复，并补了 `registration_differs` 单测。
+
+验证：backend `cargo test` 465 通过；core lib 1939 通过 + 4 项环境失败（3 项缺 GnuPG、
+1 项要求上游 `.cargo/config.toml` 的 `DEFAULT_PCACHE_INITSZ=0`）；`npm run check`、
+`npm run build`、`sanitize-check` 通过；引擎冒烟全绿——`engine-check`、
+`graph-app-check` 88/88、`graph-app-followups` 33/33、`graph-app-edge-actions` 25/25、
+`graph-app-edge-sync` 42/42、`sidecar-check`（legacy）。前四项需
+`DBX_MAIL_SECRET_FILE=1` 避开 macOS 钥匙串授权弹窗。
+
+迁移实测（旧库升级路径）：全新库直接到 `user_version=81`；把库改回
+`user_version=80` 并删掉 `server_rule_mirrors` 后重开，迁移补跑 081、建表成功，
+`accounts` 仍保留 `graph` 协议约束（`GraphAppOnly` 按既有 schema 跳过重建）。

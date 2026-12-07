@@ -122,6 +122,12 @@ function badgeFor(locale: string, status: ServerRulesStatus | null): { label: st
       return { label: t(locale, 'rules.server.state.runBefore', { name: state.detail }), tone: 'warn' }
     case 'edited':
       return { label: t(locale, 'rules.server.state.edited'), tone: 'warn' }
+    case 'allow':
+      return { label: t(locale, 'rules.server.state.allow'), tone: 'warn' }
+    case 'changed':
+      return { label: t(locale, 'rules.server.state.changed'), tone: 'warn' }
+    case 'alongside':
+      return { label: t(locale, 'rules.server.state.alongside'), tone: 'warn' }
     case 'failed':
       return { label: t(locale, 'rules.server.state.failed'), tone: 'bad' }
     default:
@@ -148,6 +154,12 @@ function confirmFor(
       return { text: t(locale, 'rules.server.editedConfirm'), answer: { kind: 'replaceChanges' } }
     case 'others':
       return { text: t(locale, 'rules.server.othersConfirm'), answer: { kind: 'replaceOthers' } }
+    case 'allow':
+      return { text: t(locale, 'rules.server.allowConfirm'), answer: { kind: 'runAlongside' } }
+    case 'changed':
+      return { text: t(locale, 'rules.server.changedConfirm'), answer: { kind: 'replaceChanges' } }
+    case 'alongside':
+      return { text: t(locale, 'rules.server.alongsideConfirm'), answer: { kind: 'runAlongside' } }
     default:
       return { text: t(locale, 'rules.server.putConfirm') }
   }
