@@ -52,6 +52,9 @@ import {
 import {
   zhPgp, enPgp, zhTWPgp, esPgp, itPgp, jaPgp, ptPgp,
 } from './pgp'
+import {
+  zhFlag, enFlag, zhTWFlag, esFlag, itFlag, jaFlag, ptFlag,
+} from './flag'
 
 export type Locale = 'zh-CN' | 'zh-TW' | 'en' | 'es' | 'it' | 'ja' | 'pt'
 
@@ -71,6 +74,7 @@ const zh = {
   ...zhAcct,
   ...zhAgent,
   ...zhPgp,
+  ...zhFlag,
 }
 
 /** 文案键：任何语言字典都必须覆盖这一组键 */
@@ -93,6 +97,7 @@ const en: Dict = {
   ...enAcct,
   ...enAgent,
   ...enPgp,
+  ...enFlag,
 }
 
 const zhTW: Dict = {
@@ -111,6 +116,7 @@ const zhTW: Dict = {
   ...zhTWAcct,
   ...zhTWAgent,
   ...zhTWPgp,
+  ...zhTWFlag,
 }
 
 const es: Dict = {
@@ -129,6 +135,7 @@ const es: Dict = {
   ...esAcct,
   ...esAgent,
   ...esPgp,
+  ...esFlag,
 }
 
 const it: Dict = {
@@ -147,6 +154,7 @@ const it: Dict = {
   ...itAcct,
   ...itAgent,
   ...itPgp,
+  ...itFlag,
 }
 
 const ja: Dict = {
@@ -165,6 +173,7 @@ const ja: Dict = {
   ...jaAcct,
   ...jaAgent,
   ...jaPgp,
+  ...jaFlag,
 }
 
 const pt: Dict = {
@@ -183,6 +192,7 @@ const pt: Dict = {
   ...ptAcct,
   ...ptAgent,
   ...ptPgp,
+  ...ptFlag,
 }
 
 const DICTIONARIES: Record<Locale, Dict> = {

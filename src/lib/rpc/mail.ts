@@ -82,6 +82,9 @@ export interface BlockResult {
   moved: number
 }
 
+/** Outlook 后续标记三态：未标记 / 待跟进（红旗） / 已完成（绿勾） */
+export type FlagStatus = 'notFlagged' | 'flagged' | 'complete'
+
 export interface ThreadItem {
   threadId: string
   subject: string
@@ -99,6 +102,10 @@ export interface ThreadItem {
   count: number
   unread: number
   flagged: boolean
+  /** Outlook 后续标记状态：notFlagged / flagged / complete */
+  flagStatus?: FlagStatus
+  /** Outlook 后续标记截止时间（毫秒时间戳） */
+  flagDueAt?: number | null
   hasAttachments: boolean
   answered: boolean
   /** 会话里有高重要度邮件（flectar 提供；legacy/demo 无标记时缺省） */
@@ -126,6 +133,10 @@ export interface MessageSummary {
   snippet: string
   seen: boolean
   flagged: boolean
+  /** Outlook 后续标记状态：notFlagged / flagged / complete */
+  flagStatus?: FlagStatus
+  /** Outlook 后续标记截止时间（毫秒时间戳） */
+  flagDueAt?: number | null
   answered: boolean
   draft: boolean
   hasAttachments: boolean
@@ -336,7 +347,14 @@ export function openMessage(id: number, network = true): Promise<MessageDetail> 
 
 export function setFlags(
   ids: number[],
-  flags: { seen?: boolean; flagged?: boolean; answered?: boolean },
+  flags: {
+    seen?: boolean
+    flagged?: boolean
+    answered?: boolean
+    flagStatus?: FlagStatus
+    flagDueAt?: number | null
+    threadId?: string
+  },
 ): Promise<{ ok: boolean }> {
   return call('mail/flags', { ids, ...flags }, NETWORK_TIMEOUT)
 }

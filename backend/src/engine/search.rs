@@ -267,6 +267,10 @@ pub fn mail_search(app: &Arc<App>, handle: &EngineHandle, params: &Value) -> Rpc
     if oldest {
         items.reverse();
     }
+    {
+        let conn = app.db();
+        crate::db::flag_meta_decorate_threads(&conn, &mut items);
+    }
     let next_offset = if has_more { Some(offset + limit) } else { None };
     Ok(json!({
         "items": items,

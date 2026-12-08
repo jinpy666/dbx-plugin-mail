@@ -489,7 +489,33 @@ fn perform(
 /// `mail/flags`：`{"ids": [...], "seen": bool?, "flagged": bool?}` → ok。
 pub fn mail_flags(app: &Arc<App>, handle: &EngineHandle, params: &Value) -> RpcResult {
     let seen = params.get("seen").and_then(Value::as_bool);
-    let flagged = params.get("flagged").and_then(Value::as_bool);
+    let flag_status = params
+        .get("flagStatus")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let has_due_at_key = params.get("flagDueAt").is_some();
+    let flag_due_at = params.get("flagDueAt").and_then(Value::as_i64);
+    let explicit_flagged = params.get("flagged").and_then(Value::as_bool);
+    let flagged = explicit_flagged.or_else(|| match flag_status.as_deref() {
+        Some("flagged") => Some(true),
+        Some("notFlagged") | Some("complete") => Some(false),
+        _ => None,
+    });
+
+    let ids = crate::param_i64_array(params, "ids");
+    let thread_id_hint = params.get("threadId").and_then(Value::as_str);
+    if !ids.is_empty() {
+        if let Some(ref status) = flag_status {
+            let conn = app.db();
+            let _ = db::flag_meta_set(&conn, &ids, thread_id_hint, status, flag_due_at, !has_due_at_key);
+        } else if let Some(flag_bool) = explicit_flagged {
+            let conn = app.db();
+            let status = if flag_bool { "flagged" } else { "notFlagged" };
+            let _ = db::flag_meta_set(&conn, &ids, thread_id_hint, status, flag_due_at, !has_due_at_key);
+        }
+    }
+
     let actions = flag_actions(seen, flagged);
     if actions.is_empty() {
         return Ok(json!({ "ok": true }));

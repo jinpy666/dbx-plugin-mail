@@ -9,9 +9,11 @@ import {
   Inbox,
   LayoutPanelLeft,
   Mail,
+  MailOpen,
   Pencil,
   PenLine,
   Plus,
+  RefreshCw,
   Search,
   Send,
   Tag,
@@ -817,6 +819,38 @@ export function Sidebar() {
               top: Math.min(contextMenu.y, window.innerHeight - 240),
             }}
           >
+            {contextMenu.kind === 'folder' && (
+              <>
+                <button
+                  onClick={async () => {
+                    const folderId = contextMenu.id
+                    setContextMenu(null)
+                    try {
+                      const { updated } = await api.markAllRead({ folderId, view: 'all' })
+                      await useMail.getState().reloadMeta()
+                      await useMail.getState().loadList(true)
+                      toast.success(t(locale, 'list.markAllReadDone', { count: updated }))
+                    } catch (error) {
+                      toast.error(error instanceof Error ? error.message : String(error))
+                    }
+                  }}
+                >
+                  <MailOpen size={14} />
+                  {t(locale, 'list.markAllRead')}
+                </button>
+                <button
+                  onClick={() => {
+                    const folderId = contextMenu.id
+                    setContextMenu(null)
+                    void useMail.getState().sync(folderId)
+                  }}
+                >
+                  <RefreshCw size={14} />
+                  {t(locale, 'action.syncFolder')}
+                </button>
+                {(contextMenu.canRename || contextMenu.canDelete) && <div className="sep" />}
+              </>
+            )}
             {contextMenu.canRename && (
               <button
                 onClick={() => {

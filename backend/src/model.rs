@@ -124,6 +124,12 @@ pub struct ThreadItem {
     pub count: i64,
     pub unread: i64,
     pub flagged: bool,
+    /// Outlook 后续标记状态：notFlagged / flagged / complete（缺省不序列化）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flag_status: Option<String>,
+    /// Outlook 后续标记截止时间（毫秒时间戳；无截止日期或未标记时缺省）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flag_due_at: Option<i64>,
     pub has_attachments: bool,
     pub answered: bool,
     /// 会话里有高重要度（Importance: high）的邮件（flectar 提供，legacy 恒 false）
@@ -164,6 +170,12 @@ pub struct MessageSummary {
     pub snippet: String,
     pub seen: bool,
     pub flagged: bool,
+    /// Outlook 后续标记状态：notFlagged / flagged / complete（缺省不序列化）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flag_status: Option<String>,
+    /// Outlook 后续标记截止时间（毫秒时间戳；无截止日期或未标记时缺省）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flag_due_at: Option<i64>,
     pub answered: bool,
     pub draft: bool,
     pub has_attachments: bool,

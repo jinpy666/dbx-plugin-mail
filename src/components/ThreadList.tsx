@@ -6,8 +6,12 @@ import {
   Check,
   ChevronDown,
   Clock3,
+  Copy,
   Download,
+  ExternalLink,
   FileText,
+  FolderInput,
+  Forward,
   HelpCircle,
   Inbox,
   LayoutPanelLeft,
@@ -21,10 +25,13 @@ import {
   Paperclip,
   RefreshCw,
   Reply,
+  ReplyAll,
+  RotateCcw,
   Search,
   Server,
   Settings2,
   Star,
+  Tag,
   Trash2,
   TriangleAlert,
   X,
@@ -40,14 +47,24 @@ import {
 } from '../lib/searchQuery'
 import { searchMail } from '../lib/rpc/search'
 import type { SearchMailPage } from '../lib/rpc/search'
-import type { ThreadItem } from '../lib/rpc'
+import * as api from '../lib/rpc'
+import type { Draft, OutboxItem, ThreadItem } from '../lib/rpc'
 import { useMail } from '../stores/mail'
 import type { FilterKind, MailTab, Scope } from '../stores/mail'
 import { useSearchPrefs } from '../stores/searchPrefs'
 import { useUI, pickDirectory, pickFile } from '../stores/ui'
 import { useTabs } from '../stores/tabs'
-import { openDraft } from '../stores/composer'
+import { openDraft, openForward, openReply } from '../stores/composer'
 import { cancelOutbox, deleteOutbox, retryOutbox } from '../lib/rpc'
+import { ContextMenu, ContextSubmenu } from './common/ContextMenu'
+import {
+  FlagDueBadge,
+  OutlookFlagIcon,
+  OutlookFlagMenuItems,
+  applyOutlookFlag,
+  formatFlagDueShort,
+  resolveFlagStatus,
+} from './flag/OutlookFlag'
 import { extraListActions } from './list/extraActions'
 import { extraListRuleActions } from './list/extraActions.rules'
 import { BatchLabelMenu } from './list/BatchLabelMenu'
@@ -136,6 +153,7 @@ export function ThreadList() {
   const [importantOnly, setImportantOnly] = useState(false)
   const [confirmMarkAll, setConfirmMarkAll] = useState(false)
   const [routeMenuFor, setRouteMenuFor] = useState<string | null>(null)
+  const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; thread: ThreadItem } | null>(null)
   const [selMoreOpen, setSelMoreOpen] = useState(false)
   const [draggingIds, setDraggingIds] = useState<number[]>([])
   const selectAllRef = useRef<HTMLInputElement | null>(null)
@@ -448,7 +466,46 @@ export function ThreadList() {
     setImportantOnly(false)
     setConfirmMarkAll(false)
     setRouteMenuFor(null)
+    setCtxMenu(null)
   }, [mail.scope])
+
+  const copyPlainText = async (value: string) => {
+    if (!value) return
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(value)
+      } else {
+        const textarea = document.createElement('textarea')
+        textarea.value = value
+        textarea.style.position = 'fixed'
+        textarea.style.opacity = '0'
+        document.body.appendChild(textarea)
+        textarea.select()
+        document.execCommand('copy')
+        textarea.remove()
+      }
+      toast.success(t(locale, 'action.copied'))
+    } catch {
+      toast.error(t(locale, 'action.copyFailed'))
+    }
+  }
+
+  const composeFromThread = async (
+    thread: ThreadItem,
+    mode: 'reply' | 'replyAll' | 'forward',
+  ) => {
+    try {
+      const current = useMail.getState().detail
+      const detail =
+        current && current.id === thread.latestId
+          ? current
+          : await api.openMessage(thread.latestId, true)
+      if (mode === 'forward') openForward(detail)
+      else openReply(detail, mode === 'replyAll')
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : String(error))
+    }
+  }
 
   return (
     <section className={`list-pane ${mail.settings.showAvatars ? '' : 'no-avatars'}`}>
@@ -761,17 +818,17 @@ export function ThreadList() {
           <BatchMoveMenu ids={mail.checked} threads={displayThreads} />
           <BatchLabelMenu ids={mail.checked} threads={displayThreads} />
           <button
-            className="icon-btn"
-            title={t(locale, allStarred ? 'action.unflag' : 'action.flag')}
-            style={{ color: 'inherit' }}
+            className={`icon-btn ${allStarred ? 'flag-active' : ''}`}
+            title={t(locale, allStarred ? 'flag.clearFlag' : 'flag.followUp')}
+            style={allStarred ? undefined : { color: 'inherit' }}
             data-testid="sel-star"
             onClick={() =>
-              void mail
-                .setMessageFlag(mail.checked, { flagged: !allStarred })
-                .catch((error) => toast.error(error instanceof Error ? error.message : String(error)))
+              void applyOutlookFlag(mail.setMessageFlag, mail.checked, locale, {
+                flagStatus: allStarred ? 'notFlagged' : 'flagged',
+              })
             }
           >
-            <Star size={15} fill={allStarred ? 'currentColor' : 'none'} />
+            <OutlookFlagIcon status={allStarred ? 'flagged' : 'notFlagged'} size={15} />
           </button>
           <div style={{ position: 'relative' }}>
             <button
@@ -926,10 +983,11 @@ export function ThreadList() {
                 (thread.labelIds ?? []).includes(label.id),
               )
               const checked = mail.checked.includes(thread.latestId)
+              const flagStatus = resolveFlagStatus(thread)
               return (
                 <button
                   key={`${thread.accountId}-${thread.threadId}`}
-                  className={`thread-row ${active ? 'active' : ''} ${checked ? 'selected' : ''} ${draggingIds.includes(thread.latestId) ? 'drag-source' : ''} ${thread.unread > 0 ? 'unread' : ''}`}
+                  className={`thread-row ${active ? 'active' : ''} ${checked ? 'selected' : ''} ${draggingIds.includes(thread.latestId) ? 'drag-source' : ''} ${thread.unread > 0 ? 'unread' : ''} ${flagStatus === 'flagged' ? 'flagged-row' : ''}`}
                   draggable
                   onDragStart={(event) => {
                     // 拖已勾选的行 = 拖全部勾选；拖未勾选的行 = 只拖这一行
@@ -976,10 +1034,9 @@ export function ThreadList() {
                     void mail.openThread(thread)
                   }}
                   onContextMenu={(event) => {
-                    // W4-A：分栏内右键呼出「移到对方栏」菜单（legacy 不出现）
-                    if (!canRouteTab) return
                     event.preventDefault()
-                    setRouteMenuFor(thread.threadId)
+                    setRouteMenuFor(null)
+                    setCtxMenu({ x: event.clientX, y: event.clientY, thread })
                   }}
                 >
                   <span
@@ -1013,6 +1070,7 @@ export function ThreadList() {
                         <span className="search-server-badge">{t(locale, 'search.server.badge')}</span>
                       )}
                       <span className="row-fill" />
+                      <FlagDueBadge status={flagStatus} dueAt={thread.flagDueAt} locale={locale} />
                       {thread.count > 1 && (
                         <span className="row-count" title={`${thread.count}`}>
                           <Reply size={11} />
@@ -1097,13 +1155,24 @@ export function ThreadList() {
                     <span
                       role="button"
                       tabIndex={-1}
-                      className={`star-btn ${thread.flagged ? 'on' : ''}`}
+                      className={`star-btn ${flagStatus === 'flagged' ? 'on flag-active' : ''} ${flagStatus === 'complete' ? 'flag-complete' : ''}`}
+                      title={t(locale, flagStatus === 'flagged' ? 'flag.clearFlag' : 'flag.followUp')}
                       onClick={(event) => {
                         event.stopPropagation()
-                        void mail.setMessageFlag([thread.latestId], { flagged: !thread.flagged })
+                        const nextStatus = flagStatus === 'flagged' ? 'notFlagged' : 'flagged'
+                        void applyOutlookFlag(mail.setMessageFlag, [thread.latestId], locale, {
+                          flagStatus: nextStatus,
+                          threadId: thread.threadId,
+                        })
+                      }}
+                      onContextMenu={(event) => {
+                        event.preventDefault()
+                        event.stopPropagation()
+                        setRouteMenuFor(null)
+                        setCtxMenu({ x: event.clientX, y: event.clientY, thread })
                       }}
                     >
-                      <Star size={14} fill={thread.flagged ? 'currentColor' : 'none'} />
+                      <OutlookFlagIcon status={flagStatus} size={14} />
                     </span>
                   </span>
                 </button>
@@ -1183,6 +1252,363 @@ export function ThreadList() {
         )}
       </div>
       <SearchHints open={hintsOpen} onClose={() => setHintsOpen(false)} />
+      {ctxMenu && (() => {
+        const targetThread = ctxMenu.thread
+        const inSelection = mail.checked.includes(targetThread.latestId) && mail.checked.length > 1
+        const targetIds = inSelection ? mail.checked : [targetThread.latestId]
+        const targetThreads = inSelection
+          ? displayThreads.filter((item) => mail.checked.includes(item.latestId))
+          : [targetThread]
+        const isBatch = targetIds.length > 1
+        const flagStatus = resolveFlagStatus(targetThread)
+        const hasUnread = targetThreads.some((item) => item.unread > 0)
+        const allInJunk =
+          targetThreads.length > 0 && targetThreads.every((item) => item.mailboxRole === 'junk')
+        const movableFolders = mail.mailboxes
+          .filter(
+            (mailbox) =>
+              mailbox.accountId === targetThread.accountId &&
+              mailbox.selectable &&
+              mailbox.role !== 'drafts' &&
+              mailbox.role !== 'sent' &&
+              mailbox.id !== targetThread.mailboxId,
+          )
+          .sort((a, b) => a.sortOrder - b.sortOrder || a.name.localeCompare(b.name))
+        const availableLabels = mail.labels.filter(
+          (label) => label.ownerAccountId == null || label.ownerAccountId === targetThread.accountId,
+        )
+        const flagBadge =
+          flagStatus === 'complete'
+            ? t(locale, 'flag.status.complete')
+            : targetThread.flagDueAt
+              ? formatFlagDueShort(targetThread.flagDueAt, locale)
+              : flagStatus === 'flagged'
+                ? t(locale, 'flag.status.flagged')
+                : undefined
+
+        return (
+          <ContextMenu
+            x={ctxMenu.x}
+            y={ctxMenu.y}
+            testId={canRouteTab ? 'route-menu' : 'thread-context-menu'}
+            onClose={() => setCtxMenu(null)}
+          >
+            {isBatch && (
+              <div className="ctx-header">
+                <span>{t(locale, 'list.selected', { count: targetIds.length })}</span>
+              </div>
+            )}
+            <div className="ctx-quick-row">
+              {!isBatch && (
+                <>
+                  <button
+                    type="button"
+                    className="ctx-quick-btn"
+                    title={t(locale, 'action.reply')}
+                    onClick={() => {
+                      setCtxMenu(null)
+                      void composeFromThread(targetThread, 'reply')
+                    }}
+                  >
+                    <Reply size={15} />
+                  </button>
+                  <button
+                    type="button"
+                    className="ctx-quick-btn"
+                    title={t(locale, 'action.replyAll')}
+                    onClick={() => {
+                      setCtxMenu(null)
+                      void composeFromThread(targetThread, 'replyAll')
+                    }}
+                  >
+                    <ReplyAll size={15} />
+                  </button>
+                  <button
+                    type="button"
+                    className="ctx-quick-btn"
+                    title={t(locale, 'action.forward')}
+                    onClick={() => {
+                      setCtxMenu(null)
+                      void composeFromThread(targetThread, 'forward')
+                    }}
+                  >
+                    <Forward size={15} />
+                  </button>
+                </>
+              )}
+              <button
+                type="button"
+                className="ctx-quick-btn"
+                title={t(locale, 'action.archive')}
+                onClick={() => {
+                  setCtxMenu(null)
+                  void mail.archive(targetIds)
+                }}
+              >
+                <Archive size={15} />
+              </button>
+              <button
+                type="button"
+                className="ctx-quick-btn danger"
+                title={t(locale, 'action.delete')}
+                onClick={() => {
+                  setCtxMenu(null)
+                  void mail.trash(targetIds)
+                }}
+              >
+                <Trash2 size={15} />
+              </button>
+            </div>
+            <div className="sep" />
+
+            {!isBatch && (
+              <button
+                type="button"
+                className="ctx-item"
+                onClick={() => {
+                  setCtxMenu(null)
+                  useTabs.getState().open(targetThread)
+                  void mail.openThread(targetThread)
+                }}
+              >
+                <ExternalLink size={14} />
+                <span className="grow">{t(locale, 'ctx.openInNewTab')}</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              className="ctx-item"
+              onClick={() => {
+                setCtxMenu(null)
+                void mail
+                  .setMessageFlag(targetIds, { seen: hasUnread })
+                  .then(() =>
+                    toast.success(t(locale, hasUnread ? 'toast.markedRead' : 'toast.markedUnread')),
+                  )
+                  .catch((error) =>
+                    toast.error(error instanceof Error ? error.message : String(error)),
+                  )
+              }}
+            >
+              {hasUnread ? <MailOpen size={14} /> : <Mail size={14} />}
+              <span className="grow">
+                {t(locale, hasUnread ? 'action.markRead' : 'action.markUnread')}
+              </span>
+            </button>
+
+            <ContextSubmenu
+              icon={<OutlookFlagIcon status={flagStatus} size={14} />}
+              label={t(locale, 'flag.title')}
+              badge={flagBadge}
+            >
+              <OutlookFlagMenuItems
+                status={flagStatus}
+                dueAt={targetThread.flagDueAt}
+                locale={locale}
+                onSelectPreset={(preset) => {
+                  setCtxMenu(null)
+                  void applyOutlookFlag(mail.setMessageFlag, targetIds, locale, {
+                    flagStatus: 'flagged',
+                    preset,
+                    threadId: !isBatch ? targetThread.threadId : undefined,
+                  })
+                }}
+                onMarkComplete={() => {
+                  setCtxMenu(null)
+                  void applyOutlookFlag(mail.setMessageFlag, targetIds, locale, {
+                    flagStatus: 'complete',
+                    threadId: !isBatch ? targetThread.threadId : undefined,
+                  })
+                }}
+                onClearFlag={() => {
+                  setCtxMenu(null)
+                  void applyOutlookFlag(mail.setMessageFlag, targetIds, locale, {
+                    flagStatus: 'notFlagged',
+                    threadId: !isBatch ? targetThread.threadId : undefined,
+                  })
+                }}
+              />
+            </ContextSubmenu>
+
+            {canRouteTab && !isBatch && (
+              <button
+                type="button"
+                className="ctx-item"
+                data-testid={mail.tab === 'important' ? 'route-to-other' : 'route-to-important'}
+                onClick={() => {
+                  setCtxMenu(null)
+                  routeThread(targetThread.threadId)
+                }}
+              >
+                <MoreVertical size={14} />
+                <span className="grow">
+                  {mail.tab === 'important'
+                    ? t(locale, 'list.routeToOther')
+                    : t(locale, 'list.routeToImportant')}
+                </span>
+              </button>
+            )}
+
+            {availableLabels.length > 0 && (
+              <ContextSubmenu icon={<Tag size={14} />} label={t(locale, 'nav.labels')}>
+                {availableLabels.map((label) => {
+                  const assigned = targetThreads.every((item) =>
+                    (item.labelIds ?? []).includes(label.id),
+                  )
+                  return (
+                    <button
+                      key={label.id}
+                      type="button"
+                      className={`ctx-item ${assigned ? 'active' : ''}`}
+                      onClick={() => {
+                        setCtxMenu(null)
+                        const threadIds = targetThreads
+                          .map((item) => Number(item.threadId))
+                          .filter(Number.isFinite)
+                        void mail.assignLabel(threadIds, label.id, !assigned)
+                      }}
+                    >
+                      <span className="reader-label-dot" style={{ background: label.color }} />
+                      <span className="grow">{label.name}</span>
+                      {assigned && <Check size={13} />}
+                    </button>
+                  )
+                })}
+              </ContextSubmenu>
+            )}
+
+            {movableFolders.length > 0 && (
+              <ContextSubmenu icon={<FolderInput size={14} />} label={t(locale, 'action.move')}>
+                {movableFolders.map((mailbox) => {
+                  const keys: Record<string, string> = {
+                    inbox: 'nav.inbox',
+                    sent: 'nav.sent',
+                    drafts: 'nav.drafts',
+                    archive: 'nav.archive',
+                    junk: 'nav.junk',
+                    trash: 'nav.trash',
+                  }
+                  const folderLabel = keys[mailbox.role]
+                    ? t(locale, keys[mailbox.role])
+                    : mailbox.name
+                  return (
+                    <button
+                      key={mailbox.id}
+                      type="button"
+                      className="ctx-item"
+                      onClick={() => {
+                        setCtxMenu(null)
+                        void mail
+                          .moveTo(targetIds, mailbox.id)
+                          .then(() => toast.success(t(locale, 'toast.moved')))
+                          .catch((error) =>
+                            toast.error(
+                              t(locale, 'toast.moveFailed', {
+                                message: error instanceof Error ? error.message : String(error),
+                              }),
+                            ),
+                          )
+                      }}
+                    >
+                      <FolderInput size={14} />
+                      <span className="grow">{folderLabel}</span>
+                    </button>
+                  )
+                })}
+              </ContextSubmenu>
+            )}
+
+            <button
+              type="button"
+              className="ctx-item"
+              onClick={() => {
+                setCtxMenu(null)
+                void (allInJunk ? mail.notSpam(targetIds) : mail.spam(targetIds)).catch((error) =>
+                  toast.error(
+                    t(locale, 'toast.moveFailed', {
+                      message: error instanceof Error ? error.message : String(error),
+                    }),
+                  ),
+                )
+              }}
+            >
+              {allInJunk ? <Inbox size={14} /> : <TriangleAlert size={14} />}
+              <span className="grow">
+                {t(locale, allInJunk ? 'action.notSpam' : 'action.spam')}
+              </span>
+            </button>
+
+            {!isBatch && (
+              <>
+                <div className="sep" />
+                {targetThread.fromAddr && (
+                  <>
+                    <button
+                      type="button"
+                      className="ctx-item"
+                      onClick={() => {
+                        setCtxMenu(null)
+                        void copyPlainText(targetThread.fromAddr)
+                      }}
+                    >
+                      <Copy size={14} />
+                      <span className="grow">{t(locale, 'ctx.copySender')}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="ctx-item"
+                      onClick={() => {
+                        setCtxMenu(null)
+                        const q = `from:${targetThread.fromAddr}`
+                        setSearchOpen(true)
+                        setDraftQuery(q)
+                        mail.setQuery(q)
+                      }}
+                    >
+                      <Search size={14} />
+                      <span className="grow">{t(locale, 'ctx.searchSender')}</span>
+                    </button>
+                  </>
+                )}
+                {targetThread.subject && (
+                  <button
+                    type="button"
+                    className="ctx-item"
+                    onClick={() => {
+                      setCtxMenu(null)
+                      void copyPlainText(targetThread.subject)
+                    }}
+                  >
+                    <Copy size={14} />
+                    <span className="grow">{t(locale, 'ctx.copySubject')}</span>
+                  </button>
+                )}
+              </>
+            )}
+
+            <div className="sep" />
+            <button
+              type="button"
+              className="ctx-item"
+              onClick={async () => {
+                setCtxMenu(null)
+                const dir = await pickDirectory('', t(locale, 'dir.title'))
+                if (!dir) return
+                try {
+                  const paths = await mail.exportEml(targetIds, dir)
+                  toast.success(t(locale, 'toast.exported', { count: paths.length }))
+                } catch (error) {
+                  toast.error(error instanceof Error ? error.message : String(error))
+                }
+              }}
+            >
+              <Download size={14} />
+              <span className="grow">{t(locale, 'action.export')}</span>
+            </button>
+          </ContextMenu>
+        )
+      })()}
     </section>
   )
 }
@@ -1226,8 +1652,9 @@ function SkeletonList() {
 }
 
 function DraftList() {
-  const { drafts, loadDrafts } = useMail()
+  const { drafts, loadDrafts, reloadMeta } = useMail()
   const locale = useUI((state) => state.locale)
+  const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; draft: Draft } | null>(null)
 
   useEffect(() => {
     void loadDrafts()
@@ -1248,7 +1675,15 @@ function DraftList() {
   return (
     <>
       {drafts.map((draft) => (
-        <button key={draft.id} className="thread-row" onClick={() => openDraft(draft)}>
+        <button
+          key={draft.id}
+          className="thread-row"
+          onClick={() => openDraft(draft)}
+          onContextMenu={(event) => {
+            event.preventDefault()
+            setCtxMenu({ x: event.clientX, y: event.clientY, draft })
+          }}
+        >
           <span className="row-avatar" style={{ background: 'var(--ink-faint)' }}>
             <FileText size={15} />
           </span>
@@ -1271,6 +1706,42 @@ function DraftList() {
           </span>
         </button>
       ))}
+      {ctxMenu && (
+        <ContextMenu x={ctxMenu.x} y={ctxMenu.y} onClose={() => setCtxMenu(null)}>
+          <button
+            type="button"
+            className="ctx-item"
+            onClick={() => {
+              const draft = ctxMenu.draft
+              setCtxMenu(null)
+              openDraft(draft)
+            }}
+          >
+            <FileText size={14} />
+            <span className="grow">{t(locale, 'ctx.editDraft')}</span>
+          </button>
+          <div className="sep" />
+          <button
+            type="button"
+            className="ctx-item danger"
+            onClick={async () => {
+              const draft = ctxMenu.draft
+              setCtxMenu(null)
+              try {
+                await api.deleteDraft(draft.id)
+                await loadDrafts()
+                await reloadMeta()
+                toast.success(t(locale, 'composer.discarded'))
+              } catch (error) {
+                toast.error(error instanceof Error ? error.message : String(error))
+              }
+            }}
+          >
+            <Trash2 size={14} />
+            <span className="grow">{t(locale, 'ctx.deleteDraft')}</span>
+          </button>
+        </ContextMenu>
+      )}
     </>
   )
 }
@@ -1278,6 +1749,7 @@ function DraftList() {
 function OutboxList() {
   const { outboxItems, loadOutbox, loadDrafts } = useMail()
   const locale = useUI((state) => state.locale)
+  const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; item: OutboxItem } | null>(null)
 
   useEffect(() => {
     void loadOutbox()
@@ -1319,7 +1791,15 @@ function OutboxList() {
   return (
     <>
       {outboxItems.map((item) => (
-        <div key={item.id} className="thread-row" style={{ cursor: 'default' }}>
+        <div
+          key={item.id}
+          className="thread-row"
+          style={{ cursor: 'default' }}
+          onContextMenu={(event) => {
+            event.preventDefault()
+            setCtxMenu({ x: event.clientX, y: event.clientY, item })
+          }}
+        >
           <span
             className="row-avatar"
             style={{
@@ -1398,6 +1878,69 @@ function OutboxList() {
           <span className="row-flags" />
         </div>
       ))}
+      {ctxMenu && (
+        <ContextMenu x={ctxMenu.x} y={ctxMenu.y} onClose={() => setCtxMenu(null)}>
+          {(ctxMenu.item.status === 'failed' || ctxMenu.item.status === 'canceled') && (
+            <button
+              type="button"
+              className="ctx-item"
+              onClick={async () => {
+                const id = ctxMenu.item.id
+                setCtxMenu(null)
+                try {
+                  await retryOutbox(id)
+                  void loadOutbox()
+                } catch (error) {
+                  toast.error(error instanceof Error ? error.message : String(error))
+                }
+              }}
+            >
+              <RotateCcw size={14} />
+              <span className="grow">{t(locale, 'ctx.retrySend')}</span>
+            </button>
+          )}
+          {(ctxMenu.item.status === 'queued' ||
+            ctxMenu.item.status === 'paused' ||
+            ctxMenu.item.status === 'retrying') && (
+            <button
+              type="button"
+              className="ctx-item"
+              onClick={async () => {
+                const id = ctxMenu.item.id
+                setCtxMenu(null)
+                try {
+                  await cancelOutbox(id)
+                  toast.success(t(locale, 'outbox.canceledToast'))
+                  void loadOutbox()
+                } catch (error) {
+                  toast.error(error instanceof Error ? error.message : String(error))
+                }
+              }}
+            >
+              <X size={14} />
+              <span className="grow">{t(locale, 'ctx.cancelSend')}</span>
+            </button>
+          )}
+          <button
+            type="button"
+            className="ctx-item danger"
+            onClick={async () => {
+              const id = ctxMenu.item.id
+              setCtxMenu(null)
+              try {
+                await deleteOutbox(id)
+                void loadOutbox()
+                void loadDrafts()
+              } catch (error) {
+                toast.error(error instanceof Error ? error.message : String(error))
+              }
+            }}
+          >
+            <Trash2 size={14} />
+            <span className="grow">{t(locale, 'outbox.delete')}</span>
+          </button>
+        </ContextMenu>
+      )}
     </>
   )
 }

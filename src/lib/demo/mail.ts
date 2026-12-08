@@ -97,6 +97,26 @@ const importanceTarget =
   allMessages.find((message) => message.mailboxRole === 'inbox' && !message.seen) ?? allMessages[0]
 if (importanceTarget) importanceTarget.highImportance = true
 
+// Outlook 后续标记（演示）：给第一封带 flagged 的收件箱邮件挂跟进截止时间，并给一封已读邮件挂 complete 状态
+const flaggedDemoTarget = allMessages.find((message) => message.mailboxRole === 'inbox' && message.flagged)
+if (flaggedDemoTarget) {
+  flaggedDemoTarget.flagStatus = 'flagged'
+  const due = new Date()
+  due.setHours(18, 0, 0, 0)
+  if (due.getTime() <= Date.now()) due.setDate(due.getDate() + 1)
+  flaggedDemoTarget.flagDueAt = due.getTime()
+}
+const completedDemoTarget = allMessages.find(
+  (message) =>
+    message.mailboxRole === 'inbox' &&
+    message.seen &&
+    !message.flagged &&
+    allMessages.filter((item) => item.threadId === message.threadId).length === 1,
+)
+if (completedDemoTarget) {
+  completedDemoTarget.flagStatus = 'complete'
+}
+
 function matchesThread(thread: ThreadItem, params: Record<string, unknown>): boolean {
   const mailboxIdFilter = params.mailboxId as number | undefined
   const role = params.role as string | undefined
@@ -292,6 +312,19 @@ export function demoMailList(params: Record<string, unknown>): Promise<unknown> 
   const items = demoThreads
     .map((messages) => {
       const latest = messages[messages.length - 1]
+      const flaggedMsg = messages
+        .slice()
+        .reverse()
+        .find(
+          (message) =>
+            message.flagStatus === 'flagged' ||
+            message.flagStatus === 'complete' ||
+            message.flagged,
+        )
+      const flagStatus =
+        flaggedMsg?.flagStatus ??
+        (messages.some((message) => message.flagged) ? 'flagged' : undefined)
+      const flagDueAt = flaggedMsg?.flagDueAt ?? undefined
       const thread = {
         threadId: latest.threadId,
         subject: latest.subject,
@@ -309,6 +342,8 @@ export function demoMailList(params: Record<string, unknown>): Promise<unknown> 
         count: messages.length,
         unread: messages.filter((message) => !message.seen).length,
         flagged: messages.some((message) => message.flagged),
+        flagStatus,
+        flagDueAt,
         hasAttachments: messages.some((message) => message.hasAttachments),
         answered: messages.some((message) => message.answered),
         highImportance: messages.some((message) => message.highImportance),
@@ -340,11 +375,40 @@ export function demoMailOpen(params: Record<string, unknown>): Promise<unknown> 
 
 export function demoMailFlags(params: Record<string, unknown>): Promise<unknown> {
   const ids = (params.ids as number[]) ?? []
-  for (const id of ids) {
+  const threadId = typeof params.threadId === 'string' ? params.threadId : ''
+  const flagStatus =
+    typeof params.flagStatus === 'string'
+      ? (params.flagStatus as 'notFlagged' | 'flagged' | 'complete')
+      : undefined
+  const hasDueAt = 'flagDueAt' in params
+  const flagDueAt = typeof params.flagDueAt === 'number' ? params.flagDueAt : null
+  const targetIds = new Set<number>(ids)
+  if (threadId && (flagStatus !== undefined || typeof params.flagged === 'boolean')) {
+    for (const msg of allMessages) {
+      if (msg.threadId === threadId) targetIds.add(msg.id)
+    }
+  }
+  for (const id of targetIds) {
     const message = messageById.get(id)
     if (!message) continue
-    if (typeof params.seen === 'boolean') message.seen = params.seen
-    if (typeof params.flagged === 'boolean') message.flagged = params.flagged
+    if (typeof params.seen === 'boolean' && ids.includes(id)) message.seen = params.seen
+    if (flagStatus) {
+      message.flagStatus = flagStatus
+      message.flagged = flagStatus === 'flagged'
+      if (flagStatus === 'notFlagged' || flagStatus === 'complete') {
+        message.flagDueAt = null
+      } else if (hasDueAt) {
+        message.flagDueAt = flagDueAt
+      }
+    } else if (typeof params.flagged === 'boolean') {
+      message.flagged = params.flagged
+      message.flagStatus = params.flagged ? 'flagged' : 'notFlagged'
+      if (!params.flagged) {
+        message.flagDueAt = null
+      } else if (hasDueAt) {
+        message.flagDueAt = flagDueAt
+      }
+    }
     if (typeof params.answered === 'boolean') message.answered = params.answered
   }
   return Promise.resolve({ ok: true })
