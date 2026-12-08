@@ -92,6 +92,15 @@ fn mail_flags(app: &Arc<App>, params: &Value) -> RpcResult {
         });
         let answered = params.get("answered").and_then(Value::as_bool);
         let thread_id_hint = params.get("threadId").and_then(Value::as_str);
+        let thread_ids = param_i64_array(params, "threadIds");
+        let has_thread_scope =
+            thread_id_hint.is_some_and(|s| !s.trim().is_empty()) || !thread_ids.is_empty();
+        let effective_ids = if has_thread_scope {
+            let conn = app.db();
+            crate::db::expand_thread_message_ids(&conn, &ids, thread_id_hint)
+        } else {
+            ids.clone()
+        };
         if !ids.is_empty() {
             if let Some(ref status) = flag_status {
                 let conn = app.db();
@@ -117,7 +126,13 @@ fn mail_flags(app: &Arc<App>, params: &Value) -> RpcResult {
             }
         }
         app.rt
-            .block_on(sync::set_flags(Arc::clone(app), &ids, seen, flagged, answered))?;
+            .block_on(sync::set_flags(
+                Arc::clone(app),
+                &effective_ids,
+                seen,
+                flagged,
+                answered,
+            ))?;
         Ok(json!({ "ok": true }))
     }
 }

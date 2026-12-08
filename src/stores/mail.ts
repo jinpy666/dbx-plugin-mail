@@ -176,6 +176,7 @@ interface MailState {
       flagStatus?: api.FlagStatus
       flagDueAt?: number | null
       threadId?: string
+      threadIds?: number[]
     },
   ) => Promise<void>
   archive: (ids: number[]) => Promise<void>
@@ -714,56 +715,76 @@ export const useMail = create<MailState>((set, get) => ({
       }
       return updated
     }
-    set((state) => ({
-      messages: state.messages.map((message) =>
-        ids.includes(message.id) ? applyFlagPatch(message) : message,
-      ),
-      detail:
-        state.detail && ids.includes(state.detail.id)
-          ? applyFlagPatch(state.detail)
-          : state.detail,
-      thread: state.thread
-        ? {
-            ...state.thread,
-            flagged:
-              nextFlagged === undefined
-                ? state.thread.flagged
-                : nextFlagged ||
-                  state.messages.some((message) => !ids.includes(message.id) && message.flagged),
-            flagStatus:
-              nextFlagStatus === undefined ? state.thread.flagStatus : nextFlagStatus,
-            flagDueAt:
-              nextFlagStatus === 'notFlagged' || nextFlagStatus === 'complete'
-                ? null
-                : hasDuePatch
-                  ? (patch.flagDueAt ?? null)
-                  : state.thread.flagDueAt,
-            unread:
-              patch.seen === undefined
-                ? state.thread.unread
-                : Math.max(
-                    0,
-                    state.thread.unread +
-                      (patch.seen
-                        ? -state.messages.filter((message) => ids.includes(message.id) && !message.seen).length
-                        : state.messages.filter((message) => ids.includes(message.id) && message.seen).length),
-                  ),
-          }
-        : null,
-      threads: state.threads.map((item) =>
-        ids.includes(item.latestId)
+    set((state) => {
+      const threadMatches =
+        state.thread != null &&
+        ((patch.threadId !== undefined && patch.threadId === state.thread.threadId) ||
+          (patch.threadIds !== undefined &&
+            patch.threadIds.includes(Number(state.thread.threadId))))
+      const shouldPatchAllThreadMessages = threadMatches && patch.seen !== undefined
+      return {
+        messages: state.messages.map((message) =>
+          ids.includes(message.id) || shouldPatchAllThreadMessages
+            ? applyFlagPatch(message)
+            : message,
+        ),
+        detail:
+          state.detail && (ids.includes(state.detail.id) || shouldPatchAllThreadMessages)
+            ? applyFlagPatch(state.detail)
+            : state.detail,
+        thread: state.thread
           ? {
-              ...applyFlagPatch(item),
+              ...state.thread,
+              flagged:
+                nextFlagged === undefined
+                  ? state.thread.flagged
+                  : nextFlagged ||
+                    state.messages.some((message) => !ids.includes(message.id) && message.flagged),
+              flagStatus:
+                nextFlagStatus === undefined ? state.thread.flagStatus : nextFlagStatus,
+              flagDueAt:
+                nextFlagStatus === 'notFlagged' || nextFlagStatus === 'complete'
+                  ? null
+                  : hasDuePatch
+                    ? (patch.flagDueAt ?? null)
+                    : state.thread.flagDueAt,
               unread:
                 patch.seen === undefined
-                  ? item.unread
-                  : patch.seen
-                    ? 0
-                    : Math.max(1, item.unread),
+                  ? state.thread.unread
+                  : shouldPatchAllThreadMessages
+                    ? patch.seen
+                      ? 0
+                      : Math.max(1, state.messages.length || state.thread.count)
+                    : Math.max(
+                        0,
+                        state.thread.unread +
+                          (patch.seen
+                            ? -state.messages.filter(
+                                (message) => ids.includes(message.id) && !message.seen,
+                              ).length
+                            : state.messages.filter(
+                                (message) => ids.includes(message.id) && message.seen,
+                              ).length),
+                      ),
             }
-          : item,
-      ),
-    }))
+          : null,
+        threads: state.threads.map((item) =>
+          ids.includes(item.latestId) ||
+          (patch.threadId !== undefined && item.threadId === patch.threadId) ||
+          (patch.threadIds !== undefined && patch.threadIds.includes(Number(item.threadId)))
+            ? {
+                ...applyFlagPatch(item),
+                unread:
+                  patch.seen === undefined
+                    ? item.unread
+                    : patch.seen
+                      ? 0
+                      : Math.max(1, item.unread),
+              }
+            : item,
+        ),
+      }
+    })
     void refreshCounts(set)
   },
 

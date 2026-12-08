@@ -191,6 +191,8 @@ pub struct EngineHandle {
     /// 与 core 共用的凭据后端。宿主连接（connection-provider）轮换密码时
     /// 直接更新这里的条目，避免重建账户。
     credentials: Arc<credentials::SecretCredentials>,
+    /// 与 core 共用凭据的令牌提供器（Graph 后续标记直推等场景复用内存缓存）。
+    tokens: flectar_mail_core::oauth::tokens::TokenProvider,
     /// 事件里维护的同步进度快照（`sync/status` 用）。
     activity: Arc<activity::EngineActivity>,
 }
@@ -204,6 +206,11 @@ impl EngineHandle {
     /// 凭据后端（宿主连接更新密码用）。
     pub fn credentials(&self) -> &Arc<credentials::SecretCredentials> {
         &self.credentials
+    }
+
+    /// 令牌提供器（Graph 应用令牌缓存）。
+    pub fn tokens(&self) -> &flectar_mail_core::oauth::tokens::TokenProvider {
+        &self.tokens
     }
 
     /// 事件转发是否启用。
@@ -231,6 +238,10 @@ pub async fn start(
     let credentials = Arc::new(credentials::SecretCredentials::new(secrets));
     let store: flectar_mail_core::accounts::credentials::CredentialStoreHandle =
         credentials.clone();
+    let tokens = flectar_mail_core::oauth::tokens::TokenProvider::new(
+        store.clone(),
+        Arc::new(flectar_mail_core::oauth::redirect::LoopbackRedirectBroker::default()),
+    );
     let core = flectar_mail_core::Core::start_mail_ui_with_credentials(paths, store)
         .await
         .map_err(|error| format!("flectar-mail-core 启动失败：{error}"))?;
@@ -256,6 +267,7 @@ pub async fn start(
         core,
         events: true,
         credentials,
+        tokens,
         activity,
     })
 }
