@@ -376,6 +376,9 @@ export function demoMailOpen(params: Record<string, unknown>): Promise<unknown> 
 export function demoMailFlags(params: Record<string, unknown>): Promise<unknown> {
   const ids = (params.ids as number[]) ?? []
   const threadId = typeof params.threadId === 'string' ? params.threadId : ''
+  const threadIds = Array.isArray(params.threadIds)
+    ? (params.threadIds as unknown[]).map((item) => String(item))
+    : []
   const flagStatus =
     typeof params.flagStatus === 'string'
       ? (params.flagStatus as 'notFlagged' | 'flagged' | 'complete')
@@ -383,15 +386,29 @@ export function demoMailFlags(params: Record<string, unknown>): Promise<unknown>
   const hasDueAt = 'flagDueAt' in params
   const flagDueAt = typeof params.flagDueAt === 'number' ? params.flagDueAt : null
   const targetIds = new Set<number>(ids)
-  if (threadId && (flagStatus !== undefined || typeof params.flagged === 'boolean')) {
+  const matchedThreadKeys = new Set<string>()
+  if (threadId) matchedThreadKeys.add(threadId)
+  for (const tid of threadIds) {
+    if (tid) matchedThreadKeys.add(tid)
+  }
+  if (matchedThreadKeys.size > 0) {
+    for (const id of ids) {
+      const msg = messageById.get(id)
+      if (msg?.threadId) matchedThreadKeys.add(msg.threadId)
+    }
     for (const msg of allMessages) {
-      if (msg.threadId === threadId) targetIds.add(msg.id)
+      if (matchedThreadKeys.has(msg.threadId)) targetIds.add(msg.id)
     }
   }
   for (const id of targetIds) {
     const message = messageById.get(id)
     if (!message) continue
-    if (typeof params.seen === 'boolean' && ids.includes(id)) message.seen = params.seen
+    if (
+      typeof params.seen === 'boolean' &&
+      (ids.includes(id) || matchedThreadKeys.has(message.threadId))
+    ) {
+      message.seen = params.seen
+    }
     if (flagStatus) {
       message.flagStatus = flagStatus
       message.flagged = flagStatus === 'flagged'

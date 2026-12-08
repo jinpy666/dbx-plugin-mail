@@ -1522,6 +1522,42 @@ pub fn flag_meta_decorate_threads(conn: &Connection, items: &mut [ThreadItem]) {
     }
 }
 
+/// 展开同会话下的全部消息 ID（供会话级标为已读/未读覆盖会话内旧未读消息）。
+pub fn expand_thread_message_ids(
+    conn: &Connection,
+    ids: &[i64],
+    thread_id_hint: Option<&str>,
+) -> Vec<i64> {
+    let mut out: Vec<i64> = ids.iter().copied().filter(|id| *id > 0).collect();
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT m2.id FROM messages m1
+         JOIN messages m2 ON m2.account_id = m1.account_id AND m2.thread_id = m1.thread_id
+         WHERE m1.id = ?1 AND m1.thread_id <> ''",
+    ) {
+        for &id in ids {
+            if let Ok(rows) = stmt.query_map(params![id], |row| row.get::<_, i64>(0)) {
+                for mid in rows.flatten() {
+                    if mid > 0 && !out.contains(&mid) {
+                        out.push(mid);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(tid) = thread_id_hint.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(mut stmt) = conn.prepare("SELECT id FROM messages WHERE thread_id = ?1") {
+            if let Ok(rows) = stmt.query_map(params![tid], |row| row.get::<_, i64>(0)) {
+                for mid in rows.flatten() {
+                    if mid > 0 && !out.contains(&mid) {
+                        out.push(mid);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 /// 去掉 Re:/Fwd: 等前缀，用于会话标题
 pub fn clean_subject(subject: &str) -> String {
     let mut value = subject.trim().to_string();
@@ -2108,5 +2144,28 @@ PRAGMA user_version = 1;
         assert_eq!(size, 4096);
         assert!(refs.contains("<root@example.com>"));
         assert!(!refs.contains("<other-root@example.com>"));
+    }
+
+    #[test]
+    fn expand_thread_message_ids_includes_sibling_messages() {
+        let conn = test_db();
+        let account_id = insert_account(&conn, "graph");
+        let mailbox_id =
+            mailbox_upsert(&conn, account_id, "收件箱", "/", "inbox", true, 0, "folder-1").unwrap();
+        let mut first = sample_header(account_id, mailbox_id, "会话消息 1");
+        first.thread_id = "conv-shared".into();
+        let mut second = sample_header(account_id, mailbox_id, "会话消息 2");
+        second.thread_id = "conv-shared".into();
+        let mut other = sample_header(account_id, mailbox_id, "其他会话");
+        other.thread_id = "conv-other".into();
+
+        let id1 = message_upsert_remote(&conn, &first, "msg-1").unwrap();
+        let id2 = message_upsert_remote(&conn, &second, "msg-2").unwrap();
+        let id3 = message_upsert_remote(&conn, &other, "msg-3").unwrap();
+
+        let expanded = expand_thread_message_ids(&conn, &[id2], Some("conv-shared"));
+        assert!(expanded.contains(&id1));
+        assert!(expanded.contains(&id2));
+        assert!(!expanded.contains(&id3));
     }
 }

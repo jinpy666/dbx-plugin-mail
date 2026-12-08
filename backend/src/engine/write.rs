@@ -504,29 +504,179 @@ pub fn mail_flags(app: &Arc<App>, handle: &EngineHandle, params: &Value) -> RpcR
     });
 
     let ids = crate::param_i64_array(params, "ids");
+    let thread_ids = crate::param_i64_array(params, "threadIds");
+    let resolved_ids = resolve_flag_message_ids(app, &ids, &thread_ids);
     let thread_id_hint = params.get("threadId").and_then(Value::as_str);
-    if !ids.is_empty() {
+    if !resolved_ids.is_empty() {
         if let Some(ref status) = flag_status {
             let conn = app.db();
-            let _ = db::flag_meta_set(&conn, &ids, thread_id_hint, status, flag_due_at, !has_due_at_key);
+            let _ = db::flag_meta_set(
+                &conn,
+                &resolved_ids,
+                thread_id_hint,
+                status,
+                flag_due_at,
+                !has_due_at_key,
+            );
         } else if let Some(flag_bool) = explicit_flagged {
             let conn = app.db();
             let status = if flag_bool { "flagged" } else { "notFlagged" };
-            let _ = db::flag_meta_set(&conn, &ids, thread_id_hint, status, flag_due_at, !has_due_at_key);
+            let _ = db::flag_meta_set(
+                &conn,
+                &resolved_ids,
+                thread_id_hint,
+                status,
+                flag_due_at,
+                !has_due_at_key,
+            );
         }
     }
 
     let actions = flag_actions(seen, flagged);
-    if actions.is_empty() {
-        return Ok(json!({ "ok": true }));
+    let mut star_action_ids = Vec::new();
+    if !actions.is_empty() {
+        if let Some(target) = action_target(params) {
+            for kind in actions {
+                let queued = perform(app, handle, kind, target.clone(), None)?;
+                if matches!(kind, ActionKind::Star | ActionKind::Unstar) {
+                    star_action_ids.extend(queued);
+                }
+            }
+        }
     }
-    let Some(target) = action_target(params) else {
-        return Ok(json!({ "ok": true }));
-    };
-    for kind in actions {
-        perform(app, handle, kind, target.clone(), None)?;
+
+    if (flag_status.is_some() || has_due_at_key) && !resolved_ids.is_empty() {
+        sync_graph_followup_flags(app, handle, &resolved_ids, &star_action_ids);
     }
+
     Ok(json!({ "ok": true }))
+}
+
+/// 汇总 `ids` 与 `threadIds` 对应的 core 消息 ID。
+fn resolve_flag_message_ids(app: &Arc<App>, ids: &[i64], thread_ids: &[i64]) -> Vec<i64> {
+    let mut out: Vec<i64> = ids.iter().copied().filter(|id| *id > 0).collect();
+    if thread_ids.is_empty() {
+        return out;
+    }
+    let db_path = super::db_path(&app.data_dir);
+    let Ok(conn) = rusqlite::Connection::open(db_path) else {
+        return out;
+    };
+    let _ = conn.busy_timeout(Duration::from_secs(5));
+    if let Ok(mut stmt) = conn.prepare("SELECT id FROM messages WHERE thread_id = ?1") {
+        for tid in thread_ids {
+            if let Ok(rows) = stmt.query_map(rusqlite::params![tid], |row| row.get::<_, i64>(0)) {
+                for id in rows.flatten() {
+                    if id > 0 && !out.contains(&id) {
+                        out.push(id);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// 默认引擎下，将 Graph 账户的 Follow-up Flag 三态（`notFlagged` / `flagged` / `complete`）
+/// 与 `dueDateTime` 直接推送到 Microsoft Graph，并移除 core 布尔 `star`/`unstar` 排队动作，
+/// 防止后台 worker 用布尔星标覆盖 `complete` 状态或丢失 `dueDateTime`。
+fn sync_graph_followup_flags(
+    app: &Arc<App>,
+    handle: &EngineHandle,
+    message_ids: &[i64],
+    star_action_ids: &[i64],
+) {
+    let db_path = super::db_path(&app.data_dir);
+    let Ok(core_conn) = rusqlite::Connection::open(&db_path) else {
+        return;
+    };
+    let _ = core_conn.busy_timeout(Duration::from_secs(5));
+
+    let mut targets: Vec<(i64, i64, String, String)> = Vec::new();
+    if let Ok(mut stmt) = core_conn.prepare(
+        "SELECT m.id, m.account_id, COALESCE(m.graph_id, ''),
+                COALESCE(NULLIF(TRIM(a.username), ''), a.email, '')
+         FROM messages m
+         JOIN accounts a ON a.id = m.account_id
+         WHERE m.id = ?1 AND a.mail_protocol = 'graph'",
+    ) {
+        for &mid in message_ids {
+            if let Ok(mut rows) = stmt.query(rusqlite::params![mid]) {
+                if let Ok(Some(row)) = rows.next() {
+                    let msg_id: i64 = row.get(0).unwrap_or(0);
+                    let account_id: i64 = row.get(1).unwrap_or(0);
+                    let graph_id: String = row.get(2).unwrap_or_default();
+                    let mailbox: String = row.get(3).unwrap_or_default();
+                    if msg_id > 0 && account_id > 0 && !graph_id.trim().is_empty() {
+                        targets.push((msg_id, account_id, graph_id, mailbox));
+                    }
+                }
+            }
+        }
+    }
+    if targets.is_empty() {
+        return;
+    }
+
+    // 先把本轮为 Graph 账户入队的 star/unstar 动作推迟，避免后台 worker 并发抢跑发布尔星标
+    let defer_until = crate::now_ms().saturating_add(60_000);
+    for &action_id in star_action_ids {
+        let _ = core_conn.execute(
+            "UPDATE pending_actions SET not_before = ?2
+             WHERE id = ?1 AND kind IN ('star', 'unstar')
+               AND account_id IN (SELECT id FROM accounts WHERE mail_protocol = 'graph')",
+            rusqlite::params![action_id, defer_until],
+        );
+    }
+    drop(core_conn);
+
+    let meta_by_msg: Vec<(i64, i64, String, String, String, Option<i64>)> = {
+        let conn = app.db();
+        targets
+            .into_iter()
+            .map(|(msg_id, account_id, graph_id, mailbox)| {
+                let (status, due_at) = db::flag_meta_get(&conn, msg_id)
+                    .unwrap_or_else(|| ("notFlagged".to_string(), None));
+                (msg_id, account_id, graph_id, mailbox, status, due_at)
+            })
+            .collect()
+    };
+
+    let mut succeeded_accounts = Vec::new();
+    app.rt.block_on(async {
+        for (_msg_id, account_id, graph_id, mailbox, status, due_at) in &meta_by_msg {
+            let Ok(token) = handle.tokens().graph_app_token(*account_id).await else {
+                continue;
+            };
+            let client = crate::graph::GraphClient::new(token, mailbox);
+            if client
+                .set_followup_flag(graph_id, status, *due_at)
+                .await
+                .is_ok()
+                && !succeeded_accounts.contains(account_id)
+            {
+                succeeded_accounts.push(*account_id);
+            }
+        }
+    });
+
+    // 直推成功或目标状态为 complete（布尔 unstar 会把 complete 误改为 notFlagged）时移除排队项
+    let has_complete = meta_by_msg
+        .iter()
+        .any(|(_, _, _, _, status, _)| status == "complete");
+    if (!succeeded_accounts.is_empty() || has_complete) && !star_action_ids.is_empty() {
+        if let Ok(core_conn) = rusqlite::Connection::open(&db_path) {
+            let _ = core_conn.busy_timeout(Duration::from_secs(5));
+            for &action_id in star_action_ids {
+                let _ = core_conn.execute(
+                    "DELETE FROM pending_actions
+                     WHERE id = ?1 AND kind IN ('star', 'unstar')
+                       AND account_id IN (SELECT id FROM accounts WHERE mail_protocol = 'graph')",
+                    rusqlite::params![action_id],
+                );
+            }
+        }
+    }
 }
 
 /// 把 v1 的 `mailboxId` 解析成 core 的文件夹 id。

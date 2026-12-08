@@ -354,6 +354,7 @@ export function setFlags(
     flagStatus?: FlagStatus
     flagDueAt?: number | null
     threadId?: string
+    threadIds?: number[]
   },
 ): Promise<{ ok: boolean }> {
   return call('mail/flags', { ids, ...flags }, NETWORK_TIMEOUT)

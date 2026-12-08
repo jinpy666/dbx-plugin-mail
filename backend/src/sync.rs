@@ -1316,9 +1316,18 @@ fn graph_header_row(message: &graph::GraphMessage, ctx: &ParseContext) -> db::He
 /// delta 带回的旗标覆盖本地；本地有未推送改动（pending_flags）时以本地为准
 fn graph_apply_delta_flags(app: &Arc<App>, message_id: i64, message: &graph::GraphMessage) {
     let conn = app.db();
+    let has_pending: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM pending_flags WHERE message_id = ?1)",
+            params![message_id],
+            |row| row.get(0),
+        )
+        .unwrap_or(false);
+    if has_pending {
+        return;
+    }
     let _ = conn.execute(
-        "UPDATE messages SET seen = ?2, flagged = ?3
-         WHERE id = ?1 AND NOT EXISTS (SELECT 1 FROM pending_flags WHERE message_id = ?1)",
+        "UPDATE messages SET seen = ?2, flagged = ?3 WHERE id = ?1",
         params![message_id, message.seen, message.flagged],
     );
     if !message.flag_status.is_empty() {
@@ -1372,7 +1381,16 @@ async fn graph_push_pending(app: &Arc<App>, account: &Account) {
             ok &= client.set_read(&remote_id, value).await.is_ok();
         }
         if let Some(value) = flagged {
-            ok &= client.set_flag(&remote_id, value).await.is_ok();
+            let meta = {
+                let conn = app.db();
+                db::flag_meta_get(&conn, message_id)
+            };
+            let res = if let Some((status, due_at)) = meta {
+                client.set_followup_flag(&remote_id, &status, due_at).await
+            } else {
+                client.set_flag(&remote_id, value).await
+            };
+            ok &= res.is_ok();
         }
         if ok {
             let conn = app.db();

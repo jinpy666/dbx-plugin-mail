@@ -867,8 +867,19 @@ export function ThreadList() {
                   <button
                     onClick={() => {
                       setSelMoreOpen(false)
+                      const checkedThreads = displayThreads.filter((item) =>
+                        mail.checked.includes(item.latestId),
+                      )
+                      const threadIds = checkedThreads
+                        .map((item) => Number(item.threadId))
+                        .filter((id) => Number.isFinite(id) && id > 0)
                       void mail
-                        .setMessageFlag(mail.checked, { seen: false })
+                        .setMessageFlag(mail.checked, {
+                          seen: false,
+                          threadId:
+                            checkedThreads.length === 1 ? checkedThreads[0].threadId : undefined,
+                          threadIds: threadIds.length ? threadIds : undefined,
+                        })
                         .then(() => toast.success(t(locale, 'toast.markedUnread')))
                         .catch((error) =>
                           toast.error(error instanceof Error ? error.message : String(error)),
@@ -880,8 +891,19 @@ export function ThreadList() {
                   <button
                     onClick={() => {
                       setSelMoreOpen(false)
+                      const checkedThreads = displayThreads.filter((item) =>
+                        mail.checked.includes(item.latestId),
+                      )
+                      const threadIds = checkedThreads
+                        .map((item) => Number(item.threadId))
+                        .filter((id) => Number.isFinite(id) && id > 0)
                       void mail
-                        .setMessageFlag(mail.checked, { seen: true })
+                        .setMessageFlag(mail.checked, {
+                          seen: true,
+                          threadId:
+                            checkedThreads.length === 1 ? checkedThreads[0].threadId : undefined,
+                          threadIds: threadIds.length ? threadIds : undefined,
+                        })
                         .then(() => toast.success(t(locale, 'toast.markedRead')))
                         .catch((error) =>
                           toast.error(error instanceof Error ? error.message : String(error)),
@@ -1260,20 +1282,47 @@ export function ThreadList() {
           ? displayThreads.filter((item) => mail.checked.includes(item.latestId))
           : [targetThread]
         const isBatch = targetIds.length > 1
+        const targetThreadIds = targetThreads
+          .map((item) => Number(item.threadId))
+          .filter((id) => Number.isFinite(id) && id > 0)
+        const singleThreadId = targetThreads.length === 1 ? targetThreads[0].threadId : undefined
         const flagStatus = resolveFlagStatus(targetThread)
         const hasUnread = targetThreads.some((item) => item.unread > 0)
         const allInJunk =
           targetThreads.length > 0 && targetThreads.every((item) => item.mailboxRole === 'junk')
-        const movableFolders = mail.mailboxes
-          .filter(
-            (mailbox) =>
-              mailbox.accountId === targetThread.accountId &&
-              mailbox.selectable &&
-              mailbox.role !== 'drafts' &&
-              mailbox.role !== 'sent' &&
-              mailbox.id !== targetThread.mailboxId,
-          )
-          .sort((a, b) => a.sortOrder - b.sortOrder || a.name.localeCompare(b.name))
+        const moveGroups = (() => {
+          const byAccount = new Map<number, { ids: number[]; mailboxIds: Set<number> }>()
+          for (const item of targetThreads) {
+            const entry = byAccount.get(item.accountId) ?? {
+              ids: [],
+              mailboxIds: new Set<number>(),
+            }
+            if (!entry.ids.includes(item.latestId)) entry.ids.push(item.latestId)
+            entry.mailboxIds.add(item.mailboxId)
+            byAccount.set(item.accountId, entry)
+          }
+          return Array.from(byAccount.entries())
+            .map(([accountId, entry]) => {
+              const folders = mail.mailboxes
+                .filter(
+                  (mailbox) =>
+                    mailbox.accountId === accountId &&
+                    mailbox.selectable &&
+                    mailbox.role !== 'drafts' &&
+                    mailbox.role !== 'sent' &&
+                    !(entry.mailboxIds.size === 1 && entry.mailboxIds.has(mailbox.id)),
+                )
+                .sort((a, b) => a.sortOrder - b.sortOrder || a.name.localeCompare(b.name))
+              return {
+                accountId,
+                email:
+                  mail.accounts.find((acc) => acc.id === accountId)?.email ?? String(accountId),
+                ids: entry.ids,
+                folders,
+              }
+            })
+            .filter((group) => group.folders.length > 0)
+        })()
         const availableLabels = mail.labels.filter(
           (label) => label.ownerAccountId == null || label.ownerAccountId === targetThread.accountId,
         )
@@ -1382,7 +1431,11 @@ export function ThreadList() {
               onClick={() => {
                 setCtxMenu(null)
                 void mail
-                  .setMessageFlag(targetIds, { seen: hasUnread })
+                  .setMessageFlag(targetIds, {
+                    seen: hasUnread,
+                    threadId: singleThreadId,
+                    threadIds: targetThreadIds.length ? targetThreadIds : undefined,
+                  })
                   .then(() =>
                     toast.success(t(locale, hasUnread ? 'toast.markedRead' : 'toast.markedUnread')),
                   )
@@ -1478,44 +1531,60 @@ export function ThreadList() {
               </ContextSubmenu>
             )}
 
-            {movableFolders.length > 0 && (
+            {moveGroups.length > 0 && (
               <ContextSubmenu icon={<FolderInput size={14} />} label={t(locale, 'action.move')}>
-                {movableFolders.map((mailbox) => {
-                  const keys: Record<string, string> = {
-                    inbox: 'nav.inbox',
-                    sent: 'nav.sent',
-                    drafts: 'nav.drafts',
-                    archive: 'nav.archive',
-                    junk: 'nav.junk',
-                    trash: 'nav.trash',
-                  }
-                  const folderLabel = keys[mailbox.role]
-                    ? t(locale, keys[mailbox.role])
-                    : mailbox.name
-                  return (
-                    <button
-                      key={mailbox.id}
-                      type="button"
-                      className="ctx-item"
-                      onClick={() => {
-                        setCtxMenu(null)
-                        void mail
-                          .moveTo(targetIds, mailbox.id)
-                          .then(() => toast.success(t(locale, 'toast.moved')))
-                          .catch((error) =>
-                            toast.error(
-                              t(locale, 'toast.moveFailed', {
-                                message: error instanceof Error ? error.message : String(error),
-                              }),
-                            ),
-                          )
-                      }}
-                    >
-                      <FolderInput size={14} />
-                      <span className="grow">{folderLabel}</span>
-                    </button>
-                  )
-                })}
+                {moveGroups.map((group, groupIndex) => (
+                  <div key={group.accountId}>
+                    {groupIndex > 0 && <div className="sep" />}
+                    {moveGroups.length > 1 && <div className="ctx-header">{group.email}</div>}
+                    {group.folders.map((mailbox) => {
+                      const keys: Record<string, string> = {
+                        inbox: 'nav.inbox',
+                        sent: 'nav.sent',
+                        drafts: 'nav.drafts',
+                        archive: 'nav.archive',
+                        junk: 'nav.junk',
+                        trash: 'nav.trash',
+                      }
+                      const folderLabel = keys[mailbox.role]
+                        ? t(locale, keys[mailbox.role])
+                        : mailbox.name
+                      return (
+                        <button
+                          key={mailbox.id}
+                          type="button"
+                          className="ctx-item"
+                          onClick={() => {
+                            setCtxMenu(null)
+                            void mail
+                              .moveTo(group.ids, mailbox.id)
+                              .then(() => {
+                                if (inSelection) {
+                                  for (const id of targetIds) {
+                                    if (!group.ids.includes(id)) {
+                                      useMail.getState().toggleCheck(id)
+                                    }
+                                  }
+                                }
+                                toast.success(t(locale, 'toast.moved'))
+                              })
+                              .catch((error) =>
+                                toast.error(
+                                  t(locale, 'toast.moveFailed', {
+                                    message:
+                                      error instanceof Error ? error.message : String(error),
+                                  }),
+                                ),
+                              )
+                          }}
+                        >
+                          <FolderInput size={14} />
+                          <span className="grow">{folderLabel}</span>
+                        </button>
+                      )
+                    })}
+                  </div>
+                ))}
               </ContextSubmenu>
             )}
 
