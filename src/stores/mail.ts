@@ -167,7 +167,17 @@ interface MailState {
   closeThread: () => void
   openMessage: (id: number) => Promise<void>
   reloadDetail: () => Promise<void>
-  setMessageFlag: (ids: number[], patch: { seen?: boolean; flagged?: boolean; answered?: boolean }) => Promise<void>
+  setMessageFlag: (
+    ids: number[],
+    patch: {
+      seen?: boolean
+      flagged?: boolean
+      answered?: boolean
+      flagStatus?: api.FlagStatus
+      flagDueAt?: number | null
+      threadId?: string
+    },
+  ) => Promise<void>
   archive: (ids: number[]) => Promise<void>
   trash: (ids: number[]) => Promise<void>
   /** 批量标记垃圾邮件：按角色让后端解析各账户的 junk 文件夹 */
@@ -662,17 +672,72 @@ export const useMail = create<MailState>((set, get) => ({
     // UX-4：星标/已读同样是 core 撤销手势，会替换撤销栈——旧 pill 撤掉，
     // 避免「pill 显示归档、撤销的却是标记」的矛盾态。
     useUndo.getState().dismiss()
+    const nextFlagged =
+      patch.flagged !== undefined
+        ? patch.flagged
+        : patch.flagStatus !== undefined
+          ? patch.flagStatus === 'flagged'
+          : undefined
+    const nextFlagStatus: api.FlagStatus | undefined =
+      patch.flagStatus !== undefined
+        ? patch.flagStatus
+        : patch.flagged !== undefined
+          ? patch.flagged
+            ? 'flagged'
+            : 'notFlagged'
+          : undefined
+    const hasDuePatch = 'flagDueAt' in patch
+    const applyFlagPatch = <
+      T extends {
+        flagged: boolean
+        flagStatus?: api.FlagStatus
+        flagDueAt?: number | null
+        seen?: boolean
+        answered?: boolean
+      },
+    >(
+      item: T,
+    ): T => {
+      const updated: T = { ...item }
+      if (patch.seen !== undefined && 'seen' in updated) updated.seen = patch.seen
+      if (patch.answered !== undefined && 'answered' in updated) updated.answered = patch.answered
+      if (nextFlagged !== undefined) updated.flagged = nextFlagged
+      if (nextFlagStatus !== undefined) {
+        updated.flagStatus = nextFlagStatus
+        if (nextFlagStatus === 'notFlagged' || nextFlagStatus === 'complete') {
+          updated.flagDueAt = null
+        } else if (hasDuePatch) {
+          updated.flagDueAt = patch.flagDueAt ?? null
+        }
+      } else if (hasDuePatch) {
+        updated.flagDueAt = patch.flagDueAt ?? null
+      }
+      return updated
+    }
     set((state) => ({
-      messages: state.messages.map((message) => (ids.includes(message.id) ? { ...message, ...patch } : message)),
+      messages: state.messages.map((message) =>
+        ids.includes(message.id) ? applyFlagPatch(message) : message,
+      ),
       detail:
-        state.detail && ids.includes(state.detail.id) ? { ...state.detail, ...patch } : state.detail,
+        state.detail && ids.includes(state.detail.id)
+          ? applyFlagPatch(state.detail)
+          : state.detail,
       thread: state.thread
         ? {
             ...state.thread,
             flagged:
-              patch.flagged === undefined
+              nextFlagged === undefined
                 ? state.thread.flagged
-                : patch.flagged || state.messages.some((message) => ids.includes(message.id) && message.flagged),
+                : nextFlagged ||
+                  state.messages.some((message) => !ids.includes(message.id) && message.flagged),
+            flagStatus:
+              nextFlagStatus === undefined ? state.thread.flagStatus : nextFlagStatus,
+            flagDueAt:
+              nextFlagStatus === 'notFlagged' || nextFlagStatus === 'complete'
+                ? null
+                : hasDuePatch
+                  ? (patch.flagDueAt ?? null)
+                  : state.thread.flagDueAt,
             unread:
               patch.seen === undefined
                 ? state.thread.unread
@@ -686,8 +751,16 @@ export const useMail = create<MailState>((set, get) => ({
           }
         : null,
       threads: state.threads.map((item) =>
-        ids.includes(item.latestId) && patch.flagged !== undefined
-          ? { ...item, flagged: patch.flagged }
+        ids.includes(item.latestId)
+          ? {
+              ...applyFlagPatch(item),
+              unread:
+                patch.seen === undefined
+                  ? item.unread
+                  : patch.seen
+                    ? 0
+                    : Math.max(1, item.unread),
+            }
           : item,
       ),
     }))

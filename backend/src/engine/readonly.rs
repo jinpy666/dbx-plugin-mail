@@ -258,7 +258,7 @@ pub fn mail_list(app: &Arc<App>, handle: &EngineHandle, params: &Value) -> RpcRe
 
     // 每个会话补一封最新消息：v1 的 from/latestId 只能从消息层拿。
     // outline 不触发正文抓取，纯本地读。
-    let items = app.rt.block_on(async {
+    let mut items = app.rt.block_on(async {
         let mut items = Vec::with_capacity(threads.len());
         for summary in &threads {
             let latest = core
@@ -281,6 +281,10 @@ pub fn mail_list(app: &Arc<App>, handle: &EngineHandle, params: &Value) -> RpcRe
         }
         items
     });
+    {
+        let conn = app.db();
+        crate::db::flag_meta_decorate_threads(&conn, &mut items);
+    }
     Ok(json!({ "items": items, "offset": offset, "limit": limit }))
 }
 
@@ -299,12 +303,16 @@ pub fn mail_thread(app: &Arc<App>, handle: &EngineHandle, params: &Value) -> Rpc
     messages.sort_by_key(|message| (message.date, message.id));
     let ids: Vec<i64> = messages.iter().map(|message| message.id).collect();
     let headers = app.rt.block_on(convert::headers(handle.core(), &ids));
-    let items: Vec<_> = messages
+    let mut items: Vec<_> = messages
         .iter()
         .map(|message| {
             convert::message_summary_with_header(message, 0, "", headers.get(&message.id))
         })
         .collect();
+    {
+        let conn = app.db();
+        crate::db::flag_meta_decorate_summaries(&conn, &mut items);
+    }
     Ok(json!({ "items": items }))
 }
 
@@ -351,15 +359,19 @@ pub fn mail_open(app: &Arc<App>, handle: &EngineHandle, params: &Value) -> RpcRe
     })?;
 
     let header = headers.get(&detail.id);
-    Ok(serde_json::to_value(convert::message_detail_with_header(
+    let mut converted = convert::message_detail_with_header(
         &detail,
         &account_email,
         &account_name,
         0,
         "",
         header,
-    ))
-    .unwrap_or(Value::Null))
+    );
+    {
+        let conn = app.db();
+        crate::db::flag_meta_decorate_summary(&conn, &mut converted.summary);
+    }
+    Ok(serde_json::to_value(converted).unwrap_or(Value::Null))
 }
 
 /// 新增账户。IMAP/SMTP 密码账户，以及 Graph 纯后台（`provider=graph` +

@@ -38,6 +38,8 @@ pub struct GraphMessage {
     pub received_ms: i64,
     pub seen: bool,
     pub flagged: bool,
+    pub flag_status: String,
+    pub flag_due_ms: Option<i64>,
     pub has_attachments: bool,
     pub preview: String,
 }
@@ -289,6 +291,43 @@ impl GraphClient {
             reqwest::Method::PATCH,
             &self.message_url(message_id),
             json!({ "flag": { "flagStatus": status } }),
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// 设置 Outlook followupFlag（支持 `notFlagged` / `flagged` / `complete` 及 `dueDateTime`）
+    pub async fn set_followup_flag(
+        &self,
+        message_id: &str,
+        flag_status: &str,
+        due_at_ms: Option<i64>,
+    ) -> Result<(), String> {
+        let status = match flag_status.trim() {
+            "flagged" => "flagged",
+            "complete" => "complete",
+            _ => "notFlagged",
+        };
+        let flag_body = if status == "flagged" {
+            if let Some(due_ms) = due_at_ms.and_then(|ms| chrono::DateTime::from_timestamp_millis(ms)) {
+                let iso = due_ms.format("%Y-%m-%dT%H:%M:%S.0000000").to_string();
+                json!({
+                    "flagStatus": "flagged",
+                    "dueDateTime": {
+                        "dateTime": iso,
+                        "timeZone": "UTC"
+                    }
+                })
+            } else {
+                json!({ "flagStatus": "flagged" })
+            }
+        } else {
+            json!({ "flagStatus": status })
+        };
+        self.send_json(
+            reqwest::Method::PATCH,
+            &self.message_url(message_id),
+            json!({ "flag": flag_body }),
         )
         .await
         .map(|_| ())
@@ -551,6 +590,15 @@ fn parse_delta_message(item: &Value) -> GraphMessage {
             .unwrap_or(0),
         seen: item.get("isRead").and_then(Value::as_bool).unwrap_or(false),
         flagged: item.pointer("/flag/flagStatus").and_then(Value::as_str) == Some("flagged"),
+        flag_status: item
+            .pointer("/flag/flagStatus")
+            .and_then(Value::as_str)
+            .unwrap_or("notFlagged")
+            .to_string(),
+        flag_due_ms: item
+            .pointer("/flag/dueDateTime/dateTime")
+            .and_then(Value::as_str)
+            .and_then(parse_graph_datetime_ms),
         has_attachments: item.get("hasAttachments").and_then(Value::as_bool).unwrap_or(false),
         preview: item.get("bodyPreview").and_then(Value::as_str).unwrap_or("").to_string(),
     }
@@ -561,6 +609,17 @@ pub fn parse_rfc3339_ms(value: &str) -> Option<i64> {
     chrono::DateTime::parse_from_rfc3339(value)
         .ok()
         .map(|time| time.timestamp_millis())
+}
+
+/// Graph dateTimeTimeZone.dateTime（可带或不带时区后缀）→ 毫秒时间戳
+fn parse_graph_datetime_ms(value: &str) -> Option<i64> {
+    if let Some(ms) = parse_rfc3339_ms(value) {
+        return Some(ms);
+    }
+    chrono::NaiveDateTime::parse_from_str(value.trim(), "%Y-%m-%dT%H:%M:%S%.f")
+        .or_else(|_| chrono::NaiveDateTime::parse_from_str(value.trim(), "%Y-%m-%dT%H:%M:%S"))
+        .ok()
+        .map(|dt| dt.and_utc().timestamp_millis())
 }
 
 fn graph_error_message(value: &Value, status: u16) -> String {
@@ -674,5 +733,26 @@ mod tests {
         let page = parse_delta(&value);
         assert_eq!(page.messages[0].conversation_id, "AAkALgA=");
         assert_eq!(page.messages[1].conversation_id, "");
+    }
+
+    #[test]
+    fn parse_delta_extracts_outlook_followup_flag_and_due_date() {
+        let value: Value = serde_json::from_str(
+            r#"{"value":[
+                {"id":"m1","flag":{"flagStatus":"flagged","dueDateTime":{"dateTime":"2026-12-09T16:00:00.0000000","timeZone":"UTC"}}},
+                {"id":"m2","flag":{"flagStatus":"complete"}}
+            ]}"#,
+        )
+        .unwrap();
+        let page = parse_delta(&value);
+        assert_eq!(page.messages[0].flag_status, "flagged");
+        assert!(page.messages[0].flagged);
+        assert_eq!(
+            page.messages[0].flag_due_ms,
+            parse_rfc3339_ms("2026-12-09T16:00:00Z")
+        );
+        assert_eq!(page.messages[1].flag_status, "complete");
+        assert!(!page.messages[1].flagged);
+        assert!(page.messages[1].flag_due_ms.is_none());
     }
 }

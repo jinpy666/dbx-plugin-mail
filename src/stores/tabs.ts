@@ -80,6 +80,10 @@ interface TabsState {
   activate: (key: string) => void
   /** 关闭标签；返回应当接着打开的相邻标签（没有则为 null） */
   close: (key: string) => { next: ThreadItem | null; wasActive: boolean }
+  /** 关闭除指定标签外的其他标签 */
+  closeOthers: (key: string) => { next: ThreadItem | null }
+  /** 关闭指定标签右侧的所有标签 */
+  closeToRight: (key: string) => { next: ThreadItem | null; wasActiveClosed: boolean }
   clear: () => void
 }
 
@@ -148,6 +152,33 @@ export const useTabs = create<TabsState>((set, get) => ({
     set({ tabs: remaining, activeKey })
     persist(remaining, activeKey)
     return { next: neighbour?.thread ?? null, wasActive: true }
+  },
+
+  closeOthers: (key) => {
+    const target = get().tabs.find((tab) => tab.key === key)
+    if (!target) return { next: null }
+    const remaining = [target]
+    set({ tabs: remaining, activeKey: target.key })
+    persist(remaining, target.key)
+    return { next: target.thread }
+  },
+
+  closeToRight: (key) => {
+    const tabs = get().tabs
+    const index = tabs.findIndex((tab) => tab.key === key)
+    if (index < 0) return { next: null, wasActiveClosed: false }
+    const remaining = tabs.slice(0, index + 1)
+    const activeStillExists = remaining.some((tab) => tab.key === get().activeKey)
+    if (activeStillExists) {
+      set({ tabs: remaining })
+      persist(remaining, get().activeKey)
+      return { next: null, wasActiveClosed: false }
+    }
+    const fallback = remaining[remaining.length - 1] ?? null
+    const nextKey = fallback?.key ?? ''
+    set({ tabs: remaining, activeKey: nextKey })
+    persist(remaining, nextKey)
+    return { next: fallback?.thread ?? null, wasActiveClosed: true }
   },
 
   clear: () => {

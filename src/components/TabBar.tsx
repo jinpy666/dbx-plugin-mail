@@ -1,7 +1,9 @@
+import { useState } from 'react'
 import { ChevronDown, Inbox, Mail, Plus, X } from 'lucide-react'
 import { t } from '../lib/i18n'
 import { useMail } from '../stores/mail'
 import { useTabs, type TabItem } from '../stores/tabs'
+import { ContextMenu } from './common/ContextMenu'
 import { scopeTitle } from './ThreadList'
 import { activeProfile, useUI } from '../stores/ui'
 import { openNewMessage } from '../stores/composer'
@@ -21,6 +23,12 @@ export function TopBar() {
   const openDialog = useUI((state) => state.openDialog)
   const scopeLabel = scopeTitle(useMail((state) => state.scope), locale)
   const homeActive = !useMail((state) => state.thread)
+  const [tabMenu, setTabMenu] = useState<{
+    x: number
+    y: number
+    tab: TabItem
+    index: number
+  } | null>(null)
 
   const activate = (tab: TabItem) => {
     if (tab.key === activeKey) return
@@ -62,7 +70,7 @@ export function TopBar() {
           </span>
           <span className="tab-title">{scopeLabel}</span>
         </button>
-        {tabs.map((tab) => {
+        {tabs.map((tab, index) => {
           const subject = tab.thread.subject || t(locale, 'misc.noSubject')
           const active = tab.key === activeKey
           return (
@@ -79,6 +87,10 @@ export function TopBar() {
                   event.preventDefault()
                   close(tab.key)
                 }
+              }}
+              onContextMenu={(event) => {
+                event.preventDefault()
+                setTabMenu({ x: event.clientX, y: event.clientY, tab, index })
               }}
               onKeyDown={(event) => {
                 if (event.key === 'Enter' || event.key === ' ') {
@@ -113,6 +125,72 @@ export function TopBar() {
       >
         <Plus size={16} />
       </button>
+
+      {tabMenu && (
+        <ContextMenu
+          x={tabMenu.x}
+          y={tabMenu.y}
+          testId="tab-context-menu"
+          onClose={() => setTabMenu(null)}
+        >
+          <button
+            type="button"
+            className="ctx-item"
+            onClick={() => {
+              const key = tabMenu.tab.key
+              setTabMenu(null)
+              close(key)
+            }}
+          >
+            <X size={14} />
+            <span className="grow">{t(locale, 'tab.close')}</span>
+          </button>
+          <button
+            type="button"
+            className="ctx-item"
+            disabled={tabs.length <= 1}
+            onClick={() => {
+              const key = tabMenu.tab.key
+              setTabMenu(null)
+              const { next } = useTabs.getState().closeOthers(key)
+              if (next) void useMail.getState().openThread(next)
+            }}
+          >
+            <span style={{ width: 14 }} />
+            <span className="grow">{t(locale, 'tab.closeOthers')}</span>
+          </button>
+          <button
+            type="button"
+            className="ctx-item"
+            disabled={tabMenu.index >= tabs.length - 1}
+            onClick={() => {
+              const key = tabMenu.tab.key
+              setTabMenu(null)
+              const { next, wasActiveClosed } = useTabs.getState().closeToRight(key)
+              if (wasActiveClosed) {
+                if (next) void useMail.getState().openThread(next)
+                else useMail.getState().closeThread()
+              }
+            }}
+          >
+            <span style={{ width: 14 }} />
+            <span className="grow">{t(locale, 'tab.closeRight')}</span>
+          </button>
+          <div className="sep" />
+          <button
+            type="button"
+            className="ctx-item danger"
+            onClick={() => {
+              setTabMenu(null)
+              useTabs.getState().clear()
+              useMail.getState().closeThread()
+            }}
+          >
+            <X size={14} />
+            <span className="grow">{t(locale, 'tab.closeAll')}</span>
+          </button>
+        </ContextMenu>
+      )}
     </header>
   )
 }

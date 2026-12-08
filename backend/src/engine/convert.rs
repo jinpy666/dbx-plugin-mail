@@ -90,6 +90,8 @@ pub fn thread_item(
         count: summary.message_count,
         unread: summary.unread_count,
         flagged: summary.is_starred,
+        flag_status: None,
+        flag_due_at: None,
         has_attachments: summary.has_attachments,
         answered: summary.has_replied,
         high_importance: summary.high_importance,
@@ -134,6 +136,8 @@ pub fn message_summary_with_header(
         snippet: message.snippet.clone(),
         seen: message.is_read,
         flagged: message.is_starred,
+        flag_status: None,
+        flag_due_at: None,
         // core 只在会话层记「已回复」，单封没有这一位。
         answered: false,
         draft: message.is_draft,

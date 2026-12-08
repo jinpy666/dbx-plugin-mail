@@ -558,7 +558,18 @@ pub async fn set_flags(
                     ok &= client.set_read(&job.remote_id, value).await.is_ok();
                 }
                 if let Some(value) = flagged {
-                    ok &= client.set_flag(&job.remote_id, value).await.is_ok();
+                    let meta = {
+                        let conn = app.db();
+                        db::flag_meta_get(&conn, job.message_id)
+                    };
+                    if let Some((ref status, due_at)) = meta {
+                        ok &= client
+                            .set_followup_flag(&job.remote_id, status, due_at)
+                            .await
+                            .is_ok();
+                    } else {
+                        ok &= client.set_flag(&job.remote_id, value).await.is_ok();
+                    }
                 }
                 if ok {
                     let conn = app.db();
@@ -1242,10 +1253,20 @@ fn graph_store_header(
         .ok()
     };
     let row = graph_header_row(message, &ctx);
-    db::message_upsert_remote(&app.db(), &row, &message.id)
+    let local_id = db::message_upsert_remote(&app.db(), &row, &message.id)
         .map_err(|error| format!("保存邮件失败：{error}"))?;
     {
         let conn = app.db();
+        if message.flag_status == "flagged" || message.flag_status == "complete" {
+            let _ = db::flag_meta_set(
+                &conn,
+                &[local_id],
+                Some(&row.thread_id),
+                &message.flag_status,
+                message.flag_due_ms,
+                false,
+            );
+        }
         if !row.from_addr.is_empty() {
             let _ = db::contacts_touch(&conn, &row.from_addr, &row.from_name, row.date);
         }
@@ -1300,6 +1321,16 @@ fn graph_apply_delta_flags(app: &Arc<App>, message_id: i64, message: &graph::Gra
          WHERE id = ?1 AND NOT EXISTS (SELECT 1 FROM pending_flags WHERE message_id = ?1)",
         params![message_id, message.seen, message.flagged],
     );
+    if !message.flag_status.is_empty() {
+        let _ = db::flag_meta_set(
+            &conn,
+            &[message_id],
+            None,
+            &message.flag_status,
+            message.flag_due_ms,
+            false,
+        );
+    }
 }
 
 /// 把本地待推送的旗标打到 Graph（上次网络失败遗留的 pending_flags）

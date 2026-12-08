@@ -10,6 +10,7 @@ import {
   Check,
   ChevronDown,
   ChevronUp,
+  Copy,
   Download,
   FileCode2,
   Forward,
@@ -28,7 +29,6 @@ import {
   ReplyAll,
   Search,
   SlidersHorizontal,
-  Star,
   Tag,
   Trash2,
   TriangleAlert,
@@ -64,6 +64,17 @@ import { pickDirectory, useUI } from '../stores/ui'
 import { useReaderPrefs, ZOOM_STEP } from '../stores/readerPrefs'
 import { readerT } from '../lib/i18n/reader'
 import { pgpDecrypt } from '../lib/rpc/pgp'
+import { ContextMenu, ContextSubmenu } from './common/ContextMenu'
+import {
+  FlagDueBadge,
+  OutlookFlagIcon,
+  OutlookFlagMenuItems,
+  ReaderFlagBanner,
+  ToolbarFlagButton,
+  applyOutlookFlag,
+  formatFlagDueShort,
+  resolveFlagStatus,
+} from './flag/OutlookFlag'
 import { extraReaderActions } from './reader/extraActions'
 import { extraReaderRuleActions } from './reader/extraActions.rules'
 import './ai/readerActions'
@@ -106,6 +117,11 @@ export function Reader() {
   const [sourceOpen, setSourceOpen] = useState(false)
   // W4 V05：显示选项面板
   const [displayOpen, setDisplayOpen] = useState(false)
+  const [msgCtxMenu, setMsgCtxMenu] = useState<{
+    x: number
+    y: number
+    message: MessageSummary
+  } | null>(null)
   // W4 M02：多封保持打开——展开集合与各卡片的详情缓存（store 只存焦点邮件的 detail）
   const [expandedIds, setExpandedIds] = useState<Set<number>>(() => new Set())
   const detailCacheRef = useRef(new Map<number, MessageDetail>())
@@ -142,6 +158,7 @@ export function Reader() {
     setZoomOpen(false)
     setSourceOpen(false)
     setDisplayOpen(false)
+    setMsgCtxMenu(null)
     setUnsubscribeOffer(null)
   }, [thread?.threadId])
 
@@ -185,7 +202,7 @@ export function Reader() {
   // W4 M02：store 加载到的详情进缓存，供非焦点的展开卡片渲染
   useEffect(() => {
     const current = mail.detail
-    if (current && !detailCacheRef.current.has(current.id)) {
+    if (current) {
       detailCacheRef.current.set(current.id, current)
       bumpDetailCache((v) => v + 1)
     }
@@ -279,6 +296,22 @@ export function Reader() {
 
   const detail = mail.detail && mail.detail.id === mail.activeId ? mail.detail : null
   const ids = mail.checked.length ? mail.checked : mail.activeId ? [mail.activeId] : [thread.latestId]
+  const flagIds = Array.from(new Set([...ids, thread.latestId]))
+  const flaggedMsgInThread = mail.messages
+    .slice()
+    .reverse()
+    .find((item) => resolveFlagStatus(item) !== 'notFlagged')
+  const activeMsgSummary =
+    mail.messages.find((item) => item.id === mail.activeId) ??
+    mail.messages[mail.messages.length - 1]
+  const flagSource =
+    detail && resolveFlagStatus(detail) !== 'notFlagged'
+      ? detail
+      : flaggedMsgInThread ??
+        (resolveFlagStatus(thread) !== 'notFlagged' ? thread : detail ?? activeMsgSummary ?? thread)
+  const readerFlagStatus = resolveFlagStatus(flagSource)
+  const readerFlagDueAt =
+    flagSource?.flagDueAt ?? detail?.flagDueAt ?? activeMsgSummary?.flagDueAt ?? thread.flagDueAt ?? null
   const folderName = folderLabel(thread.mailboxRole, thread.accountId, locale)
 
   const accountMailboxes = mail.mailboxes.filter(
@@ -738,13 +771,38 @@ export function Reader() {
 
         </div>
 
-        <button
-          className={`icon-btn ${discussFlagged(mail.messages) ? 'on' : ''}`}
-          title={t(locale, 'action.flag')}
-          onClick={() => void mail.setMessageFlag(ids, { flagged: !discussFlagged(mail.messages) })}
-        >
-          <Star size={16} fill={discussFlagged(mail.messages) ? 'currentColor' : 'none'} />
-        </button>
+        <ToolbarFlagButton
+          status={readerFlagStatus}
+          dueAt={readerFlagDueAt}
+          locale={locale}
+          buttonTestId="reader-flag-btn"
+          onQuickToggle={() => {
+            const next = readerFlagStatus === 'flagged' ? 'notFlagged' : 'flagged'
+            void applyOutlookFlag(mail.setMessageFlag, flagIds, locale, {
+              flagStatus: next,
+              threadId: thread.threadId,
+            })
+          }}
+          onSelectPreset={(preset) => {
+            void applyOutlookFlag(mail.setMessageFlag, flagIds, locale, {
+              flagStatus: 'flagged',
+              preset,
+              threadId: thread.threadId,
+            })
+          }}
+          onMarkComplete={() => {
+            void applyOutlookFlag(mail.setMessageFlag, flagIds, locale, {
+              flagStatus: 'complete',
+              threadId: thread.threadId,
+            })
+          }}
+          onClearFlag={() => {
+            void applyOutlookFlag(mail.setMessageFlag, flagIds, locale, {
+              flagStatus: 'notFlagged',
+              threadId: thread.threadId,
+            })
+          }}
+        />
 
         <div style={{ position: 'relative' }}>
           <button className="icon-btn" title={t(locale, 'action.more')} onClick={() => setMoreOpen(!moreOpen)}>
@@ -916,12 +974,30 @@ export function Reader() {
                   ))}
               </div>
             )}
+            <ReaderFlagBanner
+              status={readerFlagStatus}
+              dueAt={readerFlagDueAt}
+              locale={locale}
+              onMarkComplete={() => {
+                void applyOutlookFlag(mail.setMessageFlag, flagIds, locale, {
+                  flagStatus: 'complete',
+                  threadId: thread.threadId,
+                })
+              }}
+              onClearFlag={() => {
+                void applyOutlookFlag(mail.setMessageFlag, flagIds, locale, {
+                  flagStatus: 'notFlagged',
+                  threadId: thread.threadId,
+                })
+              }}
+            />
           </div>
           {mail.messages.map((message) => {
             // W4 M02：展开集合决定卡片开合；焦点（activeId）只负责高亮与导航落点
             const expanded = expandedIds.has(message.id)
             const focused = message.id === mail.activeId
             const cached = detailCacheRef.current.get(message.id)
+            const msgFlagStatus = resolveFlagStatus(message)
             return (
               <article
                 className={`msg ${expanded ? 'open' : ''} ${focused ? 'msg-focus' : ''}`}
@@ -929,7 +1005,13 @@ export function Reader() {
                 data-mid={message.id}
               >
                 {expanded ? (
-                  <div className="msg-head msg-head-open">
+                  <div
+                    className="msg-head msg-head-open"
+                    onContextMenu={(event) => {
+                      event.preventDefault()
+                      setMsgCtxMenu({ x: event.clientX, y: event.clientY, message })
+                    }}
+                  >
                     <span className="msg-avatar" style={{ background: avatarColor(message.fromAddr) }}>
                       {initials(message.fromName, message.fromAddr)}
                     </span>
@@ -968,6 +1050,11 @@ export function Reader() {
                             {readerT(locale, 'reader.w4.importance')}
                           </span>
                         )}
+                        <FlagDueBadge
+                          status={msgFlagStatus}
+                          dueAt={message.flagDueAt}
+                          locale={locale}
+                        />
                         <span className="msg-time">{formatFullTime(message.date, locale)}</span>
                         <button
                           type="button"
@@ -996,6 +1083,10 @@ export function Reader() {
                     type="button"
                     className="msg-head"
                     onClick={() => openInThread(message.id)}
+                    onContextMenu={(event) => {
+                      event.preventDefault()
+                      setMsgCtxMenu({ x: event.clientX, y: event.clientY, message })
+                    }}
                   >
                     <span className="msg-avatar" style={{ background: avatarColor(message.fromAddr) }}>
                       {initials(message.fromName, message.fromAddr)}
@@ -1012,6 +1103,11 @@ export function Reader() {
                             {readerT(locale, 'reader.w4.importance')}
                           </span>
                         )}
+                        <FlagDueBadge
+                          status={msgFlagStatus}
+                          dueAt={message.flagDueAt}
+                          locale={locale}
+                        />
                         <span className="msg-time">{formatFullTime(message.date, locale)}</span>
                       </span>
                       <span className="msg-to">
@@ -1070,12 +1166,238 @@ export function Reader() {
           onClose={() => setSourceOpen(false)}
         />
       )}
+
+      {msgCtxMenu && (() => {
+        const msg = msgCtxMenu.message
+        const msgFlag = resolveFlagStatus(msg)
+        const isExpanded = expandedIds.has(msg.id)
+        const cachedDetail =
+          detailCacheRef.current.get(msg.id) ?? (detail?.id === msg.id ? detail : null)
+        const openComposeForMsg = async (mode: 'reply' | 'replyAll' | 'forward') => {
+          setMsgCtxMenu(null)
+          try {
+            const targetDetail = cachedDetail ?? (await api.openMessage(msg.id, true))
+            if (mode === 'forward') openForward(targetDetail)
+            else openReply(targetDetail, mode === 'replyAll')
+          } catch (error) {
+            toast.error(error instanceof Error ? error.message : String(error))
+          }
+        }
+        const flagBadge =
+          msgFlag === 'complete'
+            ? t(locale, 'flag.status.complete')
+            : msg.flagDueAt
+              ? formatFlagDueShort(msg.flagDueAt, locale)
+              : msgFlag === 'flagged'
+                ? t(locale, 'flag.status.flagged')
+                : undefined
+
+        return (
+          <ContextMenu
+            x={msgCtxMenu.x}
+            y={msgCtxMenu.y}
+            testId="reader-msg-context-menu"
+            onClose={() => setMsgCtxMenu(null)}
+          >
+            <div className="ctx-quick-row">
+              <button
+                type="button"
+                className="ctx-quick-btn"
+                title={t(locale, 'action.reply')}
+                onClick={() => void openComposeForMsg('reply')}
+              >
+                <Reply size={15} />
+              </button>
+              <button
+                type="button"
+                className="ctx-quick-btn"
+                title={t(locale, 'action.replyAll')}
+                onClick={() => void openComposeForMsg('replyAll')}
+              >
+                <ReplyAll size={15} />
+              </button>
+              <button
+                type="button"
+                className="ctx-quick-btn"
+                title={t(locale, 'action.forward')}
+                onClick={() => void openComposeForMsg('forward')}
+              >
+                <Forward size={15} />
+              </button>
+              <button
+                type="button"
+                className="ctx-quick-btn"
+                title={t(locale, 'action.archive')}
+                onClick={() => {
+                  setMsgCtxMenu(null)
+                  void mail.archive([msg.id])
+                }}
+              >
+                <Archive size={15} />
+              </button>
+              <button
+                type="button"
+                className="ctx-quick-btn danger"
+                title={t(locale, 'action.delete')}
+                onClick={() => {
+                  setMsgCtxMenu(null)
+                  void mail.trash([msg.id])
+                }}
+              >
+                <Trash2 size={15} />
+              </button>
+            </div>
+            <div className="sep" />
+
+            <button
+              type="button"
+              className="ctx-item"
+              onClick={() => {
+                setMsgCtxMenu(null)
+                if (isExpanded) collapseMessage(msg.id)
+                else openInThread(msg.id)
+              }}
+            >
+              {isExpanded ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+              <span className="grow">
+                {isExpanded
+                  ? readerT(locale, 'reader.w4.collapseMessage')
+                  : readerT(locale, 'reader.w4.expandLatest')}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              className="ctx-item"
+              onClick={() => {
+                setMsgCtxMenu(null)
+                void mail
+                  .setMessageFlag([msg.id], { seen: !msg.seen })
+                  .then(() =>
+                    toast.success(t(locale, msg.seen ? 'toast.markedUnread' : 'toast.markedRead')),
+                  )
+              }}
+            >
+              {msg.seen ? <Mail size={14} /> : <MailOpen size={14} />}
+              <span className="grow">
+                {t(locale, msg.seen ? 'action.markUnread' : 'action.markRead')}
+              </span>
+            </button>
+
+            <ContextSubmenu
+              icon={<OutlookFlagIcon status={msgFlag} size={14} />}
+              label={t(locale, 'flag.title')}
+              badge={flagBadge}
+            >
+              <OutlookFlagMenuItems
+                status={msgFlag}
+                dueAt={msg.flagDueAt}
+                locale={locale}
+                onSelectPreset={(preset) => {
+                  setMsgCtxMenu(null)
+                  void applyOutlookFlag(mail.setMessageFlag, [msg.id], locale, {
+                    flagStatus: 'flagged',
+                    preset,
+                    threadId: thread.threadId,
+                  })
+                }}
+                onMarkComplete={() => {
+                  setMsgCtxMenu(null)
+                  void applyOutlookFlag(mail.setMessageFlag, [msg.id], locale, {
+                    flagStatus: 'complete',
+                    threadId: thread.threadId,
+                  })
+                }}
+                onClearFlag={() => {
+                  setMsgCtxMenu(null)
+                  void applyOutlookFlag(mail.setMessageFlag, [msg.id], locale, {
+                    flagStatus: 'notFlagged',
+                    threadId: thread.threadId,
+                  })
+                }}
+              />
+            </ContextSubmenu>
+
+            <div className="sep" />
+            {msg.fromAddr && (
+              <button
+                type="button"
+                className="ctx-item"
+                onClick={() => {
+                  setMsgCtxMenu(null)
+                  void copyAddressText(
+                    msg.fromAddr,
+                    readerT(locale, 'reader.recipients.copiedOne', { address: msg.fromAddr }),
+                  )
+                }}
+              >
+                <Copy size={14} />
+                <span className="grow">{t(locale, 'ctx.copySender')}</span>
+              </button>
+            )}
+            {msg.subject && (
+              <button
+                type="button"
+                className="ctx-item"
+                onClick={() => {
+                  setMsgCtxMenu(null)
+                  void copyAddressText(msg.subject, t(locale, 'action.copied'))
+                }}
+              >
+                <Copy size={14} />
+                <span className="grow">{t(locale, 'ctx.copySubject')}</span>
+              </button>
+            )}
+
+            <div className="sep" />
+            <button
+              type="button"
+              className="ctx-item"
+              onClick={async () => {
+                setMsgCtxMenu(null)
+                if (mail.activeId !== msg.id) {
+                  await mail.openMessage(msg.id)
+                }
+                setSourceOpen(true)
+              }}
+            >
+              <FileCode2 size={14} />
+              <span className="grow">{t(locale, 'reader.messageSource')}</span>
+            </button>
+            <button
+              type="button"
+              className="ctx-item"
+              onClick={async () => {
+                setMsgCtxMenu(null)
+                const dir = await pickDirectory('', t(locale, 'dir.title'))
+                if (!dir) return
+                try {
+                  const paths = await mail.exportEml([msg.id], dir)
+                  toast.success(t(locale, 'toast.exported', { count: paths.length }))
+                } catch (error) {
+                  toast.error(error instanceof Error ? error.message : String(error))
+                }
+              }}
+            >
+              <Download size={14} />
+              <span className="grow">{t(locale, 'action.export')}</span>
+            </button>
+            <button
+              type="button"
+              className="ctx-item"
+              onClick={() => {
+                setMsgCtxMenu(null)
+                window.print()
+              }}
+            >
+              <Printer size={14} />
+              <span className="grow">{t(locale, 'reader.print')}</span>
+            </button>
+          </ContextMenu>
+        )
+      })()}
     </main>
   )
-}
-
-function discussFlagged(messages: MessageSummary[]): boolean {
-  return messages.some((message) => message.flagged)
 }
 
 /**

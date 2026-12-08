@@ -184,6 +184,15 @@ CREATE TABLE IF NOT EXISTS pending_flags (
     answered   INTEGER,
     created_at INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS mail_flag_meta (
+    message_id  INTEGER PRIMARY KEY,
+    thread_id   TEXT NOT NULL DEFAULT '',
+    flag_status TEXT NOT NULL DEFAULT 'notFlagged',
+    due_at      INTEGER,
+    updated_at  INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS mail_flag_meta_by_thread ON mail_flag_meta(thread_id);
 "#,
     )?;
     // v2：Microsoft 365 / Outlook.com（Graph API）支持。
@@ -707,6 +716,8 @@ fn row_to_summary(row: &Row<'_>) -> rusqlite::Result<MessageSummary> {
         snippet: row.get("snippet")?,
         seen: int_bool(row.get("seen")?),
         flagged: int_bool(row.get("flagged")?),
+        flag_status: None,
+        flag_due_at: None,
         answered: int_bool(row.get("answered")?),
         draft: int_bool(row.get("draft")?),
         has_attachments: int_bool(row.get("has_attachments")?),
@@ -960,7 +971,11 @@ pub fn message_get(conn: &Connection, id: i64) -> rusqlite::Result<Option<Messag
     let sql = format!(
         "SELECT {SUMMARY_SQL} FROM messages m JOIN mailboxes mb ON mb.id = m.mailbox_id WHERE m.id = ?1"
     );
-    conn.query_row(&sql, params![id], row_to_summary).optional()
+    let mut summary = conn.query_row(&sql, params![id], row_to_summary).optional()?;
+    if let Some(ref mut item) = summary {
+        flag_meta_decorate_summary(conn, item);
+    }
+    Ok(summary)
 }
 
 pub fn message_detail(conn: &Connection, id: i64) -> rusqlite::Result<Option<MessageDetail>> {
@@ -973,7 +988,7 @@ pub fn message_detail(conn: &Connection, id: i64) -> rusqlite::Result<Option<Mes
          LEFT JOIN bodies b ON b.message_id = m.id
          WHERE m.id = ?1"
     );
-    let detail = conn
+    let mut detail = conn
         .query_row(&sql, params![id], |row| {
             let summary = row_to_summary(row)?;
             Ok(MessageDetail {
@@ -989,6 +1004,9 @@ pub fn message_detail(conn: &Connection, id: i64) -> rusqlite::Result<Option<Mes
             })
         })
         .optional()?;
+    if let Some(ref mut item) = detail {
+        flag_meta_decorate_summary(conn, &mut item.summary);
+    }
     Ok(detail)
 }
 
@@ -999,7 +1017,9 @@ pub fn message_thread(conn: &Connection, account_id: i64, thread_id: &str) -> ru
     );
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map(params![account_id, thread_id], row_to_summary)?;
-    rows.collect()
+    let mut items: Vec<MessageSummary> = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+    flag_meta_decorate_summaries(conn, &mut items);
+    Ok(items)
 }
 
 /// W4-A：标记全部已读（legacy 路径直写 messages 表，口径 = 被清零 unread
@@ -1345,6 +1365,8 @@ pub fn thread_list(conn: &Connection, filter: &ThreadFilter) -> rusqlite::Result
             count: 1,
             unread: if message.seen { 0 } else { 1 },
             flagged: message.flagged,
+            flag_status: None,
+            flag_due_at: None,
             has_attachments: message.has_attachments,
             answered: message.answered,
             high_importance: false,
@@ -1373,10 +1395,131 @@ pub fn thread_list(conn: &Connection, filter: &ThreadFilter) -> rusqlite::Result
             thread.account_color = color.clone();
         }
     }
+    flag_meta_decorate_threads(conn, &mut threads);
 
     let start = filter.offset.max(0) as usize;
     let limit = filter.limit.max(1) as usize;
     Ok(threads.into_iter().skip(start).take(limit).collect())
+}
+
+/* ---------------- Outlook 后续标记元数据（mail_flag_meta） ---------------- */
+
+/// 写入或清除邮件的 Outlook 后续标记状态（`notFlagged` / `flagged` / `complete`）与截止时间。
+/// `keep_due_at == true` 时保留已有 `due_at`（用于单纯切换星标/旗标而未显式指定截止时间的场景）。
+pub fn flag_meta_set(
+    conn: &Connection,
+    message_ids: &[i64],
+    thread_id: Option<&str>,
+    flag_status: &str,
+    due_at: Option<i64>,
+    keep_due_at: bool,
+) -> rusqlite::Result<()> {
+    if message_ids.is_empty() {
+        return Ok(());
+    }
+    let normalized = match flag_status.trim() {
+        "flagged" => "flagged",
+        "complete" => "complete",
+        _ => "notFlagged",
+    };
+    let now = crate::now_ms();
+    let thread_str = thread_id.unwrap_or("").trim();
+    for &id in message_ids {
+        if id <= 0 {
+            continue;
+        }
+        if normalized == "notFlagged" {
+            conn.execute("DELETE FROM mail_flag_meta WHERE message_id = ?1", params![id])?;
+            continue;
+        }
+        let effective_due = if normalized == "complete" {
+            None
+        } else if keep_due_at {
+            conn.query_row(
+                "SELECT due_at FROM mail_flag_meta WHERE message_id = ?1",
+                params![id],
+                |row| row.get::<_, Option<i64>>(0),
+            )
+            .optional()?
+            .flatten()
+        } else {
+            due_at
+        };
+        conn.execute(
+            "INSERT INTO mail_flag_meta(message_id, thread_id, flag_status, due_at, updated_at)
+             VALUES(?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(message_id) DO UPDATE SET
+                 thread_id = CASE WHEN excluded.thread_id <> '' THEN excluded.thread_id ELSE mail_flag_meta.thread_id END,
+                 flag_status = excluded.flag_status,
+                 due_at = excluded.due_at,
+                 updated_at = excluded.updated_at",
+            params![id, thread_str, normalized, effective_due, now],
+        )?;
+    }
+    Ok(())
+}
+
+pub fn flag_meta_get(conn: &Connection, message_id: i64) -> Option<(String, Option<i64>)> {
+    if message_id <= 0 {
+        return None;
+    }
+    conn.query_row(
+        "SELECT flag_status, due_at FROM mail_flag_meta WHERE message_id = ?1",
+        params![message_id],
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<i64>>(1)?)),
+    )
+    .optional()
+    .ok()
+    .flatten()
+}
+
+pub fn flag_meta_get_by_thread(conn: &Connection, thread_id: &str) -> Option<(String, Option<i64>)> {
+    let clean = thread_id.trim();
+    if clean.is_empty() {
+        return None;
+    }
+    conn.query_row(
+        "SELECT flag_status, due_at FROM mail_flag_meta WHERE thread_id = ?1 ORDER BY updated_at DESC LIMIT 1",
+        params![clean],
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<i64>>(1)?)),
+    )
+    .optional()
+    .ok()
+    .flatten()
+}
+
+pub fn flag_meta_decorate_summary(conn: &Connection, summary: &mut MessageSummary) {
+    if let Some((status, due_at)) = flag_meta_get(conn, summary.id) {
+        if status == "flagged" || status == "complete" {
+            if status == "flagged" {
+                summary.flagged = true;
+            }
+            summary.flag_status = Some(status);
+            summary.flag_due_at = due_at;
+        }
+    }
+}
+
+pub fn flag_meta_decorate_summaries(conn: &Connection, items: &mut [MessageSummary]) {
+    for item in items {
+        flag_meta_decorate_summary(conn, item);
+    }
+}
+
+pub fn flag_meta_decorate_threads(conn: &Connection, items: &mut [ThreadItem]) {
+    for item in items {
+        let found = flag_meta_get(conn, item.latest_id)
+            .or_else(|| flag_meta_get_by_thread(conn, &item.thread_id));
+        if let Some((status, due_at)) = found {
+            if status == "flagged" || status == "complete" {
+                if status == "flagged" {
+                    item.flagged = true;
+                }
+                item.flag_status = Some(status);
+                item.flag_due_at = due_at;
+            }
+        }
+    }
 }
 
 /// 去掉 Re:/Fwd: 等前缀，用于会话标题
